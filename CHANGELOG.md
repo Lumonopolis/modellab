@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- Reports omit unscored and excluded epochs from averages, retain zeroed scores even when
+  the original run failed, and list each kind separately. Infinite scores and logs with no
+  finite scores are refused. Zeroed scores disable the constant-answer baseline.
+- MLX moves to 0.32.5 for Metal attention-gradient and allocator fixes. MLX-LM and MLX-VLM
+  stay at 0.32.2 and 0.7.12. Inspect AI moves to 0.3.292 for evaluation-parser and log fixes;
+  the OpenAI SDK moves to 3.59.0 to remove credentials from requests exposed by exceptions.
+  Update environments only when jobs have finished; keep the previous environment when
+  continuing an existing checkpoint exactly. Kernels can change results across versions.
 - Continuous integration: the tests run on macOS (Apple Silicon) with Python 3.11 and 3.14
   for every pull request and every push to `main`.
 - `run` on a host whose reserve leaves jobs no memory, such as an 8 GB Mac with the default

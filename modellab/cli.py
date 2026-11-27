@@ -672,9 +672,10 @@ def cmd_report(args):
     scorer = args.scorer or next(iter(log["scorers"]), None)
     if scorer is None:
         raise SystemExit(f"{log_path} has no scores to report")
-    items, failed = report.per_item(log["rows"], scorer)
+    items, events = report.per_item(log["rows"], scorer)
+    summary = report.scoring_summary(events)
     if not items:
-        raise SystemExit(f"No item of {log_path} was scored; {len(failed)} failed to run")
+        raise SystemExit(f"No item of {log_path} has a finite score; {summary}")
     seed = args.seed if args.seed is not None else random.randrange(2**31)
     figures = report.numbers(items, seed)
     recorded = str(folder.resolve()) + (f"@{files.name}" if files != folder else "")
@@ -690,7 +691,7 @@ def cmd_report(args):
                   "blind": False}
         for name, extra, _ in sheets:
             in_env(host, "modellab.look", {**common, **extra, "to": str(partial / name)})
-        report.write(partial, {**log, "path": str(log_path), "set": recorded}, scorer, figures, failed,
+        report.write(partial, {**log, "path": str(log_path), "set": recorded}, scorer, figures, events,
                      [(name, how) for name, _, how in sheets])
         os.replace(partial, to)
         for index in to.glob("*/sheets.md"):  # they name the outputs file by its path, which moved
@@ -701,7 +702,7 @@ def cmd_report(args):
     verdict = {True: "better than trivial", False: "NO BETTER THAN TRIVIAL",
                None: "no constant-answer baseline"}[figures["better_than_trivial"]]
     print(f"{to / 'report.md'}: {figures['result']:.3f} over {figures['n']} items, {verdict}"
-          + (f"; {len(failed)} failed to run" if failed else ""))
+          + (f"; {summary}" if summary else ""))
 
 
 def cmd_colour(args):

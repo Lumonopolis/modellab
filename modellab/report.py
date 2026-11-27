@@ -33,17 +33,25 @@ def normal(text):
 
 
 def per_item(rows, scorer):
-    """(items, failed): one entry per item scored by `scorer` (NAME, or NAME:KEY for a scorer
-    giving several values), and the ids of items whose every run failed."""
+    """Scored items and epoch records for failures, unscored, excluded and zeroed scores."""
     name, _, key = scorer.partition(":")
-    grouped, failed = collections.defaultdict(list), []
+    grouped, events = collections.defaultdict(list), []
     for row in rows:
-        if row["error"]:
-            failed.append(row["id"])
-            continue
         score = row["scores"].get(name)
+        reason = score.get("reason") if score else None
+        event = {"id": row["id"], "epoch": row["epoch"], "reason": reason}
+        root_nan = score is not None and isinstance(score["value"], float) and math.isnan(score["value"])
+        if root_nan and reason == "excluded":
+            events.append({**event, "status": "excluded"})
+            continue
+        if row["error"] and reason != "zeroed":
+            events.append({**event, "status": "failed", "reason": row["error"]})
+            continue
         if score is None:
             raise SystemExit(f"item {row['id']} has no score from {name!r}; it has {sorted(row['scores'])}")
+        if root_nan:
+            events.append({**event, "status": "unscored"})
+            continue
         if key:
             if not score["values"] or key not in score["values"]:
                 raise SystemExit(f"{name!r} gives item {row['id']} no value {key!r}")
@@ -55,21 +63,29 @@ def per_item(rows, scorer):
             value = score["value"]
         if value is None:
             raise SystemExit(f"{scorer!r} gives item {row['id']} {score['raw']!r}, which is not a number")
-        grouped[row["id"]].append((row, value, score["answer"]))
+        if math.isnan(value):
+            events.append({**event, "status": "unscored"})
+            continue
+        if not math.isfinite(value):
+            raise SystemExit(f"item {row['id']}, epoch {row['epoch']}: {scorer!r} gives an infinite score")
+        if reason == "zeroed":
+            events.append({**event, "status": "zeroed"})
+        grouped[row["id"]].append((row, value, score["answer"], reason))
     items = []
     for item_id, runs in grouped.items():
         first = min(runs, key=lambda run: run[0]["epoch"])[0]
         targets = first["targets"]
-        answers = collections.Counter("" if answer is None else str(answer) for _, _, answer in runs)
+        answers = collections.Counter("" if answer is None else str(answer) for _, _, answer, _ in runs)
         items.append({
             "id": item_id, "target": first["target"], "targets": targets,
             "answer": answers.most_common(1)[0][0], "reply": first["reply"], "epochs": len(runs),
-            "score": sum(value for _, value, _ in runs) / len(runs),
-            "binary": all(value in (0.0, 1.0) for _, value, _ in runs),
-            # right exactly when the answer is the one target, on every run of the item
+            "score": sum(value for _, value, _, _ in runs) / len(runs),
+            "binary": all(value in (0.0, 1.0) for _, value, _, _ in runs),
+            "zeroed": any(reason == "zeroed" for _, _, _, reason in runs),
             "exact": len(targets) == 1 and all(
-                (value == 1.0) == (answer is not None and normal(answer) == normal(targets[0])) for _, value, answer in runs)})
-    return items, sorted(set(failed) - set(grouped))
+                (value == 1.0) == (answer is not None and normal(answer) == normal(targets[0]))
+                for _, value, answer, _ in runs)})
+    return items, events
 
 
 def numbers(items, seed):
@@ -79,7 +95,9 @@ def numbers(items, seed):
     scores = [item["score"] for item in items]
     out = {"n": n, "result": sum(scores) / n, "seed": seed, "baselines": None, "difference": None,
            "better_than_trivial": None, "no_baseline": None}
-    if not all(item["binary"] for item in items):
+    if any(item["zeroed"] for item in items):
+        out["no_baseline"] = "some scores were zeroed after evaluation"
+    elif not all(item["binary"] for item in items):
         out["no_baseline"] = "the scores are graded, not right or wrong"
     elif any(len(item["targets"]) != 1 for item in items):
         out["no_baseline"] = "some items have several targets, so a constant answer would score whatever the scorer gives"
@@ -118,7 +136,7 @@ def _interval(values):
     return [values[math.floor(0.025 * len(values))], values[math.ceil(0.975 * len(values)) - 1]]
 
 
-def write(folder, log, scorer, figures, failed, sheets):
+def write(folder, log, scorer, figures, events, sheets):
     """report.md: where the items are, then the numbers."""
     rate = lambda value: f"{value:.3f}"
     lines = [f"# {log['task']}: {log['model']}", "",
@@ -144,10 +162,20 @@ def write(folder, log, scorer, figures, failed, sheets):
         lines.append(f"- Against the best of these: {verdict} (paired 95% interval of the difference "
                      f"{low:+.3f} to {high:+.3f})")
     lines += [f"- Targets: {_counts(figures['targets'])}", f"- Answers: {_counts(figures['answers'])}"]
-    if failed:
-        lines.append(f"- Items that failed to run and are not counted ({len(failed)}): {', '.join(failed[:20])}"
-                     + (" ..." if len(failed) > 20 else ""))
+    for status, label in (("failed", "Failed epochs, not counted"), ("unscored", "Unscored epochs, not counted"),
+                          ("excluded", "Excluded epochs, not counted"), ("zeroed", "Zeroed epochs, counted")):
+        affected = [event for event in events if event["status"] == status]
+        if affected:
+            details = [f"{event['id']} (epoch {event['epoch']}"
+                       + (f"; {event['reason']}" if event["reason"] else "") + ")" for event in affected[:20]]
+            lines.append(f"- {label} ({len(affected)}): " + ", ".join(details)
+                         + (" ..." if len(affected) > 20 else ""))
     (folder / "report.md").write_text("\n".join(lines) + "\n")
+
+
+def scoring_summary(events):
+    counts = collections.Counter(event["status"] for event in events)
+    return "; ".join(f"{count} {status} epoch{'s' if count != 1 else ''}" for status, count in sorted(counts.items()))
 
 
 def _counts(counter, most=12):
@@ -160,5 +188,5 @@ def outputs(path, items):
     """The items as outputs `look` joins to the gold set by id."""
     path.write_text("".join(json.dumps(dict(zip(("id",) + FIELDS, (item["id"], item["target"], item["answer"],
                                                                    item["score"], item["reply"]))),
-                                       ensure_ascii=False) + "\n" for item in items))
+                                       ensure_ascii=False, allow_nan=False) + "\n" for item in items))
     return path
