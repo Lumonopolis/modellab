@@ -27,7 +27,7 @@ def main(request):
             scores[name] = {"value": None if several else number(score.value),
                             "values": {key: number(value) for key, value in score.value.items()} if several else None,
                             "raw": score.value if isinstance(score.value, (str, int, float, bool)) else json.dumps(score.value),
-                            "answer": score.answer}
+                            "answer": score.answer, "reason": score.reason}
         rows.append({"id": str(sample.id), "epoch": sample.epoch, "targets": targets, "target": " | ".join(targets),
                      "reply": sample.output.completion if sample.output else "", "scores": scores,
                      "error": sample.error.message if sample.error else None})

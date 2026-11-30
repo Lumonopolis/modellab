@@ -6,8 +6,8 @@ name = "modellab-env-eval"
 version = "0"
 requires-python = "==3.14.*"
 dependencies = [
-  "inspect-ai==0.3.289",
-  "openai>=2",  # Inspect's openai-api provider, for `modellab serve`
+  "inspect-ai==0.3.292",
+  "openai>=3.59",  # Inspect's openai-api provider, for `modellab serve`
 ]
 
 [tool.uv]

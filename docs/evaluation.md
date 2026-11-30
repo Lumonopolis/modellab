@@ -52,11 +52,20 @@ Writes a folder:
   - otherwise, why there is no such baseline: several targets, graded scores, or a scorer
     (`match`, `includes`, a model judge) that can mark an answer right without it being the
     target. Compare with a baseline model's report on the same items instead;
-  - how often each target and each answer occurred, and which items failed to run.
+  - how often each target and each answer occurred;
+  - failed, unscored and excluded epochs left out of the result, with their reasons;
+  - zeroed epochs kept in the result, including those whose original run failed.
 - `outputs.jsonl`: the items as `look` outputs, for further sheets.
 
-Several epochs of an item are averaged. A scorer giving several values per item is reported
-one value at a time: `--scorer NAME:KEY`. The seed is recorded and makes the sample and
+Finite scores across an item's epochs are averaged. An unscored (`NaN`) epoch does not
+count as zero; an excluded epoch is also omitted. Items with no finite scores are left
+out of the numbers and sheets. A log with no finite scores, or any infinite score, is
+refused. Zeroed scores keep the value Inspect assigned to the empty attempt. A report
+with zeroed scores gives no constant-answer baseline, since those scores were changed
+after evaluation.
+
+A scorer giving several values per item is reported one value at a time:
+`--scorer NAME:KEY`. The seed is recorded and makes the sample and
 intervals repeatable. Each log item must carry its gold item's id (`Sample(id=...)`); a log
 with ids the set lacks, or saved without samples, is refused. The folder appears only once
 the report is whole.

@@ -84,7 +84,8 @@ def test_failed_items_are_listed_not_fatal_and_epochs_keep_right_or_wrong():
     log[2]["error"], log[2]["scores"] = "model timed out", {}
     items, failed = report.per_item(log, "parsed")
     [item] = items
-    assert item["score"] == 0.5 and item["epochs"] == 2 and failed == ["i2"]
+    assert item["score"] == 0.5 and item["epochs"] == 2
+    assert failed == [{"id": "i2", "epoch": 1, "status": "failed", "reason": "model timed out"}]
     result = report.numbers(items, seed=1)
     assert result["baselines"] == {"a": 1.0}  # still right or wrong per epoch, so a baseline applies
 
@@ -99,6 +100,53 @@ def test_graded_and_several_valued_scores():
     with pytest.raises(SystemExit, match="--scorer two:a"):
         report.per_item(two, "two")
     assert figures(two, "two:a")[0]["result"] == 1.0
+
+
+def test_unscored_and_excluded_epochs_do_not_poison_kept_scores():
+    log = rows([("a", "a"), ("b", "b"), ("a", "a"), ("a", "a")])
+    log[0]["scores"]["parsed"].update(value=float("nan"), reason="excluded")
+    log[1]["id"], log[1]["epoch"] = "i0", 2
+    log[2]["id"], log[2]["epoch"] = "i0", 3
+    log[2]["scores"]["parsed"].update(value=float("nan"), reason="grader_failed")
+    log[3]["scores"]["parsed"].update(value=float("nan"), reason="scoring_failed")
+    items, events = report.per_item(log, "parsed")
+    [item] = items
+    assert (item["id"], item["epochs"], item["score"], item["target"], item["reply"]) == (
+        "i0", 1, 1.0, "b", "I think b.")
+    assert [(e["id"], e["epoch"], e["status"], e["reason"]) for e in events] == [
+        ("i0", 1, "excluded", "excluded"), ("i0", 3, "unscored", "grader_failed"),
+        ("i3", 1, "unscored", "scoring_failed")]
+    assert report.numbers(items, 1)["interval"] == [1.0, 1.0]
+
+
+def test_zeroed_scores_count_even_when_the_original_run_failed():
+    log = rows([("a", "a"), ("b", "b")])
+    log[0]["error"] = "original timeout"
+    log[0]["scores"]["parsed"].update(value=0.0, reason="zeroed")
+    log[1]["scores"]["parsed"]["reason"] = "excluded"
+    items, events = report.per_item(log, "parsed")
+    result = report.numbers(items, 1)
+    assert result["n"] == 2 and result["result"] == 0.5
+    assert result["baselines"] is None and "zeroed" in result["no_baseline"]
+    assert [(e["id"], e["status"]) for e in events] == [("i0", "zeroed")]
+
+
+def test_excluded_root_and_unscored_component_of_a_multivalued_score():
+    log = rows([("a", "a"), ("a", "a"), ("a", "a")])
+    log[0]["scores"]["parsed"].update(value=float("nan"), reason="excluded")
+    log[1]["scores"]["parsed"].update(value=None, values={"x": float("nan"), "y": 1.0})
+    log[2]["scores"]["parsed"].update(value=None, values={"x": 0.5, "y": 1.0})
+    items, events = report.per_item(log, "parsed:x")
+    assert [(item["id"], item["score"]) for item in items] == [("i2", 0.5)]
+    assert [event["status"] for event in events] == ["excluded", "unscored"]
+
+
+@pytest.mark.parametrize("value", [float("inf"), float("-inf")])
+def test_infinite_scores_are_rejected_with_the_item_and_epoch(value):
+    log = rows([("a", "a")])
+    log[0]["scores"]["parsed"]["value"] = value
+    with pytest.raises(SystemExit, match="i0.*epoch 1.*infinite"):
+        report.per_item(log, "parsed")
 
 
 @pytest.mark.skipif(not (EVAL_ENV and MLX_ENV), reason="set MODELLAB_TEST_EVAL_ENV and MODELLAB_TEST_MLX_ENV")
