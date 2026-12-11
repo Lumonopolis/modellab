@@ -29,6 +29,6 @@ requeues = 3                         # stops for short memory or disk after whic
 disk_floor = "100%"                  # free disk to keep on the swap volume (% of RAM, so swap can hold it all)
 write_window = 1800                  # seconds over which a job's writing is judged when disk is short
 stop_grace = 10                      # seconds between SIGTERM and SIGKILL for `modellab stop`
-guard_least = "5%"                   # `modellab guard`: the smallest process outside ModelLab it may stop
+guard_least = "25%"                  # `modellab guard`: the smallest process outside ModelLab it may stop
 guard_spare = []                     # folders whose programs it never stops, besides macOS's own and Applications
 guard_notify = []                    # command it runs after a stop; the message is added as the last argument

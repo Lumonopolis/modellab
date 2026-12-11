@@ -8,7 +8,7 @@ stop them, and they are stopped first when memory is short.
 
 The machine guard (`modellab guard`, machine.py) is the one part that stops a process outside
 ModelLab: this user's largest process, once less than the floor is available, and only if it
-may be stopped and holds more than every running ModelLab job. Otherwise ModelLab jobs yield first.
+may be stopped and holds more than each ModelLab job. Otherwise ModelLab jobs yield first.
 """
 
 from collections import deque
@@ -140,14 +140,21 @@ def pressure_victim(jobs):
 
 def stoppable(process, spare=()):
     """False for a process the machine guard never stops: a ModelLab job's, one it cannot read,
-    macOS's own, a program in an Applications folder (it may hold work its user has not
-    saved; Xcode's command-line tools are not such programs), or one under a `spare` folder."""
+    macOS's own, an app (it may hold work its user has not saved), or one under a `spare` folder."""
     path = process.path
     if process.managed or not path or path.startswith(tuple(spare)):
         return False
     if path.startswith(SYSTEM) and not path.startswith("/usr/local/"):
         return False
-    return "/Applications/" not in path or "/Contents/Developer/" in path
+    return not _app(path)
+
+
+def _app(path):
+    """True for a program in an Applications folder. Xcode keeps its command-line tools there
+    too, such as the /usr/bin/python3 it provides, under Contents/Developer: those are not apps,
+    but the apps beside them (Contents/Developer/Applications, such as Simulator) are."""
+    tools = path.partition("/Contents/Developer/")[2]
+    return "/Applications/" in path and (not tools or tools.startswith("Applications/"))
 
 
 def outside_victim(processes, least, spare=()):
@@ -161,9 +168,10 @@ def outside_victim(processes, least, spare=()):
 
 
 def outside_first(footprint, jobs):
-    """True when an outside process of this footprint goes before the running ModelLab jobs:
-    it holds more than each of them. With no job running it always does."""
-    return all(footprint > job.footprint for job in jobs)
+    """True when an outside process of this footprint goes before the ModelLab jobs: it holds
+    more than each of them. jobs: what each job's processes hold together. With no job it
+    always does."""
+    return all(footprint > held for held in jobs)
 
 
 def disk_victim(jobs, free):

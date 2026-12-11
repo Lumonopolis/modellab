@@ -158,10 +158,14 @@ def total_memory():
     return _sysctl("hw.memsize", ctypes.c_uint64)
 
 
+def available_memory():
+    """Bytes available now: xnu's own estimate, not free pages."""
+    return total_memory() * _sysctl("kern.memorystatus_level", ctypes.c_int) // 100
+
+
 def memory_state():
-    """(pressure level, bytes available now). Available memory is xnu's own estimate, not free pages."""
+    """(pressure level, bytes available now)."""
     level = _sysctl("kern.memorystatus_vm_pressure_level", ctypes.c_int)
     if level not in _PRESSURE:
         raise OSError(f"Unexpected memory pressure level {level}")
-    percent = _sysctl("kern.memorystatus_level", ctypes.c_int)
-    return _PRESSURE[level], total_memory() * percent // 100
+    return _PRESSURE[level], available_memory()

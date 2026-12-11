@@ -492,14 +492,25 @@ class Supervisor:
         handle.close()
         self.owner = None
 
-    def running_jobs(self):
-        return running_jobs(self.root, self.memory["poll"])
-
     def outside_goes_first(self):
         """True while a machine guard (machine.py) reports that a process outside ModelLab goes
         before the jobs. A report older than a few polls belongs to a guard that has stopped."""
         seen = runs.read_json(self.root / "machine-guard.json", {})
         return bool(seen.get("outside_first")) and seen["updated"] >= time.time() - _STALE_POLLS * self.memory["poll"]
+
+    def running_jobs(self):
+        """Running jobs whose supervisors are reporting. A stale report cannot act on guard-stop."""
+        fresh = time.time() - _STALE_POLLS * self.memory["poll"]
+        jobs = []
+        for path in runs.all_runs(self.root):
+            if runs.read_json(path / "status.json")["state"] != "running" or not runs.is_live(path):
+                continue
+            live = runs.read_json(path / "live.json", {})
+            if live and live["updated"] >= fresh:
+                jobs.append(guard.Job(path.name, live["budget"], live["footprint"], live.get("resumable", False),
+                                      live.get("written", 0), live.get("write_rate", 0.0),
+                                      live.get("window_rate", 0.0), live.get("write_window", 0.0)))
+        return jobs
 
     def finish(self, exit_code):
         self.discover()
@@ -515,21 +526,6 @@ class Supervisor:
         (self.path / "live.json").unlink(missing_ok=True)
         if self.owner:
             self.release_pressure(self.owner[0])
-
-
-def running_jobs(root, poll):
-    """Running jobs whose supervisors are reporting. A stale report cannot act on guard-stop."""
-    fresh = time.time() - _STALE_POLLS * poll
-    jobs = []
-    for path in runs.all_runs(root):
-        if runs.read_json(path / "status.json")["state"] != "running" or not runs.is_live(path):
-            continue
-        live = runs.read_json(path / "live.json", {})
-        if live and live["updated"] >= fresh:
-            jobs.append(guard.Job(path.name, live["budget"], live["footprint"], live.get("resumable", False),
-                                  live.get("written", 0), live.get("write_rate", 0.0),
-                                  live.get("window_rate", 0.0), live.get("write_window", 0.0)))
-    return jobs
 
 
 def _raise_stopped(signum, frame):
