@@ -495,8 +495,11 @@ class Supervisor:
     def outside_goes_first(self):
         """True while a machine guard (machine.py) reports that a process outside ModelLab goes
         before the jobs. A report older than a few polls belongs to a guard that has stopped."""
-        seen = runs.read_json(self.root / "machine-guard.json", {})
-        return bool(seen.get("outside_first")) and seen["updated"] >= time.time() - _STALE_POLLS * self.memory["poll"]
+        try:
+            seen = runs.read_json(self.root / "machine-guard.json", {})
+            return bool(seen.get("outside_first")) and seen["updated"] >= time.time() - _STALE_POLLS * self.memory["poll"]
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            return False  # an unreadable report is no report: the job is guarded as before
 
     def running_jobs(self):
         """Running jobs whose supervisors are reporting. A stale report cannot act on guard-stop."""

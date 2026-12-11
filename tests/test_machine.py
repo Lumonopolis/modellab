@@ -112,9 +112,20 @@ def test_below_the_floor_the_largest_process_is_stopped_then_memory_settles(lab,
     wait_for(lambda: told.exists() and f"(pid {large.pid}, " in told.read_text())
     watch.check()  # still short, but within the settle time
     assert not stopped(small)
+    watch.settled = 0.0
+    watch.check()  # a supervisor's settle time in guard.json holds as well
+    assert not stopped(small)
     (lab.root / "guard.json").write_text("{not json")  # an unreadable settle time holds nothing up
     watch.check()
     assert stopped(small)
+
+
+def test_a_settle_time_far_ahead_comes_from_a_clock_change_and_is_ignored(lab, monkeypatch, only_these):
+    watch = machine_guard(lab, monkeypatch)
+    child = hold(only_these, 64)
+    runs.write_json(lab.root / "guard.json", {"settle_until": time.time() + 10**6})
+    watch.check()
+    assert stopped(child)
 
 
 def test_with_memory_to_spare_nothing_is_stopped_or_reported(lab, monkeypatch, only_these, capsys):
@@ -188,7 +199,7 @@ def test_a_stop_does_not_depend_on_files(lab, monkeypatch, only_these, capsys):
     lab.configure(guard_least="32M")
     monkeypatch.setattr(macos, "available_memory", lambda: 0)
     watch = machine.MachineGuard(config.load()["local"])  # not prepared: the root and guard.lock do not exist
-    child = hold(only_these, 64)
+    small, child = hold(only_these, 48), hold(only_these, 64)
 
     def full(path, data):
         raise OSError(28, "No space left on device")
@@ -199,6 +210,7 @@ def test_a_stop_does_not_depend_on_files(lab, monkeypatch, only_these, capsys):
     out = capsys.readouterr().out
     assert "cannot write machine-guard.json: OSError: [Errno 28]" in out and "cannot open guard.lock" in out
     watch.check()
+    assert not stopped(small)  # the settle time holds, though guard.json could not be written
     assert capsys.readouterr().out.count("cannot write machine-guard.json") == 0  # logged once while it lasts
 
 
@@ -210,7 +222,19 @@ def test_while_a_supervisor_is_stopping_a_job_the_guard_stops_nothing(lab, monke
         watch.check()
         assert not stopped(child)
     watch.check()
-    assert stopped(child)
+    assert stopped(child) and watch.locked_since is None
+
+
+def test_a_lock_held_for_a_minute_does_not_keep_the_guard_from_stopping(lab, monkeypatch, only_these, capsys):
+    watch = machine_guard(lab, monkeypatch)
+    child = hold(only_these, 64)
+    with open(lab.root / "guard.lock", "a") as held:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        watch.check()
+        assert not stopped(child) and "waiting while a supervisor holds guard.lock" in capsys.readouterr().out
+        watch.locked_since -= 61
+        watch.check()
+        assert stopped(child) and "stopping without it" in capsys.readouterr().out
 
 
 def test_a_process_that_survives_is_logged_and_supervisors_act_again(lab, monkeypatch, only_these, capsys):
@@ -237,6 +261,7 @@ def test_a_process_it_may_not_signal_is_logged_as_that(lab, monkeypatch, only_th
         watch.check()
     assert f"machine guard may not signal {macos.path(child.pid)} (pid {child.pid}, " in capsys.readouterr().out
     assert not stopped(child) and (child.pid, macos.process(child.pid).start) in watch.survived
+    assert not (lab.root / "guard.json").exists() and not watch.settling()  # nothing was freed to settle
 
 
 def test_a_reading_that_fails_is_logged_with_its_traceback_and_the_guard_goes_on(lab, monkeypatch, only_these, capsys):
@@ -293,6 +318,9 @@ def test_supervisors_leave_the_shortage_to_a_live_machine_guard(lab):
     assert not (large / "guard-stop").exists() and not (lab.root / "guard.lock").exists()
     runs.write_json(lab.root / "machine-guard.json", {"updated": time.time(), "outside_first": False})
     assert not job.outside_goes_first()
+    runs.write_json(lab.root / "machine-guard.json", {"updated": time.time() - 60, "outside_first": True})
+    (lab.root / "machine-guard.json").write_text("{not json")
+    assert not job.outside_goes_first()  # an unreadable report is no report
     runs.write_json(lab.root / "machine-guard.json", {"updated": time.time() - 60, "outside_first": True})
     job.relieve_pressure("normal", 0)  # the guard stopped reporting: jobs yield as before
     assert "memory short" in runs.read_json(large / "guard-stop")["reason"]

@@ -31,6 +31,7 @@ from .config import format_size
 LABEL = "modellab.guard"
 _GONE_WAIT = 10  # seconds to wait for a stopped process to go
 _REPEAT = 60     # seconds after which a reading that still fails is logged again
+_LOCK_WAIT = 60  # seconds to wait for guard.lock; a supervisor holds it for 30 at most
 
 
 class MachineGuard:
@@ -45,6 +46,8 @@ class MachineGuard:
         self.noted = None       # what the last line written by note() was about
         self.failed = (None, 0.0)  # the last reading's error and when it was logged
         self.unwritten = set()  # files whose last write failed
+        self.settled = 0.0      # until when (time.monotonic) to wait after this guard's own stop
+        self.locked_since = None  # since when guard.lock has been held by another process
         self.output = threading.Lock()
         self.short = False
 
@@ -144,9 +147,15 @@ class MachineGuard:
         return found, jobs
 
     def settling(self):
-        """True within the settle time after a stop. An unreadable guard.json settles nothing."""
+        """True within the settle time after a stop: this guard's own, which it also keeps in
+        memory in case guard.json cannot be written, or one a supervisor recorded. An unreadable
+        guard.json settles nothing, nor does a time further ahead than one settle period, which
+        comes from a clock change."""
+        if time.monotonic() < self.settled:
+            return True
         try:
-            return time.time() < runs.read_json(self.root / "guard.json", {"settle_until": 0})["settle_until"]
+            until = runs.read_json(self.root / "guard.json", {"settle_until": 0})["settle_until"]
+            return time.time() < until <= time.time() + self.memory["settle"]
         except (OSError, ValueError, KeyError, TypeError):
             return False
 
@@ -160,8 +169,13 @@ class MachineGuard:
             if handle:
                 try:
                     fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                except BlockingIOError:
-                    return  # a supervisor is stopping a job; the next reading decides again
+                    self.locked_since = None
+                except BlockingIOError:  # a supervisor is stopping a job; the next reading decides again
+                    self.locked_since = self.locked_since or time.monotonic()
+                    if time.monotonic() < self.locked_since + _LOCK_WAIT:
+                        self.note("locked", f"{short}; waiting while a supervisor holds guard.lock")
+                        return
+                    self.note("lock held", f"guard.lock has been held for {_LOCK_WAIT} s; stopping without it")
             if self.settling():
                 return
             started = macos.command(victim.pid)
@@ -169,7 +183,9 @@ class MachineGuard:
                 outcome = "stopped" if self.kill(victim) else f"sent SIGKILL to, and {_GONE_WAIT} s later it is still there:"
             except PermissionError:
                 outcome = "may not signal"
-            self.write("guard.json", {"settle_until": time.time() + self.memory["settle"]})
+            if outcome != "may not signal":  # a signal that was refused freed nothing to settle
+                self.settled = time.monotonic() + self.memory["settle"]
+                self.write("guard.json", {"settle_until": time.time() + self.memory["settle"]})
         finally:
             if handle:
                 handle.close()

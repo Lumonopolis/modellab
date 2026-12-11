@@ -328,8 +328,10 @@ modellab guard --uninstall
 - To stop it, the guard takes `guard.lock`, waits up to 10 s for the process
   to go (one that has ended and only waits for its parent counts as gone),
   and records the settle time in `guard.json`. It respects a settle time a
-  supervisor recorded. A process it could not stop is logged and not tried
-  again, and supervisors act as they did before.
+  supervisor recorded. If another process holds `guard.lock` for a minute
+  (a supervisor holds it for 30 s at most), it stops the process without the
+  lock. A process it could not stop is logged and not tried again, and
+  supervisors act as they did before.
 - Each stop is logged with the process's path, PID, footprint and command
   line. `guard_notify`, if set, runs with that line as its last argument,
   while the guard keeps reading; a failing command is logged and the stop
@@ -413,9 +415,11 @@ What the guard cannot do:
   fast enough to starve every process can outrun it. It reads only this
   user's processes and judges each process alone, so memory spread over many
   processes, such as a browser's, or held by another user, is not seen as one
-  cause. It stops one process, not that process's children. When the largest
-  process is one it spares, such as a model server inside an app, or holds
-  less than `guard_least`, it stops nothing.
+  cause: the largest single process, if it holds at least `guard_least`, may
+  then be stopped though something else used the rest. It stops one process,
+  not that process's children. When the largest process is one it spares,
+  such as a model server inside an app, or holds less than `guard_least`, it
+  stops nothing. A job whose supervisor has died still counts as a job.
 - MLX's memory limit is soft: MLX keeps under it where it can, but does not
   refuse memory. The outside guard reads footprints twice a second, so one
   very large allocation can outrun it. The in-process caps, set before the job
