@@ -7,8 +7,8 @@ Resumable jobs yield to the others: queued jobs pass them, a job that does not f
 stop them, and they are stopped first when memory is short.
 
 The machine guard (`modellab guard`, machine.py) is the one part that stops a process outside
-ModelLab: the largest one it may stop, once less than the floor is available, and only if
-that process holds more than every running ModelLab job. Otherwise ModelLab jobs yield first.
+ModelLab: this user's largest process, once less than the floor is available, and only if it
+may be stopped and holds more than every running ModelLab job. Otherwise ModelLab jobs yield first.
 """
 
 from collections import deque
@@ -30,7 +30,7 @@ class Outside:
     start: int
     footprint: int
     path: str | None       # its executable; None once it is gone
-    managed: bool = False  # it carries MODELLAB_RUN_ID: a ModelLab job's process, its supervisor's to stop
+    managed: bool = False  # a ModelLab job's process (it carries MODELLAB_RUN_ID), or its command is unreadable
 
 
 @dataclass(frozen=True)
@@ -138,18 +138,26 @@ def pressure_victim(jobs):
     return max(jobs, key=lambda job: (max(job.footprint / job.budget, 1.0), job.resumable, job.footprint)).run_id
 
 
+def stoppable(process, spare=()):
+    """False for a process the machine guard never stops: a ModelLab job's, one it cannot read,
+    macOS's own, a program in an Applications folder (it may hold work its user has not
+    saved; Xcode's command-line tools are not such programs), or one under a `spare` folder."""
+    path = process.path
+    if process.managed or not path or path.startswith(tuple(spare)):
+        return False
+    if path.startswith(SYSTEM) and not path.startswith("/usr/local/"):
+        return False
+    return "/Applications/" not in path or "/Contents/Developer/" in path
+
+
 def outside_victim(processes, least, spare=()):
-    """The process the machine guard may stop: the largest of at least `least` bytes that is
-    not a ModelLab job's, macOS's own, in an Applications folder, or under a `spare` folder.
-    None when there is none. An app is spared because it may hold work its user has not saved."""
-    def stoppable(process):
-        path = process.path
-        if process.managed or process.footprint < least or not path:
-            return False
-        if path.startswith(SYSTEM) and not path.startswith("/usr/local/"):
-            return False
-        return "/Applications/" not in path and not path.startswith(tuple(spare))
-    return max(filter(stoppable, processes), key=lambda process: process.footprint, default=None)
+    """The process the machine guard may stop: this user's largest, if it holds at least
+    `least` bytes and is stoppable. None otherwise: when the largest process is spared,
+    stopping a smaller one would cost a bystander and leave the cause running."""
+    largest = max(processes, key=lambda process: process.footprint, default=None)
+    if largest is None or largest.footprint < least or not stoppable(largest, spare):
+        return None
+    return largest
 
 
 def outside_first(footprint, jobs):

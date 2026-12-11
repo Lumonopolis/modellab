@@ -2,13 +2,14 @@
 
 `modellab guard` runs until it is stopped, one per host root. Job supervisors guard only
 ModelLab's own jobs; a process started any other way can still take the machine down. Once
-less than the floor is available, the guard stops (SIGKILL) the largest process it may stop
-(guard.outside_victim), if that process holds more than every running ModelLab job. While it
-says so in machine-guard.json, supervisors leave the shortage to it and stop no job. It then
-records the settle time the supervisors also respect.
+less than the floor is available, the guard stops (SIGKILL) this user's largest process, if it
+may (guard.outside_victim) and if that process holds more than every running ModelLab job.
+While it says so in machine-guard.json, supervisors leave the shortage to it and stop no job.
+It then records the settle time the supervisors also respect.
 
-It reads memory through sysctl and libproc and starts no process before a stop. macOS's
-pressure level decides nothing here: it has read critical with a quarter of memory available.
+It reads memory through sysctl and libproc and starts no process before a stop. A stop does
+not depend on writing a file, since a full disk is one way a Mac runs short. macOS's pressure
+level decides nothing here: it has read critical with a quarter of memory available.
 """
 
 import fcntl
@@ -17,6 +18,7 @@ import plistlib
 import signal
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -33,13 +35,19 @@ class MachineGuard:
         total = macos.total_memory()
         self.floor = host.size("floor", total)
         self.least = host.size("guard_least", total)
-        self.spare = [str(Path(folder).expanduser()).rstrip("/") + "/" for folder in self.memory["guard_spare"]]
-        self.read = {}     # (pid, start time) -> (path, whether it is a ModelLab job's process)
-        self.noted = None  # what the last line written by note() was about
+        # proc_pidpath gives real paths, so a spared folder is compared as its real path too.
+        self.spare = [f"{Path(folder).expanduser().resolve()}/" for folder in self.memory["guard_spare"]]
+        self.survived = set()  # (pid, start time) of processes still there after SIGKILL
+        self.noted = None      # what the last line written by note() was about
         self.short = False
 
-    def run(self):
+    def prepare(self):
+        """Create what a stop needs while the disk still has room."""
         self.root.mkdir(parents=True, exist_ok=True)
+        (self.root / "guard.lock").touch()
+
+    def run(self):
+        self.prepare()
         with open(self.root / "machine-guard.lock", "a") as lock:
             if not self.dry_run:
                 try:
@@ -49,10 +57,18 @@ class MachineGuard:
             first = guard.outside_victim(self.outside(), self.least, self.spare)
             self.note("start", f"watching{' (dry run: stops nothing)' if self.dry_run else ''}: "
                                f"{format_size(macos.memory_state()[1])} available, floor {format_size(self.floor)}; "
-                               f"the largest process it may stop now: {describe(first) if first else 'none'}")
+                               f"the process it would stop now: {describe(first) if first else 'none'}")
             while True:
-                self.check()
+                self.poll()
                 time.sleep(self.memory["poll"])
+
+    def poll(self):
+        """One reading. An error is logged and the guard goes on: ending here would leave the
+        machine unwatched."""
+        try:
+            self.check()
+        except Exception as error:
+            self.note(("error", repr(error)), f"this reading failed; the guard goes on: {type(error).__name__}: {error}")
 
     def check(self):
         available = macos.memory_state()[1]
@@ -64,12 +80,20 @@ class MachineGuard:
             return
         self.short = True
         short = f"memory short: {format_size(available)} available (floor {format_size(self.floor)})"
-        victim = guard.outside_victim(self.outside(), self.least, self.spare)
+        processes = self.outside()
+        victim = guard.outside_victim(processes, self.least, self.spare)
+        if victim and (victim.pid, victim.start) in self.survived:
+            self.report(False)
+            self.note(("survived", victim.pid), f"{short}; nothing stopped: {describe(victim)} is still there after SIGKILL")
+            return
         jobs = supervisor.running_jobs(self.root, self.memory["poll"]) if victim else []
         first = victim is not None and guard.outside_first(victim.footprint, jobs)
         self.report(first)
         if victim is None:
-            self.note("none", f"{short}; no process outside ModelLab of at least {format_size(self.least)} to stop")
+            largest = max(processes, key=lambda process: process.footprint, default=None)
+            why = (f"the largest process, {describe(largest)}, is spared" if largest
+                   else f"no process of this user holds at least {format_size(self.least)}")
+            self.note(("none", largest and largest.pid), f"{short}; nothing stopped: {why}")
         elif not first:
             self.note("jobs", f"{short}; a ModelLab job holds more than {describe(victim)}; ModelLab jobs yield first")
         elif self.dry_run:
@@ -80,22 +104,26 @@ class MachineGuard:
     def report(self, outside_first):
         """Tell the supervisors whether an outside process goes before their jobs."""
         if not self.dry_run:
-            runs.write_json(self.root / "machine-guard.json", {"updated": time.time(), "outside_first": outside_first})
+            self.write("machine-guard.json", {"updated": time.time(), "outside_first": outside_first})
+
+    def write(self, name, data):
+        """Write a file under the root. A failure is logged and never keeps a stop from happening."""
+        try:
+            runs.write_json(self.root / name, data)
+        except OSError as error:
+            self.note(("write", name, error.errno), f"cannot write {name}: {type(error).__name__}: {error}")
 
     def outside(self):
-        """Every process of this user that is large enough to stop, as guard.Outside."""
-        found, read = [], {}
+        """Every process of this user that holds at least guard_least, as guard.Outside. Read
+        anew each time: a process keeps its PID and start time when it becomes another program."""
+        found = []
         for pid in macos.user_processes():
             info = macos.process(pid)
             if not info or info.footprint < self.least or pid == os.getpid():
                 continue
-            key = (pid, info.start)
-            if key not in self.read:
-                started = macos.command(pid)
-                self.read[key] = (macos.path(pid), bool(started) and "MODELLAB_RUN_ID" in started[1])
-            read[key] = self.read[key]
-            found.append(guard.Outside(pid, info.start, info.footprint, *read[key]))
-        self.read = read
+            started = macos.command(pid)
+            managed = started is None or "MODELLAB_RUN_ID" in started[1]
+            found.append(guard.Outside(pid, info.start, info.footprint, macos.path(pid), managed))
         return found
 
     def stop(self, victim, short):
@@ -108,13 +136,16 @@ class MachineGuard:
                 return
             started = macos.command(victim.pid)
             gone = self.kill(victim)
-            runs.write_json(self.root / "guard.json", {"settle_until": time.time() + self.memory["settle"]})
+            self.write("guard.json", {"settle_until": time.time() + self.memory["settle"]})
+        if not gone:
+            self.survived.add((victim.pid, victim.start))
         outcome = "stopped" if gone else f"sent SIGKILL to, and {_GONE_WAIT} s later it is still there:"
         message = f"ModelLab machine guard {outcome} {describe(victim)}; {short}."
         if started and started[0]:
             message += f" Command: {' '.join(started[0])[:300]}"
         self.note(("stop", victim.pid, victim.start, gone), message)
-        self.tell(message)
+        if self.memory["guard_notify"]:  # in a thread: the guard keeps reading while the command runs
+            threading.Thread(target=self.tell, args=(message,), daemon=True).start()
 
     def kill(self, victim):
         """SIGKILL the process while it is still the one that was read. True once it is gone,
@@ -127,16 +158,16 @@ class MachineGuard:
                 os.kill(victim.pid, signal.SIGKILL)
             except ProcessLookupError:
                 return True
+            except PermissionError:
+                return False
             time.sleep(0.1)
         return True
 
     def tell(self, message):
         """Run guard_notify with the message as its last argument. A failure is logged."""
-        if not self.memory["guard_notify"]:
-            return
         try:
             done = subprocess.run([*self.memory["guard_notify"], message], stdin=subprocess.DEVNULL,
-                                  capture_output=True, text=True, timeout=30)
+                                  capture_output=True, text=True, errors="replace", timeout=30)
             problem = f"exit {done.returncode}: {(done.stderr or done.stdout).strip()[-300:]}" if done.returncode else None
         except (OSError, subprocess.TimeoutExpired) as error:
             problem = f"{type(error).__name__}: {error}"
@@ -146,8 +177,11 @@ class MachineGuard:
     def note(self, about, line):
         """Write a line to the log, once until a line about something else is written."""
         if about != self.noted:
-            print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {line}", flush=True)
             self.noted = about
+            try:
+                print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {line}", flush=True)
+            except OSError:
+                pass  # the log cannot be written, as on a full disk; the guard still acts
 
 
 def describe(process):
@@ -159,7 +193,8 @@ def agent_path():
 
 
 def agent(host, dry_run=False):
-    """The launchd job that runs the guard: started at login and restarted if it ends."""
+    """The launchd job that runs the guard: started at login and restarted if it ends. There
+    is one per user, whatever the host root."""
     log = str(host.root / "machine-guard.log")
     return {
         "Label": LABEL,
@@ -176,13 +211,27 @@ def agent(host, dry_run=False):
 
 
 def install(host, dry_run=False):
+    try:  # a mistake in the settings shows here, not in a job that keeps restarting
+        MachineGuard(host, dry_run)
+    except ValueError as error:
+        raise SystemExit(f"The machine guard was not installed: {error}") from None
     uninstall()
     host.root.mkdir(parents=True, exist_ok=True)
     agent_path().parent.mkdir(parents=True, exist_ok=True)
     agent_path().write_bytes(plistlib.dumps(agent(host, dry_run)))
-    subprocess.run(["launchctl", "bootstrap", f"gui/{os.getuid()}", str(agent_path())], check=True)
-    print(f"The machine guard runs now and from each login{' (dry run: it stops nothing)' if dry_run else ''}. "
-          f"Log: {host.root / 'machine-guard.log'}")
+    target = f"gui/{os.getuid()}"
+    loaded = subprocess.run(["launchctl", "bootstrap", target, str(agent_path())], capture_output=True, text=True)
+    log = host.root / "machine-guard.log"
+    deadline = time.monotonic() + 5
+    while loaded.returncode == 0 and "state = running" not in _launchctl_print(target) and time.monotonic() < deadline:
+        time.sleep(0.1)
+    if loaded.returncode != 0 or "state = running" not in _launchctl_print(target):
+        raise SystemExit(f"The machine guard did not start: {loaded.stderr.strip() or f'see {log}'}")
+    print(f"The machine guard runs now and from each login{' (dry run: it stops nothing)' if dry_run else ''}. Log: {log}")
+
+
+def _launchctl_print(target):
+    return subprocess.run(["launchctl", "print", f"{target}/{LABEL}"], capture_output=True, text=True).stdout
 
 
 def uninstall():

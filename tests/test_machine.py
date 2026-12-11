@@ -58,20 +58,33 @@ def running_job(lab, footprint):
     return path, lock
 
 
-def test_the_guard_may_stop_the_largest_process_that_is_not_spared():
-    def process(pid, size, path, managed=False):
-        return guard.Outside(pid, 1, size, path, managed)
+def wait_for(predicate, timeout=10):
+    deadline = time.monotonic() + timeout
+    while not predicate():
+        assert time.monotonic() < deadline
+        time.sleep(0.05)
 
-    runaway = process(1, 90 * G, "/opt/homebrew/Cellar/python/Python.app/Contents/MacOS/Python")
-    others = [process(2, 99 * G, "/Applications/Editor.app/Contents/MacOS/Editor"),
-              process(3, 99 * G, "/Users/me/Applications/Tool.app/Contents/MacOS/Tool"),
-              process(4, 99 * G, "/System/Library/Frameworks/x"), process(5, 99 * G, "/usr/libexec/x"),
-              process(6, 99 * G, "/Users/me/env/bin/python", managed=True), process(7, 99 * G, None),
-              process(8, 99 * G, "/Users/me/keep/bin/server"), process(9, 5 * G, "/usr/local/bin/python")]
-    assert guard.outside_victim([*others, runaway], 6 * G, ["/Users/me/keep/"]) == runaway
-    assert guard.outside_victim(others, 6 * G, ["/Users/me/keep/"]) is None
-    assert guard.outside_victim(others, 4 * G, ["/Users/me/keep/"]).pid == 9  # /usr/local is not macOS's own
-    assert guard.outside_victim(others, 6 * G).pid == 8
+
+def test_the_guard_may_stop_only_the_largest_process_and_only_if_it_is_not_spared():
+    def process(size, path, managed=False):
+        return guard.Outside(1, 1, size, path, managed)
+
+    runaway = process(90 * G, "/opt/homebrew/Cellar/python/Python.app/Contents/MacOS/Python")
+    bystander = process(20 * G, "/Users/me/bin/server")
+    spare = ["/Users/me/keep/"]
+    assert guard.outside_victim([bystander, runaway], 6 * G, spare) == runaway
+    assert guard.outside_victim([runaway], 91 * G, spare) is None  # smaller than guard_least
+    assert guard.outside_victim([], 6 * G, spare) is None
+    for spared in (process(99 * G, "/Applications/Editor.app/Contents/MacOS/Editor"),
+                   process(99 * G, "/Users/me/Applications/Tool.app/Contents/MacOS/Tool"),
+                   process(99 * G, "/System/Library/Frameworks/x"), process(99 * G, "/usr/libexec/x"),
+                   process(99 * G, "/Users/me/env/bin/python", managed=True), process(99 * G, None),
+                   process(99 * G, "/Users/me/keep/bin/server")):
+        assert not guard.stoppable(spared, spare)
+        assert guard.outside_victim([spared, runaway, bystander], 6 * G, spare) is None  # never a bystander instead
+    for tool in ("/usr/local/bin/python", "/Applications/Xcode.app/Contents/Developer/usr/bin/python3",
+                 "/Users/me/keep-out/bin/server"):
+        assert guard.outside_victim([process(99 * G, tool), runaway], 6 * G, spare).path == tool
 
 
 def test_an_outside_process_goes_first_only_if_it_holds_more_than_every_job():
@@ -99,6 +112,7 @@ def test_below_the_floor_the_largest_outside_process_is_stopped_then_memory_sett
     small, large = hold(only_these, 64), hold(only_these, 256)
     watch.check()
     assert stopped(large) and not stopped(small)
+    wait_for(told.exists)
     assert runs.read_json(lab.root / "guard.json")["settle_until"] > time.time()
     assert runs.read_json(lab.root / "machine-guard.json")["outside_first"] is True
     line = capsys.readouterr().out
@@ -143,9 +157,11 @@ def test_an_outside_process_that_holds_more_than_every_job_is_stopped(lab, monke
 def test_a_modellab_jobs_own_process_is_left_to_its_supervisor(lab, monkeypatch, only_these, capsys):
     watch = machine_guard(lab, monkeypatch)
     child = hold(only_these, 64, MODELLAB_RUN_ID="20260101-000000-abcd")
+    bystander = hold(only_these, 48)
     watch.check()
-    assert not stopped(child)
-    assert "no process outside ModelLab of at least 32.0M" in capsys.readouterr().out
+    assert not stopped(child) and not stopped(bystander)  # the largest is spared: no smaller one goes instead
+    assert runs.read_json(lab.root / "machine-guard.json")["outside_first"] is False
+    assert f"nothing stopped: the largest process, {macos.path(child.pid)} (pid {child.pid}, " in capsys.readouterr().out
 
 
 def test_a_dry_run_stops_nothing_and_tells_supervisors_nothing(lab, monkeypatch, only_these, capsys):
@@ -170,7 +186,70 @@ def test_a_failing_notify_command_is_logged_and_the_stop_stands(lab, monkeypatch
     child = hold(only_these, 64)
     watch.check()
     assert stopped(child)
+    wait_for(lambda: isinstance(watch.noted, tuple) and watch.noted[0] == "notify")
     assert "guard_notify failed: exit 1: no route" in capsys.readouterr().out
+
+
+def test_a_stop_does_not_depend_on_writing_files(lab, monkeypatch, only_these, capsys):
+    watch = machine_guard(lab, monkeypatch)
+    child = hold(only_these, 64)
+
+    def full(path, data):
+        raise OSError(28, "No space left on device")
+
+    watch.prepare()
+    monkeypatch.setattr(runs, "write_json", full)
+    watch.check()
+    assert stopped(child)
+    assert "cannot write machine-guard.json: OSError: [Errno 28]" in capsys.readouterr().out
+
+
+def test_while_a_supervisor_is_stopping_a_job_the_guard_stops_nothing(lab, monkeypatch, only_these):
+    watch = machine_guard(lab, monkeypatch)
+    child = hold(only_these, 64)
+    lab.root.mkdir(parents=True, exist_ok=True)
+    with open(lab.root / "guard.lock", "a") as held:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        watch.check()
+        assert not stopped(child)
+    watch.check()
+    assert stopped(child)
+
+
+def test_a_process_that_survives_is_logged_and_supervisors_act_again(lab, monkeypatch, only_these, capsys):
+    watch = machine_guard(lab, monkeypatch)
+    child = hold(only_these, 64)
+    monkeypatch.setattr(watch, "kill", lambda victim: False)
+    watch.check()
+    assert "sent SIGKILL to, and 10 s later it is still there" in capsys.readouterr().out
+    runs.write_json(lab.root / "guard.json", {"settle_until": 0})
+    watch.check()
+    assert runs.read_json(lab.root / "machine-guard.json")["outside_first"] is False
+    assert f"(pid {child.pid}, " in capsys.readouterr().out and not stopped(child)
+
+
+def test_a_reading_that_fails_is_logged_and_the_guard_goes_on(lab, monkeypatch, only_these, capsys):
+    watch = machine_guard(lab, monkeypatch)
+    child = hold(only_these, 64)
+
+    def broken():
+        raise OSError("sysctl failed")
+
+    working = macos.memory_state
+    monkeypatch.setattr(macos, "memory_state", broken)
+    watch.poll()
+    watch.poll()
+    assert capsys.readouterr().out.count("this reading failed; the guard goes on: OSError: sysctl failed") == 1
+    monkeypatch.setattr(macos, "memory_state", working)
+    watch.poll()
+    assert stopped(child)
+
+
+def test_a_spared_folder_is_compared_as_its_real_path(lab, monkeypatch, tmp_path):
+    (tmp_path / "real").mkdir()
+    (tmp_path / "link").symlink_to(tmp_path / "real")
+    watch = machine_guard(lab, monkeypatch, guard_spare=[str(tmp_path / "link")])
+    assert watch.spare == [f"{(tmp_path / 'real').resolve()}/"]
 
 
 def test_supervisors_leave_the_shortage_to_a_live_machine_guard(lab):
@@ -206,16 +285,20 @@ def test_the_launchd_agent_runs_the_guard_and_keeps_it_alive(lab):
     assert machine.agent(host)["ProgramArguments"][-1] == "local"
 
 
-def test_the_command_watches_until_stopped_and_only_one_guard_runs_per_root(lab):
-    def start(*flags):
-        return subprocess.Popen([sys.executable, CLI, "guard", *flags], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+def test_only_one_guard_runs_per_root(lab, monkeypatch):
+    watch = machine_guard(lab, monkeypatch, available=2**50)
+    lab.root.mkdir(parents=True, exist_ok=True)
+    with open(lab.root / "machine-guard.lock", "a") as held:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        with pytest.raises(SystemExit, match="already runs"):
+            watch.run()
 
-    first = start()
-    assert "watching: " in first.stdout.readline()
-    second = start()
-    assert second.wait(timeout=10) == 1 and "already runs" in second.stderr.read()
-    dry = start("--dry-run")
-    assert "watching (dry run: stops nothing): " in dry.stdout.readline()
-    for guard_process in (first, dry):
-        guard_process.terminate()
-        guard_process.wait(timeout=10)
+
+def test_the_command_watches_in_a_dry_run(lab):
+    """Only a dry run is started as a real command: it reads this Mac's processes and stops none."""
+    dry = subprocess.Popen([sys.executable, CLI, "guard", "--dry-run"], stdout=subprocess.PIPE, text=True)
+    try:
+        assert "watching (dry run: stops nothing): " in dry.stdout.readline()
+    finally:
+        dry.terminate()
+        dry.wait(timeout=10)

@@ -303,29 +303,41 @@ modellab guard --uninstall
 
 - Every `poll` seconds it reads available memory (`kern.memorystatus_level`).
   At or above the `floor` it does nothing else.
-- Below the floor it picks the largest process of this user that it may stop.
-  It never stops: a process smaller than `guard_least` (5% of RAM); a ModelLab
-  job's process (its environment carries `MODELLAB_RUN_ID`); macOS's own
-  programs (`/System`, `/bin`, `/sbin`, and `/usr` except `/usr/local`); a
-  program in an Applications folder, which may hold unsaved work; a program
-  under a `guard_spare` folder.
+- Below the floor it reads this user's largest process, and may stop only
+  that one. It does not stop it if it holds less than `guard_least` (5% of
+  RAM), or if it is: a ModelLab job's process (its environment carries
+  `MODELLAB_RUN_ID`); a process whose command cannot be read; one of macOS's
+  own programs (`/System`, `/bin`, `/sbin`, and `/usr` except `/usr/local`); a
+  program in an Applications folder, which may hold unsaved work (Xcode's
+  command-line tools, under `Contents/Developer`, are not spared); or a
+  program under a `guard_spare` folder. When the largest process is spared,
+  nothing is stopped: stopping a smaller one would cost a bystander and leave
+  the cause running. The log names the spared process.
 - If that process holds more than every running ModelLab job, the guard stops
   it (`SIGKILL`, that one process) and says so in `<root>/machine-guard.json`.
   While that report is fresh, supervisors stop no job for short memory.
   Otherwise ModelLab jobs yield first, as they do without the guard, and the
-  process goes once no running job holds more than it.
+  process goes once no running job holds more than it. A supervisor that
+  reads the shortage before the guard's first report, or that still runs code
+  from before this guard, may stop one job first.
 - To stop it, the guard takes `guard.lock`, waits up to 10 s for the process
   to go (one that has ended and only waits for its parent counts as gone),
   and records the settle time in `guard.json`. It respects a settle time a
-  supervisor recorded.
+  supervisor recorded. A process still there after 10 s is logged and not
+  tried again, and supervisors act as they did before.
 - Each stop is logged with the process's path, PID, footprint and command
-  line. `guard_notify`, if set, runs with that line as its last argument; a
-  failing command is logged and the stop stands. `--install` logs to
-  `<root>/machine-guard.log`.
+  line. `guard_notify`, if set, runs with that line as its last argument,
+  while the guard keeps reading; a failing command is logged and the stop
+  stands. `--install` logs to `<root>/machine-guard.log`.
+- A stop needs no file to be written, since a full disk is one way a Mac
+  runs short: a report or settle time that cannot be written is logged. A
+  reading that fails is logged and the guard goes on.
 - The pressure level decides nothing here. On one Mac it read critical with
   35 GiB of 128 available; stopping someone's process on that would be wrong.
 - It reads through sysctl and libproc and starts no process before a stop.
   The launchd agent is `Interactive`, so launchd does not throttle it.
+  `--install` checks the settings first and confirms that launchd reports
+  the job running. There is one agent per user.
 - A report in `machine-guard.json` older than five polls is ignored, so when
   the guard stops or hangs, supervisors act as they did before.
 - macOS has nothing built in for this (macOS 26, 2026-12): `setrlimit` refuses
@@ -391,8 +403,8 @@ What the guard cannot do:
   such a script only once memory is already short.
 - The machine guard runs as the user and cannot raise its own priority: a fill
   fast enough to starve every process can outrun it. It stops one process, not
-  that process's children, and never a program in an Applications folder, so a
-  model server inside an app is not stopped.
+  that process's children. When the largest process is one it spares, such as
+  a model server inside an app, it stops nothing.
 - MLX's memory limit is soft: MLX keeps under it where it can, but does not
   refuse memory. The outside guard reads footprints twice a second, so one
   very large allocation can outrun it. The in-process caps, set before the job
@@ -458,11 +470,14 @@ Each step is one reviewed change.
   - `ps` keeps an older live run listed and gives JSON records; a fixed record
     pins the row text that programs read for a server's URL.
   - the machine guard, with real processes and injected readings: below the
-    floor it stops the largest outside process, runs the notify command and
-    records the settle time; it leaves a ModelLab job's process alone, and
-    everything in a dry run; a job that holds more yields first; supervisors
-    stop no job while its report is fresh and act again once it is stale; a
-    second guard on the same root refuses to start.
+    floor it stops the largest process, runs the notify command and records
+    the settle time; when the largest is a ModelLab job's process it stops
+    nothing, not a smaller one either; a dry run stops nothing; a job that
+    holds more yields first; it stops nothing while a supervisor holds
+    `guard.lock`; it still stops when no file can be written; a failed reading
+    and a process that survives are logged; supervisors stop no job while its
+    report is fresh and act again once it is stale; a second guard on the
+    same root refuses to start. Tests start only a dry run as a real command.
 - Not tested on a real machine: critical pressure, and the machine guard below
   a real floor. Driving a Mac that is in use that far risks the crash the guard
   exists to prevent; the decisions are tested with injected readings instead.
