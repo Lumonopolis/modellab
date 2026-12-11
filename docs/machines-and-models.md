@@ -149,7 +149,8 @@ standard error.
 ModelLab jobs yield first. Apart from killing a job that passes its own budget,
 the guard stops jobs only when memory or disk space is actually short, and only
 ModelLab's own jobs. It never blocks or stops other work on the machine. Among
-ModelLab jobs, resumable ones yield to the others.
+ModelLab jobs, resumable ones yield to the others. The one exception is the
+machine guard (below), which runs only where the machine's owner starts it.
 
 A job started with `--resumable` promises to resume from its own checkpoints.
 When it is stopped to give memory or disk back, it goes back in the queue and starts
@@ -286,6 +287,52 @@ with `modellab wait`, again if that wait is cut off. Exit status:
 - 255: SSH failed or dropped; the runs go on. How soon SSH notices a dropped
   link depends on its keepalive settings (`ServerAliveInterval`).
 
+### Machine guard
+
+Supervisors guard only ModelLab's jobs. A process started any other way has no
+budget and can still take the machine down: on 2026-12-08 a script run directly
+(a 2B-parameter model on PyTorch's MPS backend) reached 90 GiB in under three
+minutes on a 128 GiB Mac, which then froze. `modellab guard` is the backstop.
+It is off until the machine's owner starts it:
+
+```sh
+modellab guard --dry-run      # log what it would stop; stop nothing
+modellab guard --install      # a launchd agent: now, from each login, and again if it ends
+modellab guard --uninstall
+```
+
+- Every `poll` seconds it reads available memory (`kern.memorystatus_level`).
+  At or above the `floor` it does nothing else.
+- Below the floor it picks the largest process of this user that it may stop.
+  It never stops: a process smaller than `guard_least` (5% of RAM); a ModelLab
+  job's process (its environment carries `MODELLAB_RUN_ID`); macOS's own
+  programs (`/System`, `/bin`, `/sbin`, and `/usr` except `/usr/local`); a
+  program in an Applications folder, which may hold unsaved work; a program
+  under a `guard_spare` folder.
+- If that process holds more than every running ModelLab job, the guard stops
+  it (`SIGKILL`, that one process) and says so in `<root>/machine-guard.json`.
+  While that report is fresh, supervisors stop no job for short memory.
+  Otherwise ModelLab jobs yield first, as they do without the guard, and the
+  process goes once no running job holds more than it.
+- To stop it, the guard takes `guard.lock`, waits up to 10 s for the process
+  to go (one that has ended and only waits for its parent counts as gone),
+  and records the settle time in `guard.json`. It respects a settle time a
+  supervisor recorded.
+- Each stop is logged with the process's path, PID, footprint and command
+  line. `guard_notify`, if set, runs with that line as its last argument; a
+  failing command is logged and the stop stands. `--install` logs to
+  `<root>/machine-guard.log`.
+- The pressure level decides nothing here. On one Mac it read critical with
+  35 GiB of 128 available; stopping someone's process on that would be wrong.
+- It reads through sysctl and libproc and starts no process before a stop.
+  The launchd agent is `Interactive`, so launchd does not throttle it.
+- A report in `machine-guard.json` older than five polls is ignored, so when
+  the guard stops or hangs, supervisors act as they did before.
+- macOS has nothing built in for this (macOS 26, 2026-12): `setrlimit` refuses
+  memory limits below hundreds of GiB on Apple Silicon, a per-process footprint
+  limit (`memorystatus_control`) needs root, and the system's own killer took
+  about 200 idle daemons and left the 90 GiB process running.
+
 ### Records
 
 Status, exit code, peak footprint, bytes written, any guard action and every
@@ -340,7 +387,12 @@ for the model's path. For a remote host, forward the port with
 What the guard cannot do:
 
 - It protects only jobs started with `modellab run` or `modellab serve`. A
-  script run directly gets nothing.
+  script run directly gets no budget. The machine guard, where it runs, stops
+  such a script only once memory is already short.
+- The machine guard runs as the user and cannot raise its own priority: a fill
+  fast enough to starve every process can outrun it. It stops one process, not
+  that process's children, and never a program in an Applications folder, so a
+  model server inside an app is not stopped.
 - MLX's memory limit is soft: MLX keeps under it where it can, but does not
   refuse memory. The outside guard reads footprints twice a second, so one
   very large allocation can outrun it. The in-process caps, set before the job
@@ -405,9 +457,16 @@ Each step is one reviewed change.
     names `host init` for older code, and ends at its timeout on a silent link;
   - `ps` keeps an older live run listed and gives JSON records; a fixed record
     pins the row text that programs read for a server's URL.
-- Not tested on a real machine: critical pressure. Driving a Mac that is in use
-  into critical pressure risks the crash the guard exists to prevent; the
-  decision is tested with injected readings instead.
+  - the machine guard, with real processes and injected readings: below the
+    floor it stops the largest outside process, runs the notify command and
+    records the settle time; it leaves a ModelLab job's process alone, and
+    everything in a dry run; a job that holds more yields first; supervisors
+    stop no job while its report is fresh and act again once it is stale; a
+    second guard on the same root refuses to start.
+- Not tested on a real machine: critical pressure, and the machine guard below
+  a real floor. Driving a Mac that is in use that far risks the crash the guard
+  exists to prevent; the decisions are tested with injected readings instead.
+  The machine guard is not yet proven by use.
 - Remote integration, on the M5: `host init` capability report, a remote job
   returned with `fetch` (`MODELLAB_TEST_REMOTE=<host>`), and the guard killing
   a GPU job there.

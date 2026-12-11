@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- `modellab guard` is a machine guard for processes started outside ModelLab. Once less than
+  the memory floor is available, it stops the largest such process, if that process holds more
+  than every running ModelLab job; otherwise ModelLab jobs yield first, as before. It never
+  stops apps, macOS's own programs or a ModelLab job's processes. `--dry-run` logs what it
+  would stop; `--install` runs it as a launchd agent. New settings: `guard_least`,
+  `guard_spare`, `guard_notify`. It is off until started.
 - Reports omit unscored and excluded epochs from averages, retain zeroed scores even when
   the original run failed, and list each kind separately. Infinite scores and logs with no
   finite scores are refused. Zeroed scores disable the constant-answer baseline.

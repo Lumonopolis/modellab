@@ -88,20 +88,51 @@ def _listpids(kind, argument):
 _procargs = None
 
 
+def _arguments(pid):
+    """The process's KERN_PROCARGS2 data after its argument count, or None if unreadable."""
+    global _procargs
+    if _procargs is None:
+        _procargs = ctypes.create_string_buffer(_sysctl_mib((_CTL_KERN, _KERN_ARGMAX), ctypes.c_int))
+    mib = (ctypes.c_int * 3)(_CTL_KERN, _KERN_PROCARGS2, pid)
+    size = ctypes.c_size_t(len(_procargs))
+    if _libc.sysctl(mib, 3, _procargs, ctypes.byref(size), None, 0) != 0 or size.value < 4:
+        return None
+    return int.from_bytes(_procargs.raw[:4], "little"), _procargs.raw[4:size.value]
+
+
 def environment_has(pid, entry):
     """True if the process's environment holds entry ('NAME=value'), False if not, None if unreadable.
 
     macOS hides the environment of Apple platform binaries such as /bin/sleep; their
     readable data holds only the path and arguments, so they read as False.
     """
-    global _procargs
-    if _procargs is None:
-        _procargs = ctypes.create_string_buffer(_sysctl_mib((_CTL_KERN, _KERN_ARGMAX), ctypes.c_int))
-    mib = (ctypes.c_int * 3)(_CTL_KERN, _KERN_PROCARGS2, pid)
-    size = ctypes.c_size_t(len(_procargs))
-    if _libc.sysctl(mib, 3, _procargs, ctypes.byref(size), None, 0) != 0:
+    read = _arguments(pid)
+    return None if read is None else entry.encode() in read[1].split(b"\0")
+
+
+def command(pid):
+    """(arguments, environment) the process was started with, or None if unreadable. The
+    environment of an Apple platform binary reads as empty (see environment_has)."""
+    read = _arguments(pid)
+    if read is None:
         return None
-    return entry.encode() in _procargs.raw[4:size.value].split(b"\0")
+    count, data = read
+    parts = data.partition(b"\0")[2].lstrip(b"\0").split(b"\0")
+    environment = {}
+    for entry in parts[count:]:
+        name, found, value = entry.partition(b"=")
+        if not found:
+            break
+        environment[os.fsdecode(name)] = os.fsdecode(value)
+    return [os.fsdecode(part) for part in parts[:count]], environment
+
+
+def path(pid):
+    """The process's executable, or None once it is gone."""
+    buffer = ctypes.create_string_buffer(4096)  # PROC_PIDPATHINFO_MAXSIZE
+    if _libproc.proc_pidpath(pid, buffer, len(buffer)) <= 0:
+        return None
+    return os.fsdecode(buffer.value)
 
 
 def _sysctl_mib(mib, ctype):

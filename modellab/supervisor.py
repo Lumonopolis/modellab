@@ -417,12 +417,15 @@ class Supervisor:
         The owner holds guard.lock until its chosen job is gone, then records a settle
         time in guard.json that every supervisor respects, because macOS pressure readings
         lag. The settle time lives in a file because the owner may itself be the job it stops.
+        While a machine guard is stopping a larger process outside ModelLab, no job is stopped.
         """
         if self.owner:
             return False
         memory_short = guard.short_of_memory(pressure, available, self.floor)
         disk = None if memory_short else self.disk_short()
         if not memory_short and not disk:
+            return False
+        if memory_short and self.outside_goes_first():
             return False
         handle = open(self.root / "guard.lock", "a")
         try:
@@ -490,18 +493,13 @@ class Supervisor:
         self.owner = None
 
     def running_jobs(self):
-        """Running jobs whose supervisors are reporting. A stale report cannot act on guard-stop."""
-        fresh = time.time() - _STALE_POLLS * self.memory["poll"]
-        jobs = []
-        for path in runs.all_runs(self.root):
-            if runs.read_json(path / "status.json")["state"] != "running" or not runs.is_live(path):
-                continue
-            live = runs.read_json(path / "live.json", {})
-            if live and live["updated"] >= fresh:
-                jobs.append(guard.Job(path.name, live["budget"], live["footprint"], live.get("resumable", False),
-                                      live.get("written", 0), live.get("write_rate", 0.0),
-                                      live.get("window_rate", 0.0), live.get("write_window", 0.0)))
-        return jobs
+        return running_jobs(self.root, self.memory["poll"])
+
+    def outside_goes_first(self):
+        """True while a machine guard (machine.py) reports that a process outside ModelLab goes
+        before the jobs. A report older than a few polls belongs to a guard that has stopped."""
+        seen = runs.read_json(self.root / "machine-guard.json", {})
+        return bool(seen.get("outside_first")) and seen["updated"] >= time.time() - _STALE_POLLS * self.memory["poll"]
 
     def finish(self, exit_code):
         self.discover()
@@ -517,6 +515,21 @@ class Supervisor:
         (self.path / "live.json").unlink(missing_ok=True)
         if self.owner:
             self.release_pressure(self.owner[0])
+
+
+def running_jobs(root, poll):
+    """Running jobs whose supervisors are reporting. A stale report cannot act on guard-stop."""
+    fresh = time.time() - _STALE_POLLS * poll
+    jobs = []
+    for path in runs.all_runs(root):
+        if runs.read_json(path / "status.json")["state"] != "running" or not runs.is_live(path):
+            continue
+        live = runs.read_json(path / "live.json", {})
+        if live and live["updated"] >= fresh:
+            jobs.append(guard.Job(path.name, live["budget"], live["footprint"], live.get("resumable", False),
+                                  live.get("written", 0), live.get("write_rate", 0.0),
+                                  live.get("window_rate", 0.0), live.get("write_window", 0.0)))
+    return jobs
 
 
 def _raise_stopped(signum, frame):

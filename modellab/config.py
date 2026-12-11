@@ -20,6 +20,9 @@ MEMORY_DEFAULTS = {
     "disk_floor": "100%",       # free disk to keep on the swap volume (% of RAM, so swap can hold it all)
     "write_window": 1800,       # seconds over which a job's writing is judged when disk is short
     "stop_grace": 10,           # seconds between SIGTERM and SIGKILL for `modellab stop`
+    "guard_least": "5%",        # `modellab guard`: the smallest process outside ModelLab it may stop
+    "guard_spare": [],          # folders whose programs it never stops, besides macOS's own and Applications
+    "guard_notify": [],         # command it runs after a stop; the message is added as the last argument
 }
 HOST_DEFAULTS = {"root": "~/modellab", "env": "mlx"}
 _UNITS = {"": 1, "K": 2**10, "M": 2**20, "G": 2**30, "T": 2**40}
@@ -126,4 +129,8 @@ def _checked(memory, name, path):
         value = memory[key]
         if isinstance(value, bool) or not isinstance(value, (int, float)) or not value > 0:
             raise ValueError(f"{path}: host {name!r}: {key} must be a positive number of seconds, not {value!r}")
+    for key in ("guard_spare", "guard_notify"):
+        value = memory[key]
+        if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+            raise ValueError(f"{path}: host {name!r}: {key} must be a list of strings, not {value!r}")
     return memory

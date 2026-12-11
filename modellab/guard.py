@@ -5,6 +5,10 @@ ModelLab jobs yield first. The guard stops a job only when memory is actually sh
 (less than the disk floor free where swap lives). The warn level alone decides nothing.
 Resumable jobs yield to the others: queued jobs pass them, a job that does not fit may
 stop them, and they are stopped first when memory is short.
+
+The machine guard (`modellab guard`, machine.py) is the one part that stops a process outside
+ModelLab: the largest one it may stop, once less than the floor is available, and only if
+that process holds more than every running ModelLab job. Otherwise ModelLab jobs yield first.
 """
 
 from collections import deque
@@ -14,6 +18,19 @@ from .config import format_size
 
 WRITING = 2**20  # bytes per second: a job writing less (logs, a save now and then) cannot fill a disk soon
 DAY = 86400      # seconds: a slower writer still counts once it would fill what is left within a day
+
+
+SYSTEM = ("/System/", "/bin/", "/sbin/", "/usr/")  # macOS's own programs, except under /usr/local/
+
+
+@dataclass(frozen=True)
+class Outside:
+    """A process of this user as the machine guard reads it."""
+    pid: int
+    start: int
+    footprint: int
+    path: str | None       # its executable; None once it is gone
+    managed: bool = False  # it carries MODELLAB_RUN_ID: a ModelLab job's process, its supervisor's to stop
 
 
 @dataclass(frozen=True)
@@ -119,6 +136,26 @@ def pressure_victim(jobs):
     if not jobs:
         return None
     return max(jobs, key=lambda job: (max(job.footprint / job.budget, 1.0), job.resumable, job.footprint)).run_id
+
+
+def outside_victim(processes, least, spare=()):
+    """The process the machine guard may stop: the largest of at least `least` bytes that is
+    not a ModelLab job's, macOS's own, in an Applications folder, or under a `spare` folder.
+    None when there is none. An app is spared because it may hold work its user has not saved."""
+    def stoppable(process):
+        path = process.path
+        if process.managed or process.footprint < least or not path:
+            return False
+        if path.startswith(SYSTEM) and not path.startswith("/usr/local/"):
+            return False
+        return "/Applications/" not in path and not path.startswith(tuple(spare))
+    return max(filter(stoppable, processes), key=lambda process: process.footprint, default=None)
+
+
+def outside_first(footprint, jobs):
+    """True when an outside process of this footprint goes before the running ModelLab jobs:
+    it holds more than each of them. With no job running it always does."""
+    return all(footprint > job.footprint for job in jobs)
 
 
 def disk_victim(jobs, free):
