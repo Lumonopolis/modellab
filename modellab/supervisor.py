@@ -417,12 +417,15 @@ class Supervisor:
         The owner holds guard.lock until its chosen job is gone, then records a settle
         time in guard.json that every supervisor respects, because macOS pressure readings
         lag. The settle time lives in a file because the owner may itself be the job it stops.
+        While a machine guard is stopping a larger process outside ModelLab, no job is stopped.
         """
         if self.owner:
             return False
         memory_short = guard.short_of_memory(pressure, available, self.floor)
         disk = None if memory_short else self.disk_short()
         if not memory_short and not disk:
+            return False
+        if memory_short and self.outside_goes_first():
             return False
         handle = open(self.root / "guard.lock", "a")
         try:
@@ -488,6 +491,15 @@ class Supervisor:
         runs.write_json(self.root / "guard.json", {"settle_until": time.time() + self.memory["settle"]})
         handle.close()
         self.owner = None
+
+    def outside_goes_first(self):
+        """True while a machine guard (machine.py) reports that a process outside ModelLab goes
+        before the jobs. A report older than a few polls belongs to a guard that has stopped."""
+        try:
+            seen = runs.read_json(self.root / "machine-guard.json", {})
+            return bool(seen.get("outside_first")) and seen["updated"] >= time.time() - _STALE_POLLS * self.memory["poll"]
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            return False  # an unreadable report is no report: the job is guarded as before
 
     def running_jobs(self):
         """Running jobs whose supervisors are reporting. A stale report cannot act on guard-stop."""

@@ -51,7 +51,9 @@ keep a path to them open when it costs nothing.
    settings must not be the only guard.
    ModelLab jobs yield first: when memory runs short, ModelLab stops its own
    jobs and never blocks or stops other work. Long jobs save checkpoints, so a
-   stop costs little.
+   stop costs little. The one exception is the machine guard (`modellab guard`),
+   which the machine's owner starts: it stops a process outside ModelLab that is
+   running the machine out of memory.
 5. **Local by default.** No data, results or telemetry leave the machine unless
    configuration enables it explicitly.
 6. **Comparable results.** Every result records the gold-set version, model

@@ -13,7 +13,9 @@ compute-intensive work, this may be useful. Built on maintained upstream tools
   watches its footprint (GPU memory included) from outside, and caps MLX's memory
   and wired limits from inside, which MLX-LM, MLX-VLM and mlx-lm-lora otherwise
   raise to the maximum. When memory or disk runs short, ModelLab stops its own jobs,
-  never other work. Its limits are in `docs/machines-and-models.md`, Limits.
+  never other work, unless you start the machine guard (`modellab guard`), which also
+  stops a runaway process outside ModelLab. Its limits are in
+  `docs/machines-and-models.md`, Limits.
 - **Flexible, resumable jobs:** A `--resumable` job steps aside for other
   jobs and for memory pressure, and restarts from its checkpoints when there is
   room. The training recipe for vision-language models resumes exactly:
@@ -33,8 +35,10 @@ compute-intensive work, this may be useful. Built on maintained upstream tools
 > [!IMPORTANT]
 > **Remind agents to run training through ModelLab, not directly.** The guard
 > protects only jobs started with `modellab run` or `modellab serve`; a script
-> an agent runs on its own gets no protection and can still freeze the Mac. For
-> example, in your project's `AGENTS.md` or `CLAUDE.md`:
+> an agent runs on its own has no memory budget and can still freeze the Mac.
+> The machine guard (`modellab guard`) is only a backstop for such a script: it
+> acts when memory is almost gone, and the script loses its work. For example,
+> in your project's `AGENTS.md` or `CLAUDE.md`:
 >
 > ```text
 > Start every MLX job through ModelLab, never directly: `modellab run --budget <size> -- <command>`
@@ -79,6 +83,7 @@ modellab wait <run-id>                               # until it ends; exit 0 onl
 modellab ps                                          # latest 20 and live runs; --json, --all
 modellab logs <run-id> -f
 modellab stop <run-id>
+modellab guard --install                             # backstop: stop a runaway process outside ModelLab
 modellab serve smol --budget 2G                      # OpenAI-compatible, on 127.0.0.1
 modellab gold check path/to/set                      # a gold set: task.toml, items.jsonl, media
 modellab gold freeze path/to/set                     # keep it as a version: path/to/set@<id>

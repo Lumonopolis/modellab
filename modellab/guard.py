@@ -5,6 +5,10 @@ ModelLab jobs yield first. The guard stops a job only when memory is actually sh
 (less than the disk floor free where swap lives). The warn level alone decides nothing.
 Resumable jobs yield to the others: queued jobs pass them, a job that does not fit may
 stop them, and they are stopped first when memory is short.
+
+The machine guard (`modellab guard`, machine.py) is the one part that stops a process outside
+ModelLab: this user's largest process, once less than the floor is available, and only if it
+may be stopped and holds more than each ModelLab job. Otherwise ModelLab jobs yield first.
 """
 
 from collections import deque
@@ -14,6 +18,19 @@ from .config import format_size
 
 WRITING = 2**20  # bytes per second: a job writing less (logs, a save now and then) cannot fill a disk soon
 DAY = 86400      # seconds: a slower writer still counts once it would fill what is left within a day
+
+
+SYSTEM = ("/System/", "/bin/", "/sbin/", "/usr/")  # macOS's own programs, except under /usr/local/
+
+
+@dataclass(frozen=True)
+class Outside:
+    """A process of this user as the machine guard reads it."""
+    pid: int
+    start: int
+    footprint: int
+    path: str | None       # its executable; None once it is gone
+    managed: bool = False  # a ModelLab job's process (it carries MODELLAB_RUN_ID), or its command is unreadable
 
 
 @dataclass(frozen=True)
@@ -119,6 +136,42 @@ def pressure_victim(jobs):
     if not jobs:
         return None
     return max(jobs, key=lambda job: (max(job.footprint / job.budget, 1.0), job.resumable, job.footprint)).run_id
+
+
+def stoppable(process, spare=()):
+    """False for a process the machine guard never stops: a ModelLab job's, one it cannot read,
+    macOS's own, an app (it may hold work its user has not saved), or one under a `spare` folder."""
+    path = process.path
+    if process.managed or not path or path.startswith(tuple(spare)):
+        return False
+    if path.startswith(SYSTEM) and not path.startswith("/usr/local/"):
+        return False
+    return not _app(path)
+
+
+def _app(path):
+    """True for a program in an Applications folder. Xcode keeps its command-line tools there
+    too, such as the /usr/bin/python3 it provides, under Contents/Developer: those are not apps,
+    but the apps beside them (Contents/Developer/Applications, such as Simulator) are."""
+    tools = path.partition("/Contents/Developer/")[2]
+    return "/Applications/" in path and (not tools or tools.startswith("Applications/"))
+
+
+def outside_victim(processes, least, spare=()):
+    """The process the machine guard may stop: this user's largest, if it holds at least
+    `least` bytes and is stoppable. None otherwise: when the largest process is spared,
+    stopping a smaller one would cost a bystander and leave the cause running."""
+    largest = max(processes, key=lambda process: process.footprint, default=None)
+    if largest is None or largest.footprint < least or not stoppable(largest, spare):
+        return None
+    return largest
+
+
+def outside_first(footprint, jobs):
+    """True when an outside process of this footprint goes before the ModelLab jobs: it holds
+    more than each of them. jobs: what each job's processes hold together. With no job it
+    always does."""
+    return all(footprint > held for held in jobs)
 
 
 def disk_victim(jobs, free):

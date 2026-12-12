@@ -165,6 +165,16 @@ def main(argv=None):
     init.add_argument("name")
     init.set_defaults(handler=cmd_host_init)
 
+    machine_guard = commands.add_parser(
+        "guard", help="watch this Mac; stop a process outside ModelLab that runs it out of memory")
+    machine_guard.add_argument("--host", default="local")
+    machine_guard.add_argument("--dry-run", action="store_true", help="log what it would stop; stop nothing")
+    service = machine_guard.add_mutually_exclusive_group()
+    service.add_argument("--install", action="store_true",
+                         help="run it as a launchd agent: now, from each login, and again if it ends")
+    service.add_argument("--uninstall", action="store_true", help="stop and remove that agent")
+    machine_guard.set_defaults(handler=cmd_guard)
+
     probe_parser = commands.add_parser("_probe")
     probe_parser.set_defaults(handler=cmd_probe)
     record = commands.add_parser("_record-pulled")
@@ -774,6 +784,19 @@ def disk_floor(host):
 
 def cmd_record_pulled(args):
     models.record(local_host(), args.alias, args.path, args.how)
+
+
+def cmd_guard(args):
+    from . import machine
+    host = local_host(args.host)
+    if args.uninstall:
+        return machine.uninstall()
+    if args.install:
+        return machine.install(host, args.dry_run)
+    try:
+        machine.MachineGuard(host, args.dry_run).run()
+    except KeyboardInterrupt:
+        return 130
 
 
 def cmd_supervise(args):
