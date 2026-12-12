@@ -35,8 +35,10 @@ compute-intensive work, this may be useful. Built on maintained upstream tools
 > [!IMPORTANT]
 > **Remind agents to run training through ModelLab, not directly.** The guard
 > protects only jobs started with `modellab run` or `modellab serve`; a script
-> an agent runs on its own gets no protection and can still freeze the Mac. For
-> example, in your project's `AGENTS.md` or `CLAUDE.md`:
+> an agent runs on its own has no memory budget and can still freeze the Mac.
+> The machine guard (`modellab guard`) is only a backstop for such a script: it
+> acts when memory is almost gone, and the script loses its work. For example,
+> in your project's `AGENTS.md` or `CLAUDE.md`:
 >
 > ```text
 > Start every MLX job through ModelLab, never directly: `modellab run --budget <size> -- <command>`
