@@ -18,6 +18,7 @@ import fcntl
 import json
 import os
 import secrets
+import stat
 import time
 from contextlib import contextmanager
 from pathlib import Path
@@ -25,6 +26,7 @@ from pathlib import Path
 from . import macos
 
 ACTIVE = ("queued", "running")
+FINISHED = ("exited", "stopped", "killed", "error")
 
 
 def runs_dir(root):
@@ -97,14 +99,25 @@ def find(root, run_id):
 
 
 def is_live(path):
-    """True while the run's supervisor or job holds its lock."""
+    """True while the run's supervisor or job holds its lock. Never creates a lock file."""
+    fd = None
     try:
-        with open(Path(path) / "lock", "a") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            fcntl.flock(lock, fcntl.LOCK_UN)
-            return False
-    except BlockingIOError:
+        fd = os.open(Path(path) / "lock", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return True
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return False
+    except FileNotFoundError:
+        return False
+    except OSError:
         return True
+    finally:
+        if fd is not None:
+            os.close(fd)
 
 
 def state(path):

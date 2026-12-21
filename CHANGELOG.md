@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- `modellab prune [--host H] --older-than D [--dry-run] [--json]` removes finished run folders
+  older than `D` and `<root>/work/<tag>` folders not referenced by active or kept runs. It fails
+  closed on active, lock-held, corrupt or unrecognized runs, accounts for hard-linked files
+  accurately across work folders, and supports `--dry-run` without touching disk.
 - `modellab guard` is a machine guard for processes started outside ModelLab. Once less than
   the memory floor is available, it stops this user's largest process, if that process holds
   at least a quarter of memory (`guard_least`) and more than each ModelLab job; otherwise

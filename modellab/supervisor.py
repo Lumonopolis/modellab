@@ -108,8 +108,14 @@ class Supervisor:
 
         A job that is not resumable and does not fit asks running resumable jobs to make room.
         """
-        others = [(path, runs.read_json(path / "run.json"), runs.read_json(path / "status.json"))
-                  for path in runs.all_runs(self.root) if path != self.path and runs.is_live(path)]
+        others = []
+        for path in runs.all_runs(self.root):
+            if path == self.path or not runs.is_live(path):
+                continue
+            try:
+                others.append((path, runs.read_json(path / "run.json"), runs.read_json(path / "status.json")))
+            except FileNotFoundError:
+                continue
         queued = [(spec["created"], bool(spec.get("resumable")))
                   for _, spec, status in others if status["state"] == "queued"]
         if ahead := guard.queued_ahead(self.spec["created"], self.resumable, queued):
@@ -506,9 +512,12 @@ class Supervisor:
         fresh = time.time() - _STALE_POLLS * self.memory["poll"]
         jobs = []
         for path in runs.all_runs(self.root):
-            if runs.read_json(path / "status.json")["state"] != "running" or not runs.is_live(path):
+            try:
+                if runs.read_json(path / "status.json")["state"] != "running" or not runs.is_live(path):
+                    continue
+                live = runs.read_json(path / "live.json", {})
+            except FileNotFoundError:
                 continue
-            live = runs.read_json(path / "live.json", {})
             if live and live["updated"] >= fresh:
                 jobs.append(guard.Job(path.name, live["budget"], live["footprint"], live.get("resumable", False),
                                       live.get("written", 0), live.get("write_rate", 0.0),
