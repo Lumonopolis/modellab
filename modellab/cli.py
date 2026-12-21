@@ -16,7 +16,7 @@ import time
 import urllib.request
 from pathlib import Path
 
-from . import HOME, config, env, gold, macos, models, probe, remote, revision, runs, source
+from . import HOME, config, env, gold, macos, models, probe, prune, remote, revision, runs, source
 from .config import format_size
 
 Parser = functools.partial(argparse.ArgumentParser, allow_abbrev=False)  # "--hos" must not mean "--host"
@@ -82,6 +82,15 @@ def main(argv=None):
     stop.add_argument("run_id")
     stop.add_argument("--host", default="local")
     stop.set_defaults(handler=cmd_stop)
+
+    prune_parser = commands.add_parser("prune", help="remove old finished run folders and unused work folders")
+    prune_parser.add_argument("--host", default="local")
+    prune_parser.add_argument("--older-than", required=True, metavar="DURATION",
+                              help="age threshold, e.g. 14d, 12h, 30m, 2w")
+    prune_parser.add_argument("--dry-run", action="store_true",
+                              help="report candidate count and reclaimable bytes without deleting anything")
+    prune_parser.add_argument("--json", action="store_true", help="print the summary as JSON")
+    prune_parser.set_defaults(handler=cmd_prune)
 
     env_parser = commands.add_parser("env", help="manage environments")
     env_commands = env_parser.add_subparsers(dest="env_command", required=True, parser_class=Parser)
@@ -390,16 +399,28 @@ def _last_line(text):
 def cmd_ps(args):
     host = host_named(args.host)
     if host.ssh:
-        return forward_reading(host, args)
+        note = ("runs there are not affected." if args.dry_run
+                else "active runs there are not affected; partial pruning is safe to re-run.")
+        return forward_reading(host, args, note=note)
     paths = runs.all_runs(host.root)
     if not args.all:  # a long-lived job, such as a server, never drops off the list
-        paths = [path for path in paths[:-20] if runs.state(path)[0] in LIVE] + paths[-20:]
+        older_live = []
+        for path in paths[:-20]:
+            try:
+                if runs.state(path)[0] in LIVE:
+                    older_live.append(path)
+            except FileNotFoundError:
+                continue
+        paths = older_live + paths[-20:]
     if short := _disk_short(host):
         print(short, file=sys.stderr if args.json else sys.stdout)
     if not args.json:
         print(PS_HEADER)
     for path in paths:
-        record = run_record(path)
+        try:
+            record = run_record(path)
+        except FileNotFoundError:
+            continue
         print(json.dumps(record) if args.json else _ps_row(record))
 
 
@@ -478,18 +499,18 @@ def cmd_wait(args):
         time.sleep(1 if deadline is None else max(0, min(1, deadline - time.monotonic())))
 
 
-def forward_reading(host, args, timeout=None):
+def forward_reading(host, args, timeout=None, note="runs there are not affected."):
     """Forward a command that reads run records, and say what an SSH failure, or a host whose
     ModelLab code is older than the command, means."""
     try:
         result = forward(host, args, stderr=subprocess.PIPE, text=True, errors="replace", timeout=timeout)
     except subprocess.TimeoutExpired as expired:  # what ssh said so far, such as why it cannot connect
         sys.stderr.write((expired.stderr or b"").decode(errors="replace"))
-        print(f"No answer from {host.name} within {timeout:g} s; runs there are not affected.", file=sys.stderr)
+        print(f"No answer from {host.name} within {timeout:g} s; {note}", file=sys.stderr)
         return TIMED_OUT
     sys.stderr.write(result.stderr)
     if result.returncode == SSH_FAILED:
-        print(f"SSH to {host.name} failed or dropped; runs there are not affected. Try the same command again.",
+        print(f"SSH to {host.name} failed or dropped; {note} Try the same command again.",
               file=sys.stderr)
     elif "invalid choice" in result.stderr or "unrecognized arguments" in result.stderr:
         print(f"{host.name} has ModelLab code from before this command; `modellab host init {host.name}` "
@@ -549,6 +570,57 @@ def cmd_stop(args):
         raise SystemExit(f"{args.run_id} is not active ({state})")
     (path / "stop").touch()
     print(f"stop requested for {args.run_id}")
+
+
+def _plural(count, singular, plural=None):
+    word = singular if count == 1 else (plural or f"{singular}s")
+    return f"{count} {word}"
+
+
+def cmd_prune(args):
+    try:
+        seconds = prune.parse_duration(args.older_than)
+    except ValueError as error:
+        print(error, file=sys.stderr)
+        return USAGE
+    host = host_named(args.host)
+    if host.ssh:
+        note = ("runs there are not affected." if args.dry_run
+                else "active runs there are not affected; partial pruning is safe to re-run.")
+        return forward_reading(host, args, note=note)
+    report = prune.prune(host.root, seconds, dry_run=args.dry_run)
+    if args.json:
+        print(json.dumps(report.to_dict(older_than_text=args.older_than)))
+        return 1 if report.errors else 0
+    if args.dry_run:
+        size = format_size(report.reclaimable_bytes)
+        print(f"Dry run (older than {args.older_than}): would remove "
+              f"{_plural(len(report.candidate_runs), 'run')} and "
+              f"{_plural(len(report.candidate_work), 'work folder')} "
+              f"({size}, {report.reclaimable_bytes} bytes reclaimable)")
+    else:
+        size = format_size(report.reclaimed_bytes)
+        print(f"Removed {_plural(len(report.removed_runs), 'run')} and "
+              f"{_plural(len(report.removed_work), 'work folder')} "
+              f"({size}, {report.reclaimed_bytes} bytes reclaimed)")
+    kept = report.kept
+    parts = [
+        _plural(kept.active_runs, "active run") if kept.active_runs else "",
+        _plural(kept.newer_runs, "newer run") if kept.newer_runs else "",
+        _plural(kept.unrecognized_runs, "unrecognized run") if kept.unrecognized_runs else "",
+        _plural(kept.active_work, "active work folder") if kept.active_work else "",
+        _plural(kept.newer_work, "newer work folder") if kept.newer_work else "",
+        _plural(kept.unrecognized_work, "unrecognized work folder") if kept.unrecognized_work else "",
+    ]
+    parts = [part for part in parts if part]
+    if parts:
+        print(f"Kept: {', '.join(parts)}")
+    if kept.work_fail_closed and kept.active_work:
+        print("Work folders skipped: could not determine work-folder references for every active, kept or unrecognized run",
+              file=sys.stderr)
+    for error in report.errors:
+        print(f"error: {error}", file=sys.stderr)
+    return 1 if report.errors else 0
 
 
 def cmd_env_sync(args):

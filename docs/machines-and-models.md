@@ -23,6 +23,7 @@ modellab logs <run-id> --host lab2
 modellab wait <run-id> --host lab2
 modellab stop <run-id> --host lab2
 modellab fetch <run-id> --host lab2
+modellab prune --older-than 14d --dry-run --host lab2
 modellab serve qwen3-vl-8b-4bit --budget 12G
 modellab models pull qwen3-vl-8b-4bit --host lab2
 modellab env sync --host lab2
@@ -92,7 +93,18 @@ write_window = 1800                 # seconds over which a job's writing is judg
   `ps`, `logs`, `wait`, `stop`, `serve`, `models path` and `models list` run
   on the host; `fetch` copies a run's folder back, to `<local root>/fetched/<host>/<id>`
   unless `--to` says otherwise (never into the current folder).
-- Work folders accumulate; nothing prunes them yet.
+- `modellab prune [--host H] --older-than D [--dry-run] [--json]` removes
+  finished run folders (`<root>/runs/<id>`) older than `D` (`s`, `m`, `h`, `d`,
+  `w`) and `<root>/work/<tag>` folders not referenced by any active or kept run
+  (or whose directory `mtime` is older than `D` when unreferenced; use a
+  threshold longer than any in-flight `--sync` upload). It fails closed: queued,
+  running, unguarded, lock-held, symlinked, corrupt or unrecognized run folders
+  (and non-tag folders under `work/`) are never touched, and any active, kept or
+  unrecognized run whose work-folder references cannot be trusted protects all
+  work folders. Run folders move out of `<root>/runs` under `admit.lock` before
+  deletion, and work references are re-checked before removing work folders.
+  Reclaimable bytes count hard-linked files only when every link to the inode is
+  in the removed set, so `--dry-run` matches a real run without mutating disk.
 
 Verified on 2026-09-29 with a second Mac (an M5, 128 GiB, reached over SSH
 inside a sandbox with no internet access): every probe check passed, the
@@ -484,6 +496,13 @@ Each step is one reviewed change.
     names `host init` for older code, and ends at its timeout on a silent link;
   - `ps` keeps an older live run listed and gives JSON records; a fixed record
     pins the row text that programs read for a server's URL.
+  - `prune`: removes finished runs (`exited`, `stopped`, `killed`, `error`)
+    older than `--older-than` and unused work folders; protects queued, running,
+    unguarded, lock-held, symlinked, corrupt and unrecognized runs (and all work
+    folders when a non-finished run has unreadable `run.json`); preserves active
+    hard-linked work files and counts reclaimable bytes once per freed inode;
+    `--dry-run` mutates nothing (no lock files created) and matches a real run;
+    forwards over SSH without pushing code.
   - the machine guard, with real processes and injected readings: below the
     floor it stops the largest process, runs the notify command and records
     the settle time; when the largest is a ModelLab job's process it stops

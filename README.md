@@ -83,6 +83,7 @@ modellab wait <run-id>                               # until it ends; exit 0 onl
 modellab ps                                          # latest 20 and live runs; --json, --all
 modellab logs <run-id> -f
 modellab stop <run-id>
+modellab prune --older-than 14d --dry-run            # remove old finished runs and unused work folders
 modellab guard --install                             # backstop: stop a runaway process outside ModelLab
 modellab serve smol --budget 2G                      # OpenAI-compatible, on 127.0.0.1
 modellab gold check path/to/set                      # a gold set: task.toml, items.jsonl, media
