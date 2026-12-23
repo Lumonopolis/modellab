@@ -57,10 +57,10 @@ def served(tmp_path):
     (folder / "items.jsonl").write_text("".join(json.dumps(item) + "\n" for item in items))
     servers = []
 
-    def start(labeller="ana", task=None):
+    def start(labeller="ana", task=None, *, prefix="", allow_hosts=()):
         if task:
             (folder / "task.toml").write_text(task)
-        server = label.LabelServer(folder, labeller)
+        server = label.LabelServer(folder, labeller, prefix=prefix, allow_hosts=allow_hosts)
         threading.Thread(target=server.serve_forever, daemon=True).start()
         servers.append(server)
         return server
@@ -261,3 +261,196 @@ def test_a_plugin_is_served_by_its_encoded_path(served):
     assert json.loads(call(server, "GET", "/api/task")[2])["plugins"] == ["my plugins/mood kind.js"]
     status, _, body = call(server, "GET", "/plugins/my%20plugins/mood%20kind.js")
     assert status == 200 and b"ModelLab.kinds.mood" in body
+
+
+def test_prefix_and_host_normalization():
+    assert label.normalize_prefix(None) == ""
+    assert label.normalize_prefix("") == ""
+    assert label.normalize_prefix("/") == ""
+    assert label.normalize_prefix("feedback") == "/feedback"
+    assert label.normalize_prefix("/feedback") == "/feedback"
+    assert label.normalize_prefix("/feedback/") == "/feedback"
+    assert label.normalize_prefix("/review/v1/") == "/review/v1"
+
+    for bad in ("//", "//evil.example", "/a//b", "/../etc", "/a/./b", "/a?b", "/a#b",
+                "/a%20b", "http://evil.example/x", "/a\\b", "/a\r\nb", "/a b"):
+        with pytest.raises(ValueError, match="Invalid prefix"):
+            label.normalize_prefix(bad)
+
+    assert label.normalize_host("Review.Example.COM") == "review.example.com"
+    assert label.normalize_host("review.example.com:8443") == "review.example.com:8443"
+    assert label.normalize_host("100.64.0.1") == "100.64.0.1"
+    assert label.normalize_host("[2001:db8::1]") == "[2001:db8::1]"
+    assert label.normalize_host("[2001:DB8::1]:8443") == "[2001:db8::1]:8443"
+
+    for bad in ("", " ", "*", "*.example.com", "https://example.com", "example.com/feedback",
+                "0.0.0.0", "[::]", "[::1%eth0]", "example.com:0", "example.com:65536", "example.com:080",
+                "example.com:", "example.com ", "user@example.com", "1.2.3", "999.999.999.999",
+                "example.com.", "-bad.example.com", "bad..example.com", "a, b", "example.com\r\nX: 1"):
+        with pytest.raises(ValueError, match="Invalid host"):
+            label.normalize_host(bad)
+
+
+def test_prefixed_mode_serves_assets_api_media_plugins_and_redirects_cleanly(served):
+    folder, start = served
+    (folder / "my plugins").mkdir()
+    (folder / "my plugins" / "mood kind.js").write_text("window.ModelLab.kinds.mood = {render() {}};\n")
+    server = start(
+        task=TASK + '\n[[question]]\nid = "mood"\nkind = "mood"\nrequired = false\n'
+                    '[plugins]\nkinds = {mood = {page = "my plugins/mood kind.js"}}\n',
+        prefix="/feedback/",
+        allow_hosts=("Review.Example.COM",),
+    )
+    assert server.server_address[0] == "127.0.0.1"
+    ext = {"Host": "review.example.com"}
+
+    # Trailing-slash redirect drops untrusted query strings (no open redirect).
+    status, headers, _ = call(server, "GET", "/feedback", headers=ext)
+    assert status == 307 and headers["Location"] == "/feedback/" and headers["Cache-Control"] == "no-store"
+    status, headers, _ = call(server, "GET", "/feedback?next=https://evil.example", headers=ext)
+    assert status == 307 and headers["Location"] == "/feedback/"
+
+    # HTML uses relative asset URLs; static files, API, media and plugins all work under prefix.
+    status, headers, page = call(server, "GET", "/feedback/", headers=ext)
+    assert status == 200 and b'href="page/label.css"' in page and b'src="page/label.js"' in page
+    assert call(server, "GET", "/feedback/index.html", headers=ext)[0] == 200
+    assert call(server, "GET", "/feedback/page/label.css", headers=ext)[0] == 200
+    status, _, js = call(server, "GET", "/feedback/page/label.js", headers=ext)
+    assert status == 200 and b"'api/task'" in js and b"'api/items'" in js
+
+    status, _, task_body = call(server, "GET", "/feedback/api/task", headers={"Host": "REVIEW.EXAMPLE.COM"})
+    assert status == 200 and json.loads(task_body)["plugins"] == ["my plugins/mood kind.js"]
+    status, _, plugin_body = call(server, "GET", "/feedback/plugins/my%20plugins/mood%20kind.js", headers=ext)
+    assert status == 200 and b"ModelLab.kinds.mood" in plugin_body
+
+    status, _, items_body = call(server, "GET", "/feedback/api/items", headers=ext)
+    assert status == 200
+    media_url = json.loads(items_body)["items"][0]["fields"]["a"]["url"]
+    assert media_url.startswith("/feedback/media/")
+    status, mheaders, chunk = call(server, "GET", media_url, headers={**ext, "Range": "bytes=0-9"})
+    assert status == 206 and chunk == bytes(range(10)) and mheaders["Content-Security-Policy"].startswith("sandbox")
+
+    # POST answer works under prefix with matching Origin and fails on mismatched/null Origin.
+    status, _, reply = call(server, "POST", "/feedback/api/answer/i0",
+                            {"revision": 0, "answers": {"better": [["a"], ["b"]], "sure": 2}},
+                            headers={**ext, "Origin": "https://review.example.com"})
+    assert status == 200 and json.loads(reply) == {"revision": 1}
+    assert call(server, "POST", "/feedback/api/answer/i1", {"revision": 0, "skip": True},
+                headers={**ext, "Origin": "https://evil.example"})[0] == 403
+    assert call(server, "POST", "/feedback/api/answer/i1", {"revision": 0, "skip": True},
+                headers={**ext, "Origin": "null"})[0] == 403
+    assert call(server, "POST", "/feedback", {"revision": 0, "skip": True}, headers=ext)[0] == 404
+
+    # Root paths, sibling prefixes, double slashes and traversal escapes are refused.
+    for bad_path in ("/", "/index.html", "/api/task", "/api/items", "/page/label.js",
+                     "/feedback-other/", "/feedback2", "/feedback/../api/task",
+                     "/feedback/page/../gold.py", "/feedback/page/..%2Fgold.py",
+                     "/feedback%2fapi/task", "//feedback/", "/feedback//api/task",
+                     "/feedback/media/../items.jsonl", "/feedback/plugins/task.toml"):
+        assert call(server, "GET", bad_path, headers=ext)[0] == 404, bad_path
+    assert call(server, "POST", "/api/answer/i1", {"revision": 0, "skip": True}, headers=ext)[0] == 404
+
+
+def test_unallowed_and_duplicate_hosts_are_rejected_without_leaking_allowlist(served):
+    folder, start = served
+    with pytest.raises(TypeError, match="iterable"):
+        label.LabelServer(folder, "ana", allow_hosts="review.example.com")
+
+    server = start(prefix="/feedback", allow_hosts=("review.example.com",))
+
+    for bad_host in ("evil.example", "sub.review.example.com", "review.example.com:8443", "review.example.com/x"):
+        status, _, body = call(server, "GET", "/feedback", headers={"Host": bad_host})
+        assert status == 403 and b"review.example.com" not in body
+
+    # Duplicate Host headers must be rejected even if the first matches.
+    conn = http.client.HTTPConnection("127.0.0.1", server.server_port)
+    conn.putrequest("GET", "/feedback/api/task", skip_host=True)
+    conn.putheader("Host", "review.example.com")
+    conn.putheader("Host", "evil.example")
+    conn.endheaders()
+    assert conn.getresponse().status == 403
+
+    # Duplicate, malformed, or cross-origin Origin headers on POST are rejected; allowed external Origin works
+    # even when a reverse proxy rewrites Host to 127.0.0.1:<port>.
+    conn = http.client.HTTPConnection("127.0.0.1", server.server_port)
+    conn.putrequest("POST", "/feedback/api/answer/i0", skip_host=True)
+    conn.putheader("Host", "review.example.com")
+    conn.putheader("Content-Type", "application/json")
+    conn.putheader("X-ModelLab", "1")
+    conn.putheader("Origin", "https://review.example.com")
+    conn.putheader("Origin", "https://evil.example")
+    body_bytes = b'{"revision": 0, "skip": true}'
+    conn.putheader("Content-Length", str(len(body_bytes)))
+    conn.endheaders(body_bytes)
+    assert conn.getresponse().status == 403
+
+    for bad_origin in ("https://review.example.com/feedback", "https://u@review.example.com",
+                       "https://review.example.com?", "https://review.example.com#",
+                       "https://rev\tiew.example.com", "http://review.example.com:443"):
+        assert call(server, "POST", "/feedback/api/answer/i0", {"revision": 0, "skip": True},
+                    headers={"Host": "review.example.com", "Origin": bad_origin})[0] == 403, bad_origin
+
+    # Default HTTPS port in Origin matches allow-listed host without port, and works behind Host-rewriting proxies.
+    assert call(server, "POST", "/feedback/api/answer/i0", {"revision": 0, "skip": True},
+                headers={"Host": f"127.0.0.1:{server.server_port}",
+                         "Origin": "https://review.example.com"})[0] == 200
+    assert call(server, "POST", "/feedback/api/answer/i1", {"revision": 0, "skip": True},
+                headers={"Host": "review.example.com",
+                         "Origin": "https://review.example.com:443"})[0] == 200
+
+    # Default root mode also enforces Origin on POST.
+    root_server = start()
+    assert call(root_server, "POST", "/api/answer/i2", {"revision": 0, "skip": True},
+                headers={"Origin": "http://evil.example"})[0] == 403
+    assert call(root_server, "POST", "/api/answer/i2", {"revision": 0, "skip": True},
+                headers={"Origin": f"http://127.0.0.1:{root_server.server_port}"})[0] == 200
+
+    # Multi-segment prefix serves index.html, static assets and prefixed media URLs.
+    nested = start(prefix="/a/b", allow_hosts=("review.example.com:443",))
+    assert call(nested, "GET", "/a/b/index.html", headers={"Host": "review.example.com:443"})[0] == 200
+    assert call(nested, "GET", "/a/b/page/label.css", headers={"Host": "review.example.com:443"})[0] == 200
+    nested_url = json.loads(
+        call(nested, "GET", "/a/b/api/items", headers={"Host": "review.example.com:443"})[2]
+    )["items"][0]["fields"]["a"]["url"]
+    assert nested_url.startswith("/a/b/media/")
+    assert call(nested, "GET", nested_url, headers={"Host": "review.example.com:443"})[0] == 200
+    assert call(nested, "POST", "/a/b/api/answer/i3", {"revision": 0, "skip": True},
+                headers={"Host": "review.example.com:443", "Origin": "https://review.example.com"})[0] == 200
+    assert call(nested, "POST", "/a/b/api/answer/i4", {"revision": 0, "skip": True},
+                headers={"Host": "review.example.com:443", "Origin": "http://review.example.com"})[0] == 403
+
+
+def test_cli_label_prefix_and_allow_host_end_to_end(served):
+    folder, _ = served
+    bad_prefix = subprocess.run([sys.executable, CLI, "label", str(folder), "--prefix", "//evil.example", "--no-open"],
+                                capture_output=True, text=True)
+    assert bad_prefix.returncode != 0 and "Invalid prefix" in bad_prefix.stderr
+    bad_host = subprocess.run([sys.executable, CLI, "label", str(folder), "--allow-host", "*.example.com", "--no-open"],
+                              capture_output=True, text=True)
+    assert bad_host.returncode != 0 and "Invalid host" in bad_host.stderr
+
+    proc = subprocess.Popen(
+        [sys.executable, CLI, "label", str(folder), "--labeller", "ana", "--port", "0",
+         "--prefix", "/review/v1", "--allow-host", "label.example.com", "--no-open"],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    try:
+        line = proc.stdout.readline()
+        assert "/review/v1/" in line and "label.example.com" in line
+        port = int(line.split("127.0.0.1:")[1].split("/")[0])
+
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        conn.request("GET", "/review/v1", headers={"Host": "label.example.com"})
+        resp = conn.getresponse()
+        assert resp.status == 307 and resp.getheader("Location") == "/review/v1/"
+        resp.read()
+
+        conn.request("GET", "/review/v1/api/task", headers={"Host": "label.example.com"})
+        resp = conn.getresponse()
+        assert resp.status == 200 and json.loads(resp.read())["labeller"] == "ana"
+
+        conn.request("GET", "/review/v1/api/task", headers={"Host": "other.example.com"})
+        assert conn.getresponse().status == 403
+    finally:
+        proc.terminate()
+        proc.wait(timeout=10)

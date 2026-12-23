@@ -16,6 +16,7 @@ import difflib
 import fcntl
 import hashlib
 import hmac
+import ipaddress
 import json
 import mimetypes
 import random
@@ -26,23 +27,104 @@ import traceback
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import unquote
+from urllib.parse import unquote, urlsplit
 
 from . import gold
 
 PAGE = Path(__file__).parent / "page"
 _RANGE = re.compile(r"bytes=(\d*)-(\d*)$")
+_PREFIX_SEGMENT = re.compile(r"[A-Za-z0-9._-]+")
+_HOST_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
+_PORT = re.compile(r"[1-9]\d{0,4}")
 PAGE_POLICY = ("default-src 'self'; img-src 'self'; media-src 'self'; object-src 'none'; base-uri 'none'; "
                "form-action 'none'; frame-ancestors 'none'")
 MEDIA_POLICY = "sandbox; default-src 'none'"
 
 
+def normalize_prefix(raw):
+    """Return '' for root or '/a/b' for a validated URL path prefix."""
+    if raw is None or raw in ("", "/"):
+        return ""
+    if not isinstance(raw, str) or raw.startswith("//"):
+        raise ValueError(f"Invalid prefix {raw!r}: use path segments like /feedback or /review/v1.")
+    trimmed = raw[1:] if raw.startswith("/") else raw
+    if trimmed.endswith("/"):
+        trimmed = trimmed[:-1]
+    if not trimmed:
+        raise ValueError(f"Invalid prefix {raw!r}: use path segments like /feedback or /review/v1.")
+    segments = trimmed.split("/")
+    for segment in segments:
+        if segment in ("", ".", "..") or not _PREFIX_SEGMENT.fullmatch(segment):
+            raise ValueError(f"Invalid prefix {raw!r}: segments may use letters, digits, '_', '.' or '-' only.")
+    return "/" + "/".join(segments)
+
+
+def normalize_host(raw):
+    """Validate and case-fold an HTTP Host header value (hostname or IP, optional :port)."""
+    if not isinstance(raw, str) or not raw or any(ord(ch) <= 0x20 or ord(ch) >= 0x7F for ch in raw):
+        raise ValueError(f"Invalid host {raw!r}: use a hostname or IP (optional :port), without scheme or path.")
+    port = None
+    if raw.startswith("["):
+        end = raw.find("]")
+        if end < 0:
+            raise ValueError(f"Invalid host {raw!r}: malformed IPv6 literal.")
+        addr_text, rest = raw[1:end], raw[end + 1:]
+        try:
+            addr = ipaddress.IPv6Address(addr_text)
+        except ValueError as error:
+            raise ValueError(f"Invalid host {raw!r}: {error}") from None
+        if addr.scope_id is not None:
+            raise ValueError(f"Invalid host {raw!r}: IPv6 zone IDs are not allowed.")
+        if addr.is_unspecified:
+            raise ValueError(f"Invalid host {raw!r}: unspecified address is not allowed.")
+        host = f"[{addr.compressed}]"
+        if rest:
+            if not rest.startswith(":"):
+                raise ValueError(f"Invalid host {raw!r}: unexpected text after IPv6 address.")
+            port = _parse_port(rest[1:], raw)
+        return f"{host}:{port}" if port else host
+    if "[" in raw or "]" in raw:
+        raise ValueError(f"Invalid host {raw!r}: unexpected brackets.")
+    if ":" in raw:
+        host_text, port_text = raw.rsplit(":", 1)
+        if ":" in host_text:
+            raise ValueError(f"Invalid host {raw!r}: bracket IPv6 literals.")
+        port = _parse_port(port_text, raw)
+    else:
+        host_text = raw
+    lowered = host_text.lower()
+    try:
+        addr = ipaddress.IPv4Address(lowered)
+    except ValueError:
+        if not lowered or len(lowered) > 253:
+            raise ValueError(f"Invalid host {raw!r}: use a hostname or IP (optional :port).")
+        labels = lowered.split(".")
+        if labels[-1].isdigit() or not all(_HOST_LABEL.fullmatch(label) for label in labels):
+            raise ValueError(f"Invalid host {raw!r}: use a hostname or IP (optional :port).")
+        host = lowered
+    else:
+        if addr.is_unspecified:
+            raise ValueError(f"Invalid host {raw!r}: unspecified address is not allowed.")
+        host = str(addr)
+    return f"{host}:{port}" if port else host
+
+
+def _parse_port(text, raw):
+    if not _PORT.fullmatch(text) or int(text) > 65535:
+        raise ValueError(f"Invalid host {raw!r}: port must be between 1 and 65535.")
+    return text
+
+
 class LabelServer(ThreadingHTTPServer):
     daemon_threads = True
 
-    def __init__(self, folder, labeller, port=0):
+    def __init__(self, folder, labeller, port=0, *, prefix="", allow_hosts=()):
+        if isinstance(allow_hosts, (str, bytes)):
+            raise TypeError("allow_hosts must be an iterable of host strings, not a bare string")
         self.folder = Path(folder)
         self.labeller = labeller
+        self.prefix = normalize_prefix(prefix)
+        self.allow_hosts = tuple(dict.fromkeys(normalize_host(host) for host in allow_hosts))
         self.task = gold.load_task(self.folder)
         self.items = gold.read_items(self.folder / "items.jsonl")
         self.by_id = {item["id"]: item for item in self.items}
@@ -58,7 +140,7 @@ class LabelServer(ThreadingHTTPServer):
         for file in self.task["plugins"].get("displays", {}).values():
             self.plugins[file] = self.folder / file
         super().__init__(("127.0.0.1", port), Handler)
-        self.hosts = {f"127.0.0.1:{self.server_port}", f"localhost:{self.server_port}"}
+        self.hosts = {f"127.0.0.1:{self.server_port}", f"localhost:{self.server_port}", *self.allow_hosts}
 
     # What the page asks for
 
@@ -101,7 +183,7 @@ class LabelServer(ThreadingHTTPServer):
             value = item.get(pane["field"])
             path = gold.media_path(self.folder, value)
             if path is not None:
-                fields[pane["field"]] = {"url": f"/media/{self.token(path)}{path.suffix.lower()}"}
+                fields[pane["field"]] = {"url": f"{self.prefix}/media/{self.token(path)}{path.suffix.lower()}"}
             elif pane["show"] in ("image", "video", "audio"):
                 fields[pane["field"]] = None  # only files the set names; never an address from elsewhere
             else:
@@ -162,10 +244,69 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
     def allowed(self):
-        if self.headers.get("Host") not in self.server.hosts:
-            self.reply(HTTPStatus.FORBIDDEN, {"error": "This server answers only on 127.0.0.1."})
+        hosts = self.headers.get_all("Host")
+        host = None
+        if hosts and len(hosts) == 1:
+            try:
+                host = normalize_host(hosts[0])
+            except ValueError:
+                host = None
+        if host not in self.server.hosts:
+            message = "This host is not allowed." if self.server.allow_hosts else "This server answers only on 127.0.0.1."
+            self.reply(HTTPStatus.FORBIDDEN, {"error": message})
             return False
+        self.request_host = host
         return True
+
+    def _origin_allowed(self):
+        origins = self.headers.get_all("Origin")
+        if origins is None:
+            return True
+        if len(origins) != 1:
+            return False
+        raw = origins[0]
+        if any(ord(ch) <= 0x20 or ord(ch) >= 0x7F for ch in raw) or "?" in raw or "#" in raw:
+            return False
+        parsed = urlsplit(raw)
+        if (parsed.scheme not in ("http", "https") or not parsed.netloc
+                or parsed.username is not None or parsed.password is not None
+                or parsed.path or parsed.query or parsed.fragment):
+            return False
+        try:
+            origin_host = normalize_host(parsed.netloc)
+        except ValueError:
+            return False
+        default_port = "443" if parsed.scheme == "https" else "80"
+        candidates = {origin_host, f"{origin_host}:{default_port}"}
+        suffix = f":{default_port}"
+        if origin_host.endswith(suffix):
+            candidates.add(origin_host[:-len(suffix)])
+        return bool(candidates & self.server.hosts)
+
+    def _raw_path(self):
+        """The request target path before query, using the raw request line so leading '//' is not collapsed."""
+        words = (self.requestline or "").split()
+        target = words[1] if len(words) >= 2 else self.path
+        return target.split("?", 1)[0]
+
+    def _inner_path(self, raw_path):
+        """Strip the configured prefix from a raw request path, or return None if outside it."""
+        if raw_path.startswith("//"):
+            return None
+        prefix = self.server.prefix
+        if not prefix:
+            return raw_path if raw_path.startswith("/") else None
+        if raw_path.startswith(prefix + "/"):
+            return raw_path[len(prefix):]
+        return None
+
+    def redirect(self, location):
+        self.send_response(HTTPStatus.TEMPORARY_REDIRECT)
+        self.send_header("Location", location)
+        self.send_header("Content-Length", "0")
+        self.send_header("Cache-Control", "no-store")
+        self.guard_headers(PAGE_POLICY)
+        self.end_headers()
 
     def do_GET(self):
         if self.allowed():
@@ -186,7 +327,13 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": f"The server failed: {type(error).__name__}: {error}"})
 
     def get(self):
-        path = unquote(self.path.split("?", 1)[0])
+        raw_path = self._raw_path()
+        if self.server.prefix and raw_path == self.server.prefix:
+            return self.redirect(f"{self.server.prefix}/")
+        inner = self._inner_path(raw_path)
+        if inner is None:
+            return self.reply(HTTPStatus.NOT_FOUND, {"error": "not found"})
+        path = unquote(inner)
         if path in ("/", "/index.html"):
             return self.file(PAGE / "label.html")
         if path.startswith("/page/") and "/" not in path[6:] and ".." not in path[6:] and (PAGE / path[6:]).is_file():
@@ -204,9 +351,13 @@ class Handler(BaseHTTPRequestHandler):
         self.reply(HTTPStatus.NOT_FOUND, {"error": "not found"})
 
     def post(self):
-        if self.headers.get("X-ModelLab") != "1" or self.headers.get("Content-Type") != "application/json":
+        if (self.headers.get("X-ModelLab") != "1"
+                or self.headers.get("Content-Type") != "application/json"
+                or not self._origin_allowed()):
             return self.reply(HTTPStatus.FORBIDDEN, {"error": "Answers come only from the ModelLab page."})
-        match = re.fullmatch(r"/api/answer/([^/]+)", self.path)
+        raw_path = self._raw_path()
+        inner = self._inner_path(raw_path)
+        match = re.fullmatch(r"/api/answer/([^/]+)", inner) if inner is not None else None
         if not match:
             return self.reply(HTTPStatus.NOT_FOUND, {"error": "not found"})
         try:
@@ -276,10 +427,10 @@ def _diff(before, after):
     return lines
 
 
-def serve(folder, labeller, port=0, ready=None):
+def serve(folder, labeller, port=0, ready=None, *, prefix="", allow_hosts=()):
     """Serve until interrupted. `ready(url)` is called once the server listens."""
-    server = LabelServer(folder, labeller, port)
-    url = f"http://127.0.0.1:{server.server_port}/"
+    server = LabelServer(folder, labeller, port, prefix=prefix, allow_hosts=allow_hosts)
+    url = f"http://127.0.0.1:{server.server_port}{server.prefix}/"
     if ready:
         ready(url)
     try:

@@ -165,6 +165,10 @@ def main(argv=None):
     label.add_argument("set", help="a gold-set folder (answers go to its labels.jsonl)")
     label.add_argument("--labeller", default=os.environ.get("USER", "me"), help="who is answering (default: $USER)")
     label.add_argument("--port", type=int, default=0, help="default: a free port")
+    label.add_argument("--prefix", default="", metavar="PATH",
+                       help="serve under a URL path prefix, e.g. /feedback (default: /)")
+    label.add_argument("--allow-host", action="append", default=[], metavar="HOST",
+                       help="also accept this HTTP Host header behind a local reverse proxy or tunnel (repeatable)")
     label.add_argument("--no-open", action="store_true", help="print the address without opening a browser")
     label.set_defaults(handler=cmd_label)
 
@@ -823,13 +827,19 @@ def cmd_label(args):
         raise SystemExit("A frozen version does not change; label the set's folder, then freeze it again")
     if not gold.ID.fullmatch(args.labeller):
         raise SystemExit(f"--labeller {args.labeller!r}: use letters, digits, '_', '.' or '-'")
+    try:
+        prefix = label.normalize_prefix(args.prefix)
+        allow_hosts = tuple(dict.fromkeys(label.normalize_host(host) for host in args.allow_host))
+    except ValueError as error:
+        raise SystemExit(str(error))
 
     def ready(url):
-        print(f"Labelling {args.set} as {args.labeller} at {url} (Ctrl-C to stop)", flush=True)
+        extra = f" (also allowing Host: {', '.join(allow_hosts)})" if allow_hosts else ""
+        print(f"Labelling {args.set} as {args.labeller} at {url}{extra} (Ctrl-C to stop)", flush=True)
         if not args.no_open:
             subprocess.run(["open", url], check=False)
     try:
-        label.serve(args.set, args.labeller, args.port, ready)
+        label.serve(args.set, args.labeller, args.port, ready, prefix=prefix, allow_hosts=allow_hosts)
     except gold.Invalid as error:
         raise SystemExit(f"Cannot label {args.set}: {error}")
     except KeyboardInterrupt:
