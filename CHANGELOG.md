@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- `modellab run --exclusive` runs alone among ModelLab jobs (waiting for non-resumable jobs,
+  asking resumable jobs to yield when not resumable, and holding off new ModelLab jobs until
+  done, while never gating work outside ModelLab). When a job overlaps with another ModelLab
+  run or a material outside GPU consumer (via IOKit `accumulatedGPUTime`), `status.json` and
+  `ps --json` / `wait --json` record `shared_gpu` (keeping `run.json` write-once).
 - `modellab label` adds opt-in `--prefix PATH` and repeatable `--allow-host HOST` for serving
   behind a local reverse proxy or tunnel while staying bound strictly to `127.0.0.1`. The page
   uses relative asset and API URLs, redirects `/prefix` to `/prefix/` without reflecting query

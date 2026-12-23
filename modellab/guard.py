@@ -18,6 +18,9 @@ from .config import format_size
 
 WRITING = 2**20  # bytes per second: a job writing less (logs, a save now and then) cannot fill a disk soon
 DAY = 86400      # seconds: a slower writer still counts once it would fill what is left within a day
+GPU_SHARE_SECONDS = 1.0       # outside GPU time that counts regardless of run length
+GPU_SHARE_MIN_SECONDS = 0.1   # minimum outside GPU time for short-run fractional sharing
+GPU_SHARE_FRACTION = 0.05     # outside GPU share of elapsed run time that counts above the minimum
 
 
 SYSTEM = ("/System/", "/bin/", "/sbin/", "/usr/")  # macOS's own programs, except under /usr/local/
@@ -43,6 +46,7 @@ class Job:
     write_rate: float = 0.0   # bytes per second now: over the last `recent` seconds (Writes)
     window_rate: float = 0.0  # bytes per second over the last `window` seconds (Writes)
     window: float = 0.0       # that window, in seconds
+    exclusive: bool = False   # runs alone among ModelLab jobs
 
 
 class Writes:
@@ -77,6 +81,61 @@ class Writes:
         return self.readings[0][1]
 
 
+class GpuShare:
+    """Accumulate outside-process GPU time across periodic IOKit readings during a run.
+
+    Keyed by IORegistryEntryID so closing one context of a multi-context process or reusing
+    a PID never creates a phantom spike. The first reading sets a baseline so pre-existing
+    GPU time is never attributed to this run.
+    """
+
+    def __init__(self):
+        self.started = None
+        self.elapsed = 0.0
+        self.previous = None      # entry_id -> (pid, name, ns) from the last reading
+        self.by_name = {}         # outside process name -> accumulated seconds during this run
+
+    def reset_attempt(self):
+        """Start a fresh baseline on restart so time while queued is not attributed to this run."""
+        self.previous = None
+        self.started = None
+
+    def sample(self, now, clients, ignore_pids=()):
+        """Record GPU time deltas for entries whose PID is not in `ignore_pids`.
+
+        clients: {entry_id: (pid, name, ns)}.
+        """
+        if self.previous is None:
+            self.previous = dict(clients)
+            self.started = now
+            return
+        dt = max(0.0, now - self.started)
+        self.elapsed += dt
+        self.started = now
+        ignored = set(ignore_pids)
+        for entry_id, (pid, name, ns) in clients.items():
+            if pid in ignored:
+                continue
+            prev = self.previous.get(entry_id)
+            if prev is None:
+                delta = ns
+            else:
+                delta = ns - prev[2] if ns >= prev[2] else 0
+            if delta > 0:
+                label = name or f"pid {pid}"
+                self.by_name[label] = self.by_name.get(label, 0.0) + delta / 1e9
+        self.previous = dict(clients)
+
+    def competitors(self):
+        """Outside processes that used material GPU time during the run, largest first."""
+        elapsed = max(self.elapsed, 1e-6)
+        found = []
+        for name, seconds in self.by_name.items():
+            if seconds >= GPU_SHARE_SECONDS or (seconds >= GPU_SHARE_MIN_SECONDS and seconds / elapsed >= GPU_SHARE_FRACTION):
+                found.append({"name": name, "gpu_seconds": round(seconds, 1)})
+        return sorted(found, key=lambda entry: (-entry["gpu_seconds"], entry["name"]))
+
+
 def queued_ahead(created, resumable, queued):
     """How many other queued jobs a job waits behind. queued: (created, resumable) of each.
 
@@ -88,12 +147,20 @@ def queued_ahead(created, resumable, queued):
     return sum(1 for when, other in queued if not other and when < created)
 
 
-def admission(budget, running, allowance, available, floor):
+def admission(budget, running, allowance, available, floor, exclusive=False):
     """None if a job may start now; otherwise why it waits.
 
-    running: Jobs already running. Their budgets must fit the allowance together with this
-    one, and the part of their budgets they have not used yet must still fit in available memory.
+    running: Jobs already running. An exclusive job waits for every running ModelLab job, and
+    no new ModelLab job starts while an exclusive job runs. Budgets must fit the allowance
+    together with this one, and the part running jobs have not used yet must still fit in
+    available memory.
     """
+    if exclusive and running:
+        if len(running) == 1:
+            return f"exclusive run waiting for {running[0].run_id}"
+        return f"exclusive run waiting for {len(running)} running jobs"
+    if holder := next((job for job in running if job.exclusive), None):
+        return f"waiting for exclusive run {holder.run_id}"
     held = sum(job.budget for job in running)
     if held + budget > allowance:
         return f"running jobs hold {format_size(held)} of {format_size(allowance)}"
@@ -104,7 +171,7 @@ def admission(budget, running, allowance, available, floor):
     return None
 
 
-def make_room(budget, running, allowance, available, floor):
+def make_room(budget, running, allowance, available, floor, exclusive=False):
     """Resumable jobs to stop, largest budget first, so that a job that does not fit can start.
 
     None when stopping every resumable job would still leave too little room: then nothing
@@ -112,11 +179,11 @@ def make_room(budget, running, allowance, available, floor):
     """
     stopping = []
     for job in sorted((job for job in running if job.resumable),
-                      key=lambda job: (job.budget, job.footprint), reverse=True):
+                      key=lambda job: (job.exclusive, job.budget, job.footprint), reverse=True):
         stopping.append(job)
         rest = [other for other in running if other not in stopping]
         freed = sum(stopped.footprint for stopped in stopping)
-        if admission(budget, rest, allowance, available + freed, floor) is None:
+        if admission(budget, rest, allowance, available + freed, floor, exclusive=exclusive) is None:
             return [stopped.run_id for stopped in stopping]
     return None
 

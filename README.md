@@ -78,6 +78,7 @@ modellab models pull smol                            # download and verify
 modellab models list                                 # pinned models and whether they are pulled
 modellab run --name train --budget 8G -- python train.py   # prints the run id
 modellab run --resumable --budget 8G -- python train.py    # yields memory, restarts later
+modellab run --exclusive --budget 8G -- python bench.py    # run alone among ModelLab jobs
 modellab run --model smol -- python -c 'import os; print(os.environ["MODELLAB_MODEL"])'
 modellab wait <run-id>                               # until it ends; exit 0 only if it exited 0
 modellab ps                                          # latest 20 and live runs; --json, --all

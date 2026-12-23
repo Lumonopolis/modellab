@@ -27,6 +27,7 @@ from .config import format_size
 _PRESSURE_WAIT = 30  # seconds a pressure owner waits for its chosen job to go
 _STALE_POLLS = 5     # a live.json older than this many polls belongs to a dead supervisor
 _MAX_BACKOFF = 600   # seconds; the longest a requeued job waits after its stops for short memory or disk
+_GPU_POLL = 5.0      # seconds between IOKit outside-GPU samples
 _SHORT = ("memory short", "disk short")  # stops that count toward `requeues` and back off
 
 
@@ -61,8 +62,15 @@ class Supervisor:
         self.noted = None       # the last line written to supervisor.log by note()
         self.owner = None  # (guard.lock handle, victim run folder, deadline, kind) while relieving
         self.resumable = bool(self.spec.get("resumable"))
+        self.exclusive = bool(self.spec.get("exclusive"))
         self.pressure = None  # the last macOS pressure level seen, logged when it changes
         self.asked_for_room = 0.0  # when this queued job last asked resumable jobs to make room
+        self._admitted_alongside = []  # live running peers seen when admission succeeded
+        self.shared_runs = set((self.status.get("shared_gpu") or {}).get("runs", ()))
+        self.gpu_share = guard.GpuShare()
+        self.last_gpu_poll = 0.0
+        self.gpu_checked = {}  # (pid, start) -> MODELLAB_RUN_ID or None
+        self.seen_own_pids = set()  # PIDs ever tracked as part of this job, even after exit
 
     def set(self, **fields):
         self.status.update(fields)
@@ -78,8 +86,13 @@ class Supervisor:
                     break
         except Stopped:
             if self.proc:
+                self.discover()
+                self.sample_gpu(force=True)
                 self.kill("the supervisor received SIGTERM")
-            self.set(state="killed" if self.proc else "stopped", ended=time.time())
+            with runs.locked(self.root / "admit.lock"):
+                self._collect_shared_runs()
+                self._sync_shared_status()
+                self.set(state="killed" if self.proc else "stopped", ended=time.time())
         except BaseException:
             if self.proc:
                 self.terminate("supervisor error")
@@ -92,11 +105,14 @@ class Supervisor:
         while True:
             if (self.path / "stop").exists():
                 when = "while requeued" if self.status.get("stops") else "before it started"
+                self._collect_shared_runs()
+                self._sync_shared_status()
                 self.set(state="stopped", reason=f"stopped {when}", ended=time.time())
                 return False
             with runs.locked(self.root / "admit.lock"):
                 reason = self.admission()
                 if reason is None:
+                    self._record_admission_overlap()
                     self.set(state="running", reason=None, started=self.status.get("started") or time.time())
                     return True
             if reason != self.status.get("reason"):
@@ -134,26 +150,127 @@ class Supervisor:
             return f"{format_size(free)} free on {volume}; {format_size(self.disk_floor)} must stay free"
         fresh = time.time() - _STALE_POLLS * self.memory["poll"]
         running = []
+        running_paths = []
         for path, spec, status in others:
             if status["state"] == "running":
                 live = runs.read_json(path / "live.json", {})
                 # Only a job whose supervisor still reports can act on a request to make room.
                 yields = bool(spec.get("resumable")) and live.get("updated", 0) >= fresh
-                running.append(guard.Job(path.name, spec["budget"], live.get("footprint", 0), yields))
-        reason = guard.admission(self.budget, running, self.allowance, available, self.floor)
-        if reason is None or self.resumable:
+                running.append(guard.Job(path.name, spec["budget"], live.get("footprint", 0), yields,
+                                         exclusive=bool(spec.get("exclusive"))))
+                running_paths.append(path)
+        reason = guard.admission(self.budget, running, self.allowance, available, self.floor, exclusive=self.exclusive)
+        if reason is None:
+            self._admitted_alongside = running_paths
+            return None
+        self._admitted_alongside = []
+        if self.resumable:
             return reason
         # Freed memory shows in the readings about a second late; asking again sooner would
         # stop more jobs than the first request needed.
         if time.time() < self.asked_for_room + self.memory["settle"]:
             return f"{reason}; waiting for resumable jobs to make room"
-        victims = guard.make_room(self.budget, running, self.allowance, available, self.floor)
+        victims = guard.make_room(self.budget, running, self.allowance, available, self.floor, exclusive=self.exclusive)
         if not victims:
             return reason
         request = f"stopped to make room for {self.spec['id']} ({self.spec['name']}); resumable jobs yield"
         asked = sum(self.ask_to_yield(runs.runs_dir(self.root) / run_id, request, "make room") for run_id in victims)
         self.asked_for_room = time.time()
         return f"{reason}; stopping {asked} resumable job(s) to make room"
+
+    def _record_admission_overlap(self):
+        """Record peer ModelLab runs already running when this job starts (called under admit.lock)."""
+        for peer in self._admitted_alongside:
+            self.shared_runs.add(peer.name)
+            try:
+                with open(peer / "shared-runs", "a") as handle:
+                    handle.write(f"{self.spec['id']}\n")
+            except OSError:
+                pass
+        self._admitted_alongside = []
+        if self.shared_runs:
+            self._sync_shared_status()
+
+    def _collect_shared_runs(self, scan_live=False):
+        try:
+            lines = (self.path / "shared-runs").read_text().splitlines()
+        except OSError:
+            lines = []
+        for line in lines:
+            run_id = line.strip()
+            if run_id and run_id != self.spec["id"]:
+                self.shared_runs.add(run_id)
+        if scan_live:
+            for path in runs.all_runs(self.root):
+                if path == self.path or not runs.is_live(path):
+                    continue
+                try:
+                    if runs.read_json(path / "status.json")["state"] == "running":
+                        self.shared_runs.add(path.name)
+                except (OSError, ValueError, KeyError):
+                    continue
+
+    def _run_id_of(self, pid):
+        """MODELLAB_RUN_ID of a process belonging to this host's root, else None."""
+        info = macos.process(pid)
+        if info is None:
+            return None
+        key = (pid, info.start)
+        if key not in self.gpu_checked:
+            if len(self.gpu_checked) >= 20000:
+                self.gpu_checked.clear()
+            cmd = macos.command(pid)
+            env = cmd[1] if cmd else {}
+            run_id = env.get("MODELLAB_RUN_ID")
+            run_dir = env.get("MODELLAB_RUN_DIR")
+            try:
+                same_root = bool(run_id and run_dir
+                                 and Path(run_dir).parent.resolve() == runs.runs_dir(self.root).resolve())
+            except OSError:
+                same_root = False
+            self.gpu_checked[key] = run_id if same_root else None
+        return self.gpu_checked[key]
+
+    def sample_gpu(self, *, force=False):
+        """Sample IOKit GPU clients periodically to note outside GPU competitors without gating them."""
+        now = time.monotonic()
+        if not force and now < self.last_gpu_poll + _GPU_POLL:
+            return
+        self.last_gpu_poll = now
+        self._collect_shared_runs(scan_live=True)
+        clients = macos.gpu_clients()
+        if clients:
+            ignore = set(self.tracked) | self.seen_own_pids
+            for pid, _, _ in clients.values():
+                if pid in ignore:
+                    continue
+                if run_id := self._run_id_of(pid):
+                    ignore.add(pid)
+                    if run_id != self.spec["id"]:
+                        self.shared_runs.add(run_id)
+            self.gpu_share.sample(now, clients, ignore_pids=ignore)
+        self.record_shared()
+
+    def _shared_payload(self):
+        runs_list = sorted(self.shared_runs)
+        outside = self.gpu_share.competitors()
+        if not runs_list and not outside:
+            return None
+        return {"runs": runs_list, "outside": outside}
+
+    def _sync_shared_status(self):
+        payload = self._shared_payload()
+        if payload is None:
+            self.status.pop("shared_gpu", None)
+        else:
+            self.status["shared_gpu"] = payload
+
+    def record_shared(self):
+        self._collect_shared_runs()
+        payload = self._shared_payload()
+        if payload != self.status.get("shared_gpu"):
+            self._sync_shared_status()
+            runs.write_json(self.path / "status.json", self.status)
 
     def backoff(self):
         """When a requeued job may start again after its last stop for short memory or disk, or
@@ -204,6 +321,10 @@ class Supervisor:
         self.set(job_pid=self.proc.pid)
         if info := macos.process(self.proc.pid):
             self.tracked[self.proc.pid] = info.start
+            self.seen_own_pids.add(self.proc.pid)
+        self.gpu_share.reset_attempt()
+        self.measure()
+        self.sample_gpu(force=True)
 
     def record_restart(self):
         """A restart runs whatever code is in the working folder now; record it beside the
@@ -276,6 +397,8 @@ class Supervisor:
                 return True
             else:
                 stop_deadline = self.handle_stop(stop_deadline)
+                if not guard.short_of_memory(pressure, available, self.floor):
+                    self.sample_gpu()
             time.sleep(self.memory["poll"])
 
     def note_pressure(self, pressure, available):
@@ -309,6 +432,7 @@ class Supervisor:
         for pid in found - self.tracked.keys():
             if info := macos.process(pid):
                 self.tracked[pid] = info.start
+                self.seen_own_pids.add(pid)
         if len(self.checked) > 20000:
             self.checked.clear()
 
@@ -362,6 +486,7 @@ class Supervisor:
             self.set(stops=stops)
             self.kill(f"{reason}; not requeued after {short} stops for short memory or disk")
             return False
+        self.sample_gpu(force=True)
         self.kill(reason)
         if self.proc.poll() is None or self.alive():
             return False  # something survived SIGKILL; never start a second copy beside it
@@ -374,6 +499,8 @@ class Supervisor:
             (self.path / "live.json").unlink(missing_ok=True)
             for leftover in ("guard_action", "survivors", "survivors_reason"):
                 self.status.pop(leftover, None)
+            self._collect_shared_runs()
+            self._sync_shared_status()
             self.set(state="queued", reason=f"requeued: {reason}", stops=stops)
         with open(self.path / "log", "ab") as log:
             log.write(f"\nmodellab: {reason}; requeued\n".encode())
@@ -526,6 +653,7 @@ class Supervisor:
 
     def finish(self, exit_code):
         self.discover()
+        self.sample_gpu(force=True)
         if self.alive():
             self.terminate("left running after the job's main process ended")
         if self.status.get("guard_action"):
@@ -534,7 +662,10 @@ class Supervisor:
             state = "stopped"
         else:
             state = "exited"
-        self.set(state=state, exit_code=exit_code, peak=self.peak, written=self.written, ended=time.time())
+        with runs.locked(self.root / "admit.lock"):
+            self._collect_shared_runs()
+            self._sync_shared_status()
+            self.set(state=state, exit_code=exit_code, peak=self.peak, written=self.written, ended=time.time())
         (self.path / "live.json").unlink(missing_ok=True)
         if self.owner:
             self.release_pressure(self.owner[0])
