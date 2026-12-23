@@ -90,7 +90,7 @@ modellab gold check path/to/set                      # a gold set: task.toml, it
 modellab gold freeze path/to/set                     # keep it as a version: path/to/set@<id>
 modellab look path/to/set --outputs run/out/outputs.jsonl   # sheets: items, outputs, targets
 modellab look path/to/set --blind                    # a judge's view: no targets, shuffled panes
-modellab label path/to/set                           # answer its questions in a page on this Mac
+modellab label path/to/set                           # answer its questions in a page on this Mac (--prefix, --allow-host)
 modellab colour render.jpg target.jpg                # how different two pictures look (CIEDE2000)
 modellab report logs/x.eval --set path/to/set        # an Inspect AI log: items first, then numbers
 

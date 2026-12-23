@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- `modellab label` adds opt-in `--prefix PATH` and repeatable `--allow-host HOST` for serving
+  behind a local reverse proxy or tunnel while staying bound strictly to `127.0.0.1`. The page
+  uses relative asset and API URLs, redirects `/prefix` to `/prefix/` without reflecting query
+  strings, validates `Host` (rejecting duplicates and malformed values) and checks `Origin` on
+  saves.
 - `modellab prune [--host H] --older-than D [--dry-run] [--json]` removes finished run folders
   older than `D` and `<root>/work/<tag>` folders not referenced by active or kept runs. It fails
   closed on active, lock-held, corrupt or unrecognized runs, accounts for hard-linked files

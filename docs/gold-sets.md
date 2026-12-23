@@ -180,15 +180,22 @@ modellab look <gold set> [--outputs run/out/outputs.jsonl] [--lowest FIELD | --h
 ## `modellab label`
 
 ```sh
-modellab label <gold set> [--labeller name] [--port N] [--no-open]
+modellab label <gold set> [--labeller name] [--port N] [--prefix /path] [--allow-host HOST] [--no-open]
 ```
 
-- One page on `127.0.0.1` only, served by Python's own web server. It answers
-  only requests addressed to it by that name (no DNS rebinding), accepts
-  answers only with a header that pages from other sites cannot send, and
-  serves only the page, plugin scripts the task names, and files items name
-  (with byte ranges, so video can seek). Use from a phone on another device
-  comes later, as an explicit option with a token.
+- One page on `127.0.0.1` only, served by Python's own web server. By default
+  it answers only requests addressed to `127.0.0.1` or `localhost` on its port
+  (no DNS rebinding), accepts answers only with a header that pages from other
+  sites cannot send (and checks `Origin` when present), and serves only the
+  page, plugin scripts the task names, and files items name (with byte ranges,
+  so video can seek).
+- Behind a local reverse proxy or tunnel, `--prefix /path` mounts the page,
+  assets, API, media and plugins under that validated path prefix (redirecting
+  `/path` to `/path/` without echoing query strings), and `--allow-host HOST`
+  (repeatable) adds explicit external `Host` header values while keeping the
+  socket bound to `127.0.0.1`. Duplicate or malformed `Host` headers are
+  refused. Authentication for remote access stays with the proxy or tunnel in
+  front of it.
 - The panes as `task.toml` arranges them, large. An image opens larger on
   click; the `compare` panes open side by side, zoom together and scroll
   together; F flicks the first compare pane to the second and back. A hidden

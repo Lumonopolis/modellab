@@ -712,7 +712,7 @@
     const body = skip ? {revision: item.revision, skip: true, order: item.order}
       : {revision: item.revision, answers: pruned(), order: item.order};
     try {
-      const reply = await request(`/api/answer/${encodeURIComponent(item.id)}`, {method: 'POST',
+      const reply = await request(`api/answer/${encodeURIComponent(item.id)}`, {method: 'POST',
         headers: {'Content-Type': 'application/json', 'X-ModelLab': '1'}, body: JSON.stringify(body)});
       item.revision = reply.revision;
       item.answer = skip ? {skip: true} : body.answers;
@@ -739,7 +739,7 @@
 
   async function load(itemId = null) {
     try {
-      items = (await request('/api/items')).items;
+      items = (await request('api/items')).items;
     } catch (error) {
       problem(`Could not load the items: ${error.message}`, () => load(itemId), 'Retry');
       return;
@@ -889,7 +889,7 @@
 
   async function start() {
     try {
-      task = await request('/api/task');
+      task = await request('api/task');
     } catch (error) {
       problem(`Could not load the task: ${error.message}`, start, 'Retry');
       return;
@@ -898,7 +898,7 @@
     $('title').textContent = `${task.title}`;
     for (const path of task.plugins) {
       try {
-        await new Promise((resolve, reject) => document.head.append(make('script', {src: `/plugins/${encodeURI(path)}`, onload: resolve,
+        await new Promise((resolve, reject) => document.head.append(make('script', {src: `plugins/${encodeURI(path)}`, onload: resolve,
           onerror: () => reject(new Error(path))})));
       } catch (error) {
         problem(`Could not load the plugin ${error.message}, so this task cannot be shown. Fix it and reload.`, () => location.reload(), 'Reload');
