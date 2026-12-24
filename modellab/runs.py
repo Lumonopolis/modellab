@@ -9,6 +9,7 @@
   stop         present when someone asked the run to stop
   guard-stop   {"reason", "kind"} when another supervisor asks this job to give memory or disk
                back (kind "memory short", "disk short" or "make room")
+  shared-runs  peer run ids that started while this job was running (written under admit.lock)
   libraries.jsonl  mlx.core, mlx_lm and mlx_vlm as the job loaded them (written by the job hook)
   code/        uncommitted code under the job's working folder (see source.py)
   out/         the job's results ($MODELLAB_RUN_DIR/out)

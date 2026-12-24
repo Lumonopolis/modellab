@@ -41,6 +41,9 @@ def main(argv=None):
     run.add_argument("--resumable", action="store_true",
                      help="the job resumes from its own checkpoints: ModelLab may stop it to make room for "
                           "other jobs or when memory is short, and starts it again when there is room")
+    run.add_argument("--exclusive", action="store_true",
+                     help="run alone among ModelLab jobs: wait for running jobs (making resumable ones yield "
+                          "if not resumable) and hold off other ModelLab jobs until done")
     run.add_argument("--commit", help=argparse.SUPPRESS)
     run.add_argument("--model", action="append", default=[], metavar="ALIAS",
                      help="a pulled model; its folder is passed as $MODELLAB_MODEL_<ALIAS> "
@@ -259,18 +262,20 @@ def cmd_run(args):
                 argv += [option, value]
         if args.resumable:
             argv.append("--resumable")
+        if args.exclusive:
+            argv.append("--exclusive")
         for alias in args.model:
             argv += ["--model", alias]
         return remote.invoke(host, [*argv, "--", *command]).returncode
     if args.sync:
         raise SystemExit("--sync copies inputs to a remote host; this host is local")
     path = submit(host, command, args.budget, args.env, args.model, name, Path(args.cwd or os.getcwd()).resolve(),
-                  commit=args.commit, resumable=args.resumable)
+                  commit=args.commit, resumable=args.resumable, exclusive=args.exclusive)
     report_start(path)
 
 
 def submit(host, command, budget_text, env_arg, aliases, name, cwd, extra=None, commit=None, resumable=False,
-           keep_code=True):
+           keep_code=True, exclusive=False):
     """Check a job against the host, write its run folder and start its supervisor.
 
     keep_code: record the Git commit at cwd and keep any uncommitted code in the run folder.
@@ -314,8 +319,8 @@ def submit(host, command, budget_text, env_arg, aliases, name, cwd, extra=None, 
             commit = source.commit(cwd)
         path = runs.new_run(host.root, {
             "host": host.to_json(), "name": name, "command": command, "cwd": str(cwd), "env": env_name,
-            "budget": budget, "resumable": resumable, "models": chosen, "commit": commit, "keeps_code": keeps_code,
-            "modellab": revision(), **(extra or {})})
+            "budget": budget, "resumable": resumable, "exclusive": bool(exclusive), "models": chosen,
+            "commit": commit, "keeps_code": keeps_code, "modellab": revision(), **(extra or {})})
         if code:
             shutil.move(Path(staging) / "code", path / "code")
     # Hold the run's lock from the start and hand it to the supervisor, so the run is live throughout.
@@ -444,6 +449,7 @@ def run_record(path):
             "error": status.get("error"), "budget": spec["budget"], "footprint": live.get("footprint"),
             "peak": status.get("peak"), "created": spec["created"], "started": status.get("started"),
             "ended": status.get("ended"), "resumable": bool(spec.get("resumable")),
+            "exclusive": bool(spec.get("exclusive")), "shared_gpu": status.get("shared_gpu"),
             "yields": len(status.get("stops", [])), "dir": str(path),
             "serve": {"model": spec["serve"]["model"], "url": spec["serve"]["url"]} if "serve" in spec else None,
             "outside_env": sorted({entry["module"] for entry in loaded if entry["inside_env"] is False}),
@@ -462,6 +468,17 @@ def _ps_row(record):
         note = f"exit {record['exit_code']}" + (f"; {note}" if note else "")
     if record["yields"]:
         note += f"; yielded {record['yields']}x"
+    if record.get("exclusive"):
+        note += "; exclusive"
+    if shared := record.get("shared_gpu"):
+        parts = []
+        if shared.get("runs"):
+            count = len(shared["runs"])
+            parts.append(f"{count} run" if count == 1 else f"{count} runs")
+        if shared.get("outside"):
+            parts.append(", ".join(entry["name"] for entry in shared["outside"]))
+        if parts:
+            note += f"; shared GPU ({', '.join(parts)})"
     if record["outside_env"]:
         note += f"; {', '.join(record['outside_env'])} loaded from outside the environment"
     if record["unreadable_libraries"]:

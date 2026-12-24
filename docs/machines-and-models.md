@@ -18,6 +18,7 @@ A person or an agent on any configured Mac can:
 ```sh
 modellab run --host lab2 --budget 40G --sync scripts -- python scripts/train.py
 modellab run --resumable --budget 90G -- python train.py --resume-from-latest
+modellab run --exclusive --budget 40G -- python bench.py
 modellab ps --host lab2
 modellab logs <run-id> --host lab2
 modellab wait <run-id> --host lab2
@@ -191,6 +192,20 @@ job keeps its GPU memory while paused.
   make room, largest budget first, but only if stopping them would be enough.
   They go back in the queue behind it. It asks at most once per `settle`
   seconds, because freed memory shows in the readings about a second late.
+- A job started with `--exclusive` runs alone among ModelLab jobs: it waits
+  until no other ModelLab job is running (asking running `--resumable` jobs to
+  yield if it is not itself resumable, only when stopping them clears the host),
+  and no new ModelLab job starts until it ends or yields. If an exclusive job's
+  processes crash, releasing its lock clears exclusive mode automatically.
+  Exclusive mode coordinates ModelLab jobs only and never blocks or stops work
+  outside ModelLab (Design rule 4).
+- When a job shares the GPU while running — either with another ModelLab job
+  (including a short overlapping run) or with an outside process whose IOKit
+  `accumulatedGPUTime` crosses the share threshold (`1.0 s`, or at least `0.1 s`
+  and `5%` of run duration) — the supervisor records `shared_gpu` (`{"runs": [...],
+  "outside": [{"name", "gpu_seconds"}]}`) in `status.json`, keeping `run.json`
+  write-once. `ps --json` and `wait --json` include both `exclusive` and
+  `shared_gpu`, and `ps` notes them on the row.
 - `ps` shows why a job is waiting, and starts with a line while the disk is short.
 
 ### Inside the job
@@ -496,6 +511,13 @@ Each step is one reviewed change.
     names `host init` for older code, and ends at its timeout on a silent link;
   - `ps` keeps an older live run listed and gives JSON records; a fixed record
     pins the row text that programs read for a server's URL.
+  - `--exclusive` and `shared_gpu`: unit tests for exclusive admission,
+    making room around resumable/non-resumable mixes, `GpuShare` baseline/reset/
+    noise thresholds and IOKit plist parsing; real-supervisor integration tests
+    for exclusive queuing, evicting resumable jobs, crash cleanup (`SIGKILL`),
+    short overlapping runs recorded on both peers without mutating `run.json`,
+    injected outside GPU competitors, `ps` rows and remote `--exclusive`
+    forwarding.
   - `prune`: removes finished runs (`exited`, `stopped`, `killed`, `error`)
     older than `--older-than` and unused work folders; protects queued, running,
     unguarded, lock-held, symlinked, corrupt and unrecognized runs (and all work

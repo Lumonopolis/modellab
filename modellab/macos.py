@@ -4,6 +4,8 @@ these need root."""
 import ctypes
 import ctypes.util
 import os
+import plistlib
+import subprocess
 from pathlib import Path
 from typing import NamedTuple
 
@@ -169,3 +171,49 @@ def memory_state():
     if level not in _PRESSURE:
         raise OSError(f"Unexpected memory pressure level {level}")
     return _PRESSURE[level], available_memory()
+
+
+def _parse_gpu_clients(data):
+    """Map IORegistryEntryID -> (pid, name, accumulated_gpu_ns) from an `ioreg -l -r -d 2 -c IOAccelerator -a` plist."""
+    clients = {}
+    stack = [data]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, dict):
+            entry_id = node.get("IORegistryEntryID")
+            creator = node.get("IOUserClientCreator")
+            usage = node.get("AppUsage")
+            if (isinstance(entry_id, int) and not isinstance(entry_id, bool)
+                    and isinstance(creator, str) and creator.startswith("pid ")
+                    and isinstance(usage, list)):
+                pid_text, _, name = creator[4:].partition(", ")
+                if pid_text.isdigit():
+                    ns = sum(entry["accumulatedGPUTime"] for entry in usage
+                             if isinstance(entry, dict)
+                             and isinstance(entry.get("accumulatedGPUTime"), int)
+                             and not isinstance(entry["accumulatedGPUTime"], bool)
+                             and entry["accumulatedGPUTime"] > 0)
+                    if ns > 0:
+                        clients[entry_id] = (int(pid_text), name, ns)
+            for value in node.values():
+                if isinstance(value, (dict, list)):
+                    stack.append(value)
+        elif isinstance(node, list):
+            for item in node:
+                if isinstance(item, (dict, list)):
+                    stack.append(item)
+    return clients
+
+
+def gpu_clients():
+    """Per-IOUserClient GPU time in nanoseconds from IOKit, or {} when unavailable."""
+    try:
+        result = subprocess.run(
+            ["/usr/sbin/ioreg", "-l", "-r", "-d", "2", "-c", "IOAccelerator", "-a"],
+            stdin=subprocess.DEVNULL, capture_output=True, timeout=2, check=False,
+        )
+        if result.returncode != 0 or not result.stdout:
+            return {}
+        return _parse_gpu_clients(plistlib.loads(result.stdout))
+    except (OSError, subprocess.TimeoutExpired, plistlib.InvalidFileException, ValueError):
+        return {}
