@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- `modellab scorer check <source> --set SET --human SPEC` checks a model judge, agent critic, or
+  heuristic scorer (JSONL or Inspect AI `.eval` log) against human labels (`labels.jsonl` or
+  `items.jsonl`) in categorical (exact agreement, balanced accuracy, Cohen's kappa, paired 95%
+  bootstrap CI vs best constant labeler) or ordinal mode (Spearman rho with 95% bootstrap CI vs
+  constant scorer, Kendall tau-b, MAE vs constant-median MAE). Fails closed (`passed: false` in
+  `verdict.json`, exit code 1) when no better than trivial, and renders a `disagreements/`
+  contact sheet via `modellab look` showing human label vs scorer output side by side.
+
 - `modellab run --exclusive` runs alone among ModelLab jobs (waiting for non-resumable jobs,
   asking resumable jobs to yield when not resumable, and holding off new ModelLab jobs until
   done, while never gating work outside ModelLab). When a job overlaps with another ModelLab

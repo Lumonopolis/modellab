@@ -164,6 +164,29 @@ def main(argv=None):
     report.add_argument("--to", help="a new folder (default: ./report-<log>)")
     report.set_defaults(handler=cmd_report)
 
+    scorer_parser = commands.add_parser("scorer", help="check a model or agent scorer against human labels")
+    scorer_commands = scorer_parser.add_subparsers(dest="scorer_command", required=True, parser_class=Parser)
+    scorer_check = scorer_commands.add_parser(
+        "check", help="measure scorer agreement with people and render a disagreements/ sheet; exit 1 if trivial")
+    scorer_check.add_argument("source", help="scorer outputs (.jsonl) or an Inspect AI log (.eval)")
+    scorer_check.add_argument("--set", required=True, help="gold-set folder, or <folder>@<version>")
+    scorer_check.add_argument("--human", required=True,
+                              help="human target: task.toml question id (or id:pane) in labels.jsonl, "
+                                   "or items.jsonl field (prefix with labels: or item: if ambiguous)")
+    scorer_check.add_argument("--field", help="JSONL source: column holding the scorer's prediction or score")
+    scorer_check.add_argument("--reason-field", help="JSONL source: column holding the scorer's explanation")
+    scorer_check.add_argument("--scorer", help=".eval source: which scorer to check (default: the log's first)")
+    scorer_check.add_argument("--use", choices=("auto", "score", "answer"), default="auto",
+                              help=".eval source: compare the scorer's numeric score or parsed answer (default: auto)")
+    scorer_check.add_argument("--kind", choices=("auto", "categorical", "ordinal"), default="auto",
+                              help="agreement mode: categorical (kappa/accuracy) or ordinal (Spearman/Kendall)")
+    scorer_check.add_argument("--labeller", help="labels.jsonl source: compare against one labeller only")
+    scorer_check.add_argument("--sample", type=int, default=24, help="items per sheet set (default 24)")
+    scorer_check.add_argument("--seed", type=int, help="for the sample and bootstrap intervals (default: new, recorded)")
+    scorer_check.add_argument("--to", help="a new folder (default: ./scorer-check-<source>)")
+    scorer_check.add_argument("--json", action="store_true", help="print verdict.json to standard output")
+    scorer_check.set_defaults(handler=cmd_scorer_check)
+
     label = commands.add_parser("label", help="answer a gold set's questions in a page on this Mac")
     label.add_argument("set", help="a gold-set folder (answers go to its labels.jsonl)")
     label.add_argument("--labeller", default=os.environ.get("USER", "me"), help="who is answering (default: $USER)")
@@ -806,6 +829,113 @@ def cmd_report(args):
                None: "no constant-answer baseline"}[figures["better_than_trivial"]]
     print(f"{to / 'report.md'}: {figures['result']:.3f} over {figures['n']} items, {verdict}"
           + (f"; {summary}" if summary else ""))
+
+
+def cmd_scorer_check(args):
+    from . import scorer_check
+
+    source_path = Path(args.source).resolve()
+    to = Path(args.to or f"scorer-check-{source_path.stem}").resolve()
+    if to.exists():
+        raise SystemExit(f"{to} exists; give a new folder with --to")
+    if args.sample < 1:
+        raise SystemExit("--sample needs at least 1")
+    try:
+        folder, files = gold.open_set(args.set)
+        task = gold.load_task(files)
+        gold_items = gold.read_items(files / "items.jsonl")
+        known = {item["id"]: item for item in gold_items}
+        if clash := sorted({field for item in known.values() for field in item} & set(scorer_check.FIELDS)):
+            raise SystemExit(f"The gold set has fields {clash}, which the scorer check's outputs would replace")
+
+        humans, human_source, hinted_kind, human_events = scorer_check.load_human_labels(
+            files, task, gold_items, args.human, labeller=args.labeller)
+    except (gold.Invalid, FileNotFoundError) as error:
+        raise SystemExit(f"Invalid gold set {args.set}: {error}")
+
+    if not source_path.is_file():
+        raise SystemExit(f"Scorer source file not found: {source_path}")
+
+    host = local_host()
+    if source_path.suffix.lower() == ".eval":
+        if args.field or args.reason_field:
+            raise SystemExit("--field and --reason-field apply to JSONL scorer files, not .eval logs")
+        log = in_env(host, "modellab.inspect_log", {"log": str(source_path)}, env="eval")
+        log["path"] = str(source_path)
+        scores, scorer_source, score_events = scorer_check.load_eval_scores(
+            log, scorer=args.scorer, use=args.use,
+            hinted_kind=hinted_kind if args.kind == "auto" else args.kind)
+    else:
+        if args.scorer or args.use != "auto":
+            raise SystemExit("--scorer and --use apply to Inspect AI .eval logs, not JSONL files")
+        scores, scorer_source, score_events = scorer_check.load_jsonl_scores(
+            source_path, field=args.field, reason_field=args.reason_field)
+
+    scored_or_noted = set(scores) | {event["id"] for event in score_events}
+    if unknown := sorted(scored_or_noted - set(known)):
+        raise SystemExit(f"{len(unknown)} items in {source_path.name} are not in {args.set}, e.g. {unknown[:5]}.")
+
+    score_event_ids = {event["id"] for event in score_events}
+    matched, match_events = [], []
+    for item in gold_items:
+        item_id = item["id"]
+        if item_id not in humans:
+            continue
+        if item_id not in scores:
+            if item_id not in score_event_ids:
+                match_events.append({"id": item_id, "status": "missing_scorer"})
+            continue
+        value, reason = scores[item_id]
+        matched.append({"id": item_id, "human": humans[item_id], "scorer": value, "reason": reason})
+
+    seed = args.seed if args.seed is not None else random.randrange(2**31)
+    evaluated, summary = scorer_check.evaluate(matched, kind=args.kind, hinted_kind=hinted_kind, seed=seed)
+    all_events = [*human_events, *score_events, *match_events]
+    recorded = str(folder.resolve()) + (f"@{files.name}" if files != folder else "")
+    disagreed_ids = [item["id"] for item in evaluated if item["disagreement"] > 0]
+    sheets = []
+    if disagreed_ids:
+        shown_d = min(args.sample, len(disagreed_ids))
+        sheets.append(("disagreements", {"ids": disagreed_ids, "highest": "scorer_disagreement"},
+                       f"{shown_d} of the {len(disagreed_ids)} items where the scorer disagreed with people, worst first"))
+    shown_s = min(args.sample, len(evaluated))
+    sheets.append(("sample", {"ids": [item["id"] for item in evaluated]},
+                   f"a random sample of {shown_s} of the {len(evaluated)} compared items"))
+
+    partial = to.with_name(f".{to.name}.partial-{os.getpid()}")
+    partial.mkdir(parents=True)
+    try:
+        out_path = scorer_check.outputs(partial / "outputs.jsonl", evaluated)
+        common = {"set": recorded, "outputs": [str(out_path)], "sample": args.sample, "seed": seed,
+                  "lowest": None, "highest": None, "size": [1600, 1600], "blind": False,
+                  "caption_fields": [["human_label", "human"], ["scorer_value", "scorer"]]}
+        sheet_meta = []
+        for name, extra, how in sheets:
+            rendered = in_env(host, "modellab.look", {**common, **extra, "to": str(partial / name)})
+            sheet_meta.append((name, how, bool(rendered.get("sheets"))))
+        verdict = scorer_check.write(
+            partial,
+            {"set": recorded, "human_source": human_source, "scorer_source": scorer_source},
+            summary, all_events, sheet_meta,
+        )
+        for index in partial.glob("*/sheets.md"):
+            index.write_text(index.read_text().replace(str(partial), str(to)))
+        os.replace(partial, to)
+    except BaseException:
+        shutil.rmtree(partial, ignore_errors=True)
+        raise
+
+    if args.json:
+        print(json.dumps(verdict, allow_nan=False))
+    else:
+        status_text = "PASS (better than trivial)" if verdict["passed"] else "SCORER FAILED (no better than trivial)"
+        metrics = verdict["metrics"]
+        headline = (f"agreement {metrics['agreement']:.3f}, kappa {metrics['cohen_kappa']:.3f}"
+                    if verdict["kind"] == "categorical"
+                    else f"Spearman {metrics['spearman']:.3f}, Kendall {metrics['kendall_tau_b']:.3f}")
+        print(f"{to / 'report.md'}: {headline} over {verdict['n']} items ({verdict['disagreements']} disagreements), "
+              f"{status_text}")
+    return 0 if verdict["passed"] else 1
 
 
 def cmd_colour(args):
