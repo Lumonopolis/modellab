@@ -39,10 +39,13 @@ A training run ends with the same kind of look: replies on declared items
 beside their targets, and the adapter against the untrained model
 (`docs/training.md`).
 
-Not built yet: when a scorer (a model or an agent) produces the result, a
-measure of how well it agrees with people on the targets, with a sheet of the
-items where they disagree, so that a scorer no better than a trivial one cannot
-select training data.
+When a scorer (a model judge, agent critic, or heuristic) produces the result,
+`modellab scorer check` measures how well it agrees with people on the gold set's
+targets and opens with a `disagreements/` sheet showing the items where they
+diverge side by side. If the scorer's paired 95% interval over the best trivial
+constant scorer does not lie above zero, the check fails closed (exit status 1
+and `"passed": false` in `verdict.json`) so a scorer no better than a trivial
+one cannot select training data (`docs/evaluation.md`).
 
 ## 3. The whole loop runs small first
 

@@ -11,7 +11,6 @@ import random
 import sys
 from pathlib import Path
 
-import cv2
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 
 from . import gold
@@ -44,7 +43,9 @@ def main(request):
     visual = [pane for pane in task["panes"] if pane["show"] in gold.VISUAL]
     width, height = request["size"]
     target.mkdir(parents=True, exist_ok=False)
-    placed = draw_sheets(folder, visual, chosen, width, height, target, task, labels) if visual else {}
+    caption_fields = request.get("caption_fields") or ()
+    placed = draw_sheets(folder, visual, chosen, width, height, target, task, labels,
+                         caption_fields=caption_fields) if visual else {}
     write_index(folder, request, task, chosen, how, labels, placed, target)
     result = {"to": str(target), "sheets": sorted({sheet for sheet, _ in placed.values()}), "items": len(chosen)}
     if key is not None:
@@ -96,13 +97,35 @@ def select(items, request):
             raise SystemExit(f"No item has a number in {field!r}")
         scored.sort(key=lambda item: item[field], reverse=bool(request.get("highest")))
         order = "highest" if request.get("highest") else "lowest"
-        return scored[:request["sample"]], f"the {request['sample']} items with the {order} {field}"
+        picked = scored[:request["sample"]]
+        return picked, f"the {len(picked)} items with the {order} {field}"
     seed = request["seed"]
     picked = sorted(random.Random(seed).sample(range(len(items)), min(request["sample"], len(items))))
     return [items[index] for index in picked], f"a random sample of {len(picked)} of {len(items)} items, seed {seed}"
 
 
-def draw_sheets(folder, panes, items, width, height, target, task, labels):
+def _fit_text(pen, text, font, max_width):
+    text = " ".join(str(text).splitlines())
+    if pen.textlength(text, font=font) <= max_width:
+        return text
+    suffix = "…"
+    low, high = 1, len(text)
+    while low < high:
+        mid = (low + high + 1) // 2
+        if pen.textlength(text[:mid] + suffix, font=font) <= max_width:
+            low = mid
+        else:
+            high = mid - 1
+    return text[:low] + suffix
+
+
+def _caption_value(value):
+    if isinstance(value, float):
+        return f"{value:.4g}"
+    return " ".join(str(value).splitlines())
+
+
+def draw_sheets(folder, panes, items, width, height, target, task, labels, caption_fields=()):
     """Items as rows and panes as columns, as many rows per sheet as fit, with the boxes people
     drew on images. {item id: (sheet, row)}."""
     columns = len(panes)
@@ -118,8 +141,12 @@ def draw_sheets(folder, panes, items, width, height, target, task, labels):
     fits = (height - header - MARGIN) / (box[1] + CAPTION + MARGIN)
     rows = int(fits)
     if rows < 1:
-        raise SystemExit(f"a row needs {header + box[1] + CAPTION + 2 * MARGIN} px; use a taller --size")
-    if fits - rows >= 0.5:  # more than half a row would stay empty: shrink the pictures to fill it
+        tall = height - header - CAPTION - 2 * MARGIN
+        if tall > 0 and round(tall / ratio) >= MIN_CELL:
+            rows, box = 1, (round(tall / ratio), tall)
+        else:
+            raise SystemExit(f"a row needs {header + box[1] + CAPTION + 2 * MARGIN} px; use a taller --size")
+    elif fits - rows >= 0.5:  # more than half a row would stay empty: shrink the pictures to fill it
         tall = (height - header - MARGIN) // (rows + 1) - CAPTION - MARGIN
         if round(tall / ratio) >= MIN_CELL:
             rows, box = rows + 1, (round(tall / ratio), tall)
@@ -148,7 +175,13 @@ def draw_sheets(folder, panes, items, width, height, target, task, labels):
                     sheet.paste(picture, origin)
                     if pane["show"] == "image":
                         outline(pen, origin, picture.size, drawn(task, labels, item["id"], pane["field"]), font)
-                pen.text((left, top + box[1] + 3), f"{item['id']} · {pane['label']}", fill="black", font=font)
+                caption = f"{item['id']} · {pane['label']}"
+                if column == 0 and caption_fields:
+                    tags = [f"{label}={_caption_value(item[field])}" for field, label in caption_fields
+                            if field in item and item[field] is not None]
+                    if tags:
+                        caption = f"{caption}  [{' | '.join(tags)}]"
+                pen.text((left, top + box[1] + 3), _fit_text(pen, caption, font, cell - 4), fill="black", font=font)
             placed[item["id"]] = (name, row + 1)
         sheet.save(target / name, optimize=True)
     return placed
@@ -213,6 +246,8 @@ def render(folder, pane, value, box):
 
 def frames(path, box):
     """FRAMES frames spread over a video, two by two in the box."""
+    import cv2
+
     video = cv2.VideoCapture(str(path))
     count = int(video.get(cv2.CAP_PROP_FRAME_COUNT))
     pictures = []

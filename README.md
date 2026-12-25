@@ -94,6 +94,7 @@ modellab look path/to/set --blind                    # a judge's view: no target
 modellab label path/to/set                           # answer its questions in a page on this Mac (--prefix, --allow-host)
 modellab colour render.jpg target.jpg                # how different two pictures look (CIEDE2000)
 modellab report logs/x.eval --set path/to/set        # an Inspect AI log: items first, then numbers
+modellab scorer check scores.jsonl --set path/to/set --human label   # check a judge against people + disagreements/
 
 # A second Mac, configured as host "lab2" (see config.example.toml)
 modellab host init lab2                              # set up and report what the host allows

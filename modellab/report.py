@@ -152,7 +152,8 @@ def write(folder, log, scorer, figures, events, sheets):
         lines.append(f"- With fewer than {FEW} items the interval is rough; read the sheets.")
     if figures["baselines"] is None:
         lines.append(f"- No constant-answer baseline: {figures['no_baseline']}. "
-                     "Compare with a baseline model's report on the same items instead.")
+                     "Compare with a baseline model's report on the same items, or check the scorer against "
+                     "human labels with `modellab scorer check`.")
     else:
         lines.append("- Always giving one answer, scored the same way on the same items: "
                      + ", ".join(f"\"{value}\" {rate(share)}" for value, share in figures["baselines"].items()))
