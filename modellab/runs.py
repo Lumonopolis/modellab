@@ -18,13 +18,10 @@
 import fcntl
 import json
 import os
-import secrets
 import stat
 import time
 from contextlib import contextmanager
 from pathlib import Path
-
-from . import macos
 
 ACTIVE = ("queued", "running")
 FINISHED = ("exited", "stopped", "killed", "error")
@@ -35,6 +32,7 @@ def runs_dir(root):
 
 
 def new_run(root, spec):
+    import secrets
     run_id = time.strftime("%Y%m%d-%H%M%S-") + secrets.token_hex(2)
     path = runs_dir(root) / run_id
     (path / "out").mkdir(parents=True)
@@ -45,7 +43,8 @@ def new_run(root, spec):
 
 def read_json(path, default=None):
     try:
-        return json.loads(Path(path).read_text())
+        with open(path, "rb") as handle:
+            return json.loads(handle.read())
     except FileNotFoundError:
         if default is None:
             raise
@@ -63,18 +62,56 @@ def write_json(path, data):
 
 def all_runs(root):
     """Run folders, oldest first. Anything else in runs/, or a folder still being created, is skipped."""
-    folder = runs_dir(root)
-    if not folder.exists():
+    folder = os.path.join(os.fspath(root), "runs")
+    try:
+        entries = list(os.scandir(folder))
+    except FileNotFoundError:
         return []
-    return sorted(path for path in folder.iterdir()
-                  if (path / "run.json").is_file() and (path / "status.json").is_file())
+    entries.sort(key=lambda entry: entry.name)
+    found = []
+    for entry in entries:
+        p = entry.path
+        if os.path.isfile(os.path.join(p, "run.json")) and os.path.isfile(os.path.join(p, "status.json")):
+            found.append(Path(p))
+    return found
+
+
+def recent_and_live(root, limit=20):
+    """Latest `limit` valid run folders plus any older run whose lock is still held, oldest first."""
+    folder = os.path.join(os.fspath(root), "runs")
+    try:
+        entries = [entry for entry in os.scandir(folder) if entry.is_dir()]
+    except FileNotFoundError:
+        return [], []
+    entries.sort(key=lambda entry: entry.name)
+    recent = []
+    split = len(entries)
+    if limit > 0:
+        for idx in range(len(entries) - 1, -1, -1):
+            p = entries[idx].path
+            if os.path.isfile(os.path.join(p, "run.json")) and os.path.isfile(os.path.join(p, "status.json")):
+                recent.append(Path(p))
+                if len(recent) == limit:
+                    split = idx
+                    break
+        else:
+            split = 0
+        recent.reverse()
+    older_live = []
+    for entry in entries[:split]:
+        p = entry.path
+        if (is_live(p) and os.path.isfile(os.path.join(p, "run.json"))
+                and os.path.isfile(os.path.join(p, "status.json"))):
+            older_live.append(Path(p))
+    return older_live, recent
 
 
 def libraries(path):
     """What the job hook recorded: one entry per library, version and file. Lines that do not
     parse (a job killed mid-write) stay in the file and add one entry whose inside_env is None."""
     try:
-        lines = (Path(path) / "libraries.jsonl").read_text(errors="replace").splitlines()
+        with open(os.path.join(os.fspath(path), "libraries.jsonl"), encoding="utf-8", errors="replace") as handle:
+            lines = handle.read().splitlines()
     except FileNotFoundError:
         return []
     entries, unreadable = {}, 0
@@ -103,14 +140,13 @@ def is_live(path):
     """True while the run's supervisor or job holds its lock. Never creates a lock file."""
     fd = None
     try:
-        fd = os.open(Path(path) / "lock", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        fd = os.open(os.path.join(os.fspath(path), "lock"), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             return True
         try:
             fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
         except BlockingIOError:
             return True
-        fcntl.flock(fd, fcntl.LOCK_UN)
         return False
     except FileNotFoundError:
         return False
@@ -127,7 +163,7 @@ def state(path):
     'lost': an active run whose supervisor and job are both gone.
     'unguarded': a running job whose supervisor is gone; nothing watches or stops it.
     """
-    status = read_json(Path(path) / "status.json")
+    status = read_json(os.path.join(os.fspath(path), "status.json"))
     if status["state"] in ACTIVE and not is_live(path):
         return "lost", status
     if status["state"] == "running" and not supervisor_alive(status):
@@ -136,6 +172,7 @@ def state(path):
 
 
 def supervisor_alive(status):
+    from . import macos
     info = macos.process(status["supervisor_pid"])
     return info is not None and info.start == status["supervisor_start"]
 

@@ -118,7 +118,7 @@ class Supervisor:
                     return True
             if reason != self.status.get("reason"):
                 self.set(reason=reason)
-            time.sleep(1)
+            time.sleep(min(1.0, self.memory["poll"]))
 
     def admission(self):
         """None when the job may start now; otherwise why it waits. Called under admit.lock.

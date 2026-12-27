@@ -183,7 +183,7 @@ def draw_sheets(folder, panes, items, width, height, target, task, labels, capti
                         caption = f"{caption}  [{' | '.join(tags)}]"
                 pen.text((left, top + box[1] + 3), _fit_text(pen, caption, font, cell - 4), fill="black", font=font)
             placed[item["id"]] = (name, row + 1)
-        sheet.save(target / name, optimize=True)
+        sheet.save(target / name, compress_level=3)
     return placed
 
 

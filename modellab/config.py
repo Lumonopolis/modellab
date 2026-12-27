@@ -2,9 +2,6 @@
 
 import math
 import os
-import re
-import tomllib
-from dataclasses import dataclass
 from pathlib import Path
 
 CONFIG_ENV = "MODELLAB_CONFIG"
@@ -30,16 +27,47 @@ HOST_DEFAULTS = {"root": "~/modellab", "env": "mlx"}
 _UNITS = {"": 1, "K": 2**10, "M": 2**20, "G": 2**30, "T": 2**40}
 
 
+def _parse_number(text):
+    if not text or not ("0" <= text[0] <= "9") or text[-1] == ".":
+        return None
+    dots = 0
+    for ch in text:
+        if ch == ".":
+            dots += 1
+            if dots > 1:
+                return None
+        elif not ("0" <= ch <= "9"):
+            return None
+    return float(text)
+
+
 def parse_size(text, total):
     """Bytes from '40G', '512M', '15%' (of total), 'max(8G, 15%)' or 'min(4G, 25%)'."""
-    text = str(text).replace(" ", "")
-    if match := re.fullmatch(r"(max|min)\(([^,()]+),([^,()]+)\)", text):
-        pick = max if match[1] == "max" else min
-        return pick(parse_size(match[2], total), parse_size(match[3], total))
-    if match := re.fullmatch(r"(\d+(?:\.\d+)?)%", text):
-        return int(total * float(match[1]) / 100)
-    if match := re.fullmatch(r"(\d+(?:\.\d+)?)([KMGT]?)(?:i?B)?", text, re.IGNORECASE):
-        return int(float(match[1]) * _UNITS[match[2].upper()])
+    s = str(text).replace(" ", "")
+    if (s.startswith("max(") or s.startswith("min(")) and s.endswith(")"):
+        inner = s[4:-1]
+        if "," in inner and "(" not in inner and ")" not in inner:
+            parts = inner.split(",")
+            if len(parts) == 2 and parts[0] and parts[1]:
+                pick = max if s.startswith("max(") else min
+                return pick(parse_size(parts[0], total), parse_size(parts[1], total))
+    if s.endswith("%"):
+        num = _parse_number(s[:-1])
+        if num is not None:
+            return int(total * num / 100)
+    body = s
+    low = body.lower()
+    if low.endswith("ib"):
+        body = body[:-2]
+    elif low.endswith("b"):
+        body = body[:-1]
+    unit = ""
+    if body and body[-1].upper() in ("K", "M", "G", "T"):
+        unit = body[-1].upper()
+        body = body[:-1]
+    num = _parse_number(body)
+    if num is not None:
+        return int(num * _UNITS[unit])
     raise ValueError(f"Not a size: {text!r}. Use forms like 40G, 512M, 15% or max(8G, 15%).")
 
 
@@ -50,17 +78,27 @@ def format_size(n):
     return f"{n}B"
 
 
-@dataclass(frozen=True)
 class Host:
-    name: str
-    root: Path
-    env: str
-    hf_home: Path
-    ssh: str | None
-    launcher: str | None
-    python: str | None  # interpreter for ModelLab and its environments on this host
-    offline: bool       # the host cannot reach PyPI or the Hub; packages and models are pushed
-    memory: dict
+    __slots__ = ("name", "root", "env", "hf_home", "ssh", "launcher", "python", "offline", "memory")
+
+    def __init__(self, name, root, env, hf_home, ssh, launcher, python, offline, memory):
+        for field, value in zip(self.__slots__, (name, root, env, hf_home, ssh, launcher, python, offline, memory)):
+            object.__setattr__(self, field, value)
+
+    def __setattr__(self, name, value):
+        raise AttributeError(f"Host is immutable (cannot set {name!r})")
+
+    def __delattr__(self, name):
+        raise AttributeError(f"Host is immutable (cannot delete {name!r})")
+
+    def __eq__(self, other):
+        if not isinstance(other, Host):
+            return NotImplemented
+        return tuple(getattr(self, f) for f in self.__slots__) == tuple(getattr(other, f) for f in self.__slots__)
+
+    def __repr__(self):
+        args = ", ".join(f"{f}={getattr(self, f)!r}" for f in self.__slots__)
+        return f"Host({args})"
 
     def size(self, key, total):
         return parse_size(self.memory[key], total)
@@ -87,7 +125,11 @@ def config_path():
 def load(path=None):
     """Hosts by name. Without a config file, the only host is `local` with default settings."""
     path = Path(path) if path else config_path()
-    data = tomllib.loads(path.read_text()) if path.exists() else {}
+    if path.exists():
+        import tomllib
+        data = tomllib.loads(path.read_text())
+    else:
+        data = {}
     unknown = set(data) - {"hosts", "memory"}
     if unknown:
         raise ValueError(f"{path}: unknown sections {sorted(unknown)}")

@@ -74,10 +74,13 @@ class Writes:
 
     def _at(self, start):
         """Bytes written by the last reading at or before `start`, else by the oldest kept."""
-        for when, written in reversed(self.readings):
+        readings = self.readings
+        if len(readings) == 1 or start < readings[0][0] or readings[1][0] > start:
+            return readings[0][1]
+        for when, written in reversed(readings):
             if when <= start:
                 return written
-        return self.readings[0][1]
+        return readings[0][1]
 
 
 class GpuShare:

@@ -405,8 +405,8 @@ def test_cli_categorical_pass_and_fail_render_disagreements_png_sheets(lab, tmp_
 
     out_pass = tmp_path / "check-pass"
     res = subprocess.run(
-        [sys.executable, CLI, "scorer", "check", str(good_scores), "--set", str(set_dir),
-         "--human", "verdict", "--seed", "1", "--to", str(out_pass)],
+        [sys.executable, "-S", CLI, "scorer", "check", str(good_scores), "--set", str(set_dir),
+         "--human", "verdict", "--sample", "4", "--seed", "1", "--to", str(out_pass)],
         capture_output=True, text=True,
     )
     assert res.returncode == 0, res.stdout + res.stderr
@@ -437,8 +437,8 @@ def test_cli_categorical_pass_and_fail_render_disagreements_png_sheets(lab, tmp_
                                     for i in range(n)))
     out_fail = tmp_path / "check-fail"
     res_fail = subprocess.run(
-        [sys.executable, CLI, "scorer", "check", str(const_scores), "--set", str(set_dir),
-         "--human", "verdict", "--seed", "1", "--json", "--to", str(out_fail)],
+        [sys.executable, "-S", CLI, "scorer", "check", str(const_scores), "--set", str(set_dir),
+         "--human", "verdict", "--sample", "4", "--seed", "1", "--json", "--to", str(out_fail)],
         capture_output=True, text=True,
     )
     assert res_fail.returncode == 1
@@ -454,8 +454,8 @@ def test_cli_categorical_pass_and_fail_render_disagreements_png_sheets(lab, tmp_
                                       for i in range(n)))
     out_perf = tmp_path / "check-perf"
     res_perf = subprocess.run(
-        [sys.executable, CLI, "scorer", "check", str(perfect_scores), "--set", str(set_dir),
-         "--human", "verdict", "--seed", "1", "--to", str(out_perf)],
+        [sys.executable, "-S", CLI, "scorer", "check", str(perfect_scores), "--set", str(set_dir),
+         "--human", "verdict", "--sample", "4", "--seed", "1", "--to", str(out_perf)],
         capture_output=True, text=True,
     )
     assert res_perf.returncode == 0
@@ -484,8 +484,8 @@ def test_cli_ordinal_frozen_set_and_refusals(lab, tmp_path):
 
     out_ord = tmp_path / "check-ord"
     res = subprocess.run(
-        [sys.executable, CLI, "scorer", "check", str(scores_path), "--set", f"{set_dir}@{version}",
-         "--human", "quality", "--seed", "1", "--json", "--to", str(out_ord)],
+        [sys.executable, "-S", CLI, "scorer", "check", str(scores_path), "--set", f"{set_dir}@{version}",
+         "--human", "quality", "--sample", "4", "--seed", "1", "--json", "--to", str(out_ord)],
         capture_output=True, text=True,
     )
     assert res.returncode == 0, res.stdout + res.stderr
