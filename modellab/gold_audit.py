@@ -1,8 +1,8 @@
 """Gold-set preflight audit: leakage, duplicates, media integrity, and label skew.
 
-Pure standard library (no Pillow/OpenCV) so `modellab gold audit` runs in milliseconds
-before any GPU step burns. Fails closed when any structural, leakage, duplicate, or
-media-integrity failure is found.
+Pure standard library, zero format-guessing heuristics. Media checks verify only provable
+facts (exists, readable, non-empty, and SHA-256 against frozen manifest/media names) so
+valid vendor files never false-positive.
 """
 
 import collections
@@ -16,786 +16,362 @@ from . import gold
 
 SEVERE_MAJORITY_SHARE = 0.90
 SEVERE_IMBALANCE_RATIO = 10.0
-_CHUNK_READ = 65536
+MEDIA_CHECKS = ("exists", "readable", "non_empty", "sha256_manifest")
+MEDIA_SHOWS = frozenset({"image", "video", "audio"})
 
 
-def _validate_png(handle, size):
-    if size < 33:
-        return "invalid PNG header"
-    handle.seek(0)
-    head = handle.read(24)
-    if len(head) < 24 or head[:8] != b"\x89PNG\r\n\x1a\n":
-        return "invalid PNG header"
-    ihdr_len = int.from_bytes(head[8:12], "big")
-    if head[12:16] != b"IHDR" or ihdr_len != 13:
-        return "corrupt PNG IHDR chunk"
-    width = int.from_bytes(head[16:20], "big")
-    height = int.from_bytes(head[20:24], "big")
-    if width == 0 or height == 0:
-        return "PNG has zero dimensions"
-
-    pos = 8
-    saw_idat = False
-    while pos + 12 <= size:
-        handle.seek(pos)
-        hdr = handle.read(8)
-        if len(hdr) < 8:
-            return "truncated PNG chunk"
-        chunk_len = int.from_bytes(hdr[:4], "big")
-        chunk_type = hdr[4:8]
-        end = pos + 12 + chunk_len
-        if end > size:
-            return "truncated PNG chunk"
-        if chunk_type == b"IDAT":
-            saw_idat = True
-        elif chunk_type == b"IEND":
-            if chunk_len != 0:
-                return "corrupt PNG IEND chunk"
-            return None if saw_idat else "corrupt PNG (missing IDAT)"
-        pos = end
-    return "truncated PNG (missing IEND)"
+def _issue(kind, detail, **extra):
+    return {"kind": kind, "detail": detail, **extra}
 
 
-def _validate_jpeg(handle, size):
-    if size < 4:
-        return "invalid JPEG header"
-    handle.seek(0)
-    head = handle.read(3)
-    if head != b"\xff\xd8\xff":
-        return "invalid JPEG header"
-    # Fast path: standard JPEG ending with EOI
-    tail_len = min(64, size)
-    handle.seek(size - tail_len)
-    if handle.read(tail_len).rstrip(b"\x00\r\n ").endswith(b"\xff\xd9"):
+def _valid_split(val):
+    return (isinstance(val, str) and bool(val)) or (isinstance(val, int) and not isinstance(val, bool))
+
+
+def _hash_json(obj):
+    if not obj:
         return None
-    # Walk segments to SOS (FF DA) to support appended trailers (Motion Photos, Ultra HDR, MPF)
-    # without falsely matching EXIF thumbnail EOIs before SOS.
-    pos = 2
-    sos_end = None
-    while pos + 2 <= size:
-        handle.seek(pos)
-        b = handle.read(2)
-        if len(b) < 2 or b[0] != 0xFF:
-            break
-        marker = b[1]
-        while marker == 0xFF and pos + 2 <= size:
-            pos += 1
-            nxt = handle.read(1)
-            if not nxt:
-                break
-            marker = nxt[0]
-        if marker == 0xD9:  # EOI before SOS -> malformed
-            return "corrupt JPEG (EOI before SOS)"
-        if marker in (0x01,) or (0xD0 <= marker <= 0xD8):
-            pos += 2
-            continue
-        seg_len_bytes = handle.read(2)
-        if len(seg_len_bytes) < 2:
-            return "truncated JPEG segment"
-        seg_len = int.from_bytes(seg_len_bytes, "big")
-        if seg_len < 2 or pos + 2 + seg_len > size:
-            return "truncated JPEG segment"
-        pos += 2 + seg_len
-        if marker == 0xDA:  # Start of Scan
-            sos_end = pos
-            break
-    if sos_end is None:
-        return "truncated JPEG (missing SOS/EOI)"
-    # Scan entropy data + trailer after SOS for EOI (FF D9) in chunks
-    handle.seek(sos_end)
-    prev = b""
-    while True:
-        chunk = handle.read(_CHUNK_READ)
-        if not chunk:
-            return "truncated JPEG (missing EOI marker)"
-        if b"\xff\xd9" in (prev + chunk):
-            return None
-        prev = chunk[-1:]
+    raw = json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=True)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
-def _validate_webp(handle, size):
-    if size < 12:
-        return "invalid WebP header"
-    handle.seek(0)
-    head = handle.read(12)
-    if head[:4] != b"RIFF" or head[8:12] != b"WEBP":
-        return "invalid WebP header"
-    riff_size = int.from_bytes(head[4:8], "little")
-    if riff_size + 8 > size:
-        return "truncated WebP file"
-    return None
-
-
-def _validate_gif(handle, size):
-    if size < 14:
-        return "invalid GIF header"
-    handle.seek(0)
-    head = handle.read(10)
-    if head[:6] not in (b"GIF87a", b"GIF89a"):
-        return "invalid GIF header"
-    width = int.from_bytes(head[6:8], "little")
-    height = int.from_bytes(head[8:10], "little")
-    if width == 0 or height == 0:
-        return "GIF has zero dimensions"
-    tail_len = min(64, size)
-    handle.seek(size - tail_len)
-    if not handle.read(tail_len).rstrip(b"\x00\r\n ").endswith(b"\x3b"):
-        return "truncated GIF (missing trailer)"
-    return None
-
-
-def _validate_bmp(handle, size):
-    if size < 26:
-        return "invalid BMP header"
-    handle.seek(0)
-    head = handle.read(6)
-    if head[:2] != b"BM":
-        return "invalid BMP header"
-    declared = int.from_bytes(head[2:6], "little")
-    if declared > size:
-        return "truncated BMP file"
-    return None
-
-
-def _validate_wav(handle, size):
-    if size < 12:
-        return "invalid WAV header"
-    handle.seek(0)
-    head = handle.read(12)
-    if head[:4] != b"RIFF" or head[8:12] != b"WAVE":
-        return "invalid WAV header"
-    return None
-
-
-def _validate_bmff(handle, size):
-    if size < 12:
-        return "invalid MP4/MOV header"
-    handle.seek(0)
-    head = handle.read(12)
-    if head[4:8] in (b"ftyp", b"moov", b"mdat", b"wide", b"free"):
-        return None
-    return "invalid MP4/MOV header (missing ftyp/atom box)"
-
-
-def _validate_mp3(handle, size):
-    if size < 4:
-        return "truncated MP3 file"
-    handle.seek(0)
-    head = handle.read(4)
-    if head[:3] == b"ID3" or (head[0] == 0xFF and (head[1] & 0xE0) == 0xE0):
-        return None
-    return "invalid MP3 header"
-
-
-def _validate_flac(handle, size):
-    if size < 8:
-        return "invalid FLAC header"
-    handle.seek(0)
-    return None if handle.read(4) == b"fLaC" else "invalid FLAC header"
-
-
-def _validate_ogg(handle, size):
-    if size < 8:
-        return "invalid Ogg header"
-    handle.seek(0)
-    return None if handle.read(4) == b"OggS" else "invalid Ogg header"
-
-
-def _validate_pdf(handle, size):
-    if size < 8:
-        return "invalid PDF header"
-    handle.seek(0)
-    if b"%PDF-" not in handle.read(min(1024, size)):
-        return "invalid PDF header"
-    tail_len = min(1024, size)
-    handle.seek(size - tail_len)
-    if b"%%EOF" not in handle.read(tail_len):
-        return "truncated PDF (missing %%EOF)"
-    return None
-
-
-_FORMAT_CHECKERS = {
-    ".png": _validate_png,
-    ".jpg": _validate_jpeg,
-    ".jpeg": _validate_jpeg,
-    ".webp": _validate_webp,
-    ".gif": _validate_gif,
-    ".bmp": _validate_bmp,
-    ".wav": _validate_wav,
-    ".mp4": _validate_bmff,
-    ".mov": _validate_bmff,
-    ".m4a": _validate_bmff,
-    ".m4v": _validate_bmff,
-    ".mp3": _validate_mp3,
-    ".flac": _validate_flac,
-    ".ogg": _validate_ogg,
-    ".pdf": _validate_pdf,
-}
-
-
-def _inspect_media_file(path, cache, expected_sha=None):
-    """Stream-hash and structurally validate a media file. Returns (real_key_or_none, sha, err_kind, err_detail)."""
+def _inspect_media(path, cache, expected_sha=None):
     if not path.is_file():
         return None, None, "missing_media", f"missing media file {path}"
-    real_key = os.path.realpath(path)
-    if real_key in cache:
-        digest, err_kind, err_detail = cache[real_key]
-    else:
+    key = os.path.realpath(path)
+    if key not in cache:
         try:
-            size = os.path.getsize(real_key)
-            if size == 0:
-                result = (None, "corrupt_media", f"empty media file (0 bytes): {path}")
-                cache[real_key] = result
-                return real_key, *result
-            with open(real_key, "rb") as handle:
-                digest = hashlib.file_digest(handle, "sha256").hexdigest()
-                checker = _FORMAT_CHECKERS.get(path.suffix.lower())
-                problem = checker(handle, size) if checker else None
+            if os.path.getsize(key) == 0:
+                cache[key] = (None, "corrupt_media", f"empty media file (0 bytes): {path}")
+            else:
+                with open(key, "rb") as handle:
+                    cache[key] = (hashlib.file_digest(handle, "sha256").hexdigest(), None, None)
         except OSError as error:
-            result = (None, "corrupt_media", f"cannot read media file {path}: {error}")
-            cache[real_key] = result
-            return real_key, *result
-        if problem:
-            result = (digest, "corrupt_media", f"{path.name}: {problem}")
+            cache[key] = (None, "corrupt_media", f"cannot read media file {path}: {error}")
+    digest, err_kind, err_detail = cache[key]
+    if err_kind is None and expected_sha and digest != expected_sha:
+        err_kind = "corrupt_media"
+        err_detail = f"{path.name}: content hash mismatch (expected {expected_sha[:12]}, got {digest[:12]})"
+    return key, digest, err_kind, err_detail
+
+
+def _walk_media(val, field, iid, folder, root, frozen, strict, cache, mkeys, mshas, fails, warns):
+    if isinstance(val, dict) and len(val) == 1 and next(iter(val)) in ("media", "file") and isinstance(next(iter(val.values())), str) and next(iter(val.values())):
+        expected_sha = None
+        if "media" in val:
+            raw = val["media"]
+            if not gold.MEDIA.fullmatch(raw):
+                if strict:
+                    fails.append(_issue("corrupt_media", f"item {iid}: {field} has invalid media name {raw!r}", id=iid, field=field))
+                return val
+            path, expected_sha = folder / "media" / raw, raw.split(".", 1)[0]
         else:
-            result = (digest, None, None)
-        cache[real_key] = result
-        err_kind, err_detail = result[1], result[2]
+            raw, p = val["file"], Path(val["file"])
+            path = p if p.is_absolute() else folder / p
+            if not strict:
+                try:
+                    if not (path.is_file() and path.resolve().is_relative_to(root)):
+                        return val
+                except OSError:
+                    return val
+            else:
+                if frozen:
+                    fails.append(_issue("corrupt_media", f"item {iid} ({field}): frozen version contains unfrozen file reference {raw!r}", id=iid, field=field))
+                if not p.is_absolute() and not path.resolve().is_relative_to(root):
+                    warns.append(_issue("external_media_path", f"item {iid} ({field}): relative path {raw!r} resolves outside set folder", id=iid, field=field))
+        key, digest, err_kind, err_detail = _inspect_media(path, cache, expected_sha)
+        if key:
+            mkeys.add(key)
+        if err_kind:
+            fails.append(_issue(err_kind, f"item {iid} ({field}): {err_detail}", id=iid, field=field))
+        if digest:
+            mshas.append((field, digest))
+            return {"__media_sha256__": digest}
+        return val
+    if isinstance(val, dict):
+        return {k: _walk_media(v, field, iid, folder, root, frozen, False, cache, mkeys, mshas, fails, warns) for k, v in val.items()}
+    if isinstance(val, list):
+        return [_walk_media(v, field, iid, folder, root, frozen, False, cache, mkeys, mshas, fails, warns) for v in val]
+    return val
 
-    if err_kind is not None:
-        return real_key, digest, err_kind, err_detail
-    if expected_sha and digest != expected_sha:
-        return real_key, digest, "corrupt_media", (
-            f"{path.name}: content hash mismatch (expected {expected_sha[:12]}, got {digest[:12]})"
-        )
-    return real_key, digest, None, None
 
-
-def _scan_items(items_path):
-    """Read items.jsonl collecting all parse/id/duplicate-id issues instead of stopping on the first."""
-    items = []
-    failures = []
-    seen_ids = {}
-    if not items_path.is_file():
-        failures.append({"kind": "missing_items", "detail": f"missing {items_path}"})
-        return items, failures
+def _scan_items(path):
+    items, fails, seen = [], [], {}
+    if not path.is_file():
+        return items, [_issue("missing_items", f"missing {path}")]
     try:
-        text = items_path.read_text(encoding="utf-8")
-    except UnicodeDecodeError:
-        failures.append({"kind": "malformed_item", "detail": f"{items_path}: file is not valid UTF-8"})
-        return items, failures
-
-    for line_no, line in enumerate(text.splitlines(), 1):
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except (UnicodeDecodeError, OSError) as error:
+        return items, [_issue("malformed_item", f"{path}: {error}")]
+    for no, line in enumerate(lines, 1):
         if not line.strip():
             continue
         try:
             item = json.loads(line)
         except json.JSONDecodeError as error:
-            failures.append({"kind": "malformed_item", "line": line_no, "detail": f"{items_path.name}:{line_no}: {error}"})
+            fails.append(_issue("malformed_item", f"{path.name}:{no}: {error}", line=no))
             continue
-        if not isinstance(item, dict):
-            failures.append({"kind": "malformed_item", "line": line_no,
-                             "detail": f"{items_path.name}:{line_no}: item must be a JSON object"})
-            continue
-        item_id = item.get("id")
-        if not isinstance(item_id, str) or not gold.ID.fullmatch(item_id):
-            failures.append({"kind": "malformed_item", "line": line_no,
-                             "detail": f"{items_path.name}:{line_no}: invalid or missing item id {item_id!r}"})
-            continue
-        if item_id in seen_ids:
-            failures.append({"kind": "duplicate_id", "id": item_id, "line": line_no,
-                             "detail": f"{items_path.name}:{line_no}: duplicate item id {item_id!r} (first on line {seen_ids[item_id]})"})
-            continue
-        seen_ids[item_id] = line_no
-        items.append((line_no, item))
-    return items, failures
-
-
-def _is_media_ref(value):
-    return isinstance(value, dict) and ("media" in value or "file" in value) and set(value) <= {"media", "file"}
-
-
-def _is_valid_split_val(val):
-    return (isinstance(val, str) and bool(val)) or (isinstance(val, int) and not isinstance(val, bool))
-
-
-def _content_hash(item, media_shas, ignore_fields):
-    payload = {}
-    for key, value in item.items():
-        if key in ignore_fields:
-            continue
-        if key in media_shas:
-            payload[key] = {"__media_sha256__": media_shas[key]}
+        if not isinstance(item, dict) or not isinstance(item.get("id"), str) or not gold.ID.fullmatch(item["id"]):
+            fails.append(_issue("malformed_item", f"{path.name}:{no}: invalid or missing item id", line=no))
+        elif item["id"] in seen:
+            fails.append(_issue("duplicate_id", f"{path.name}:{no}: duplicate item id {item['id']!r} (first on line {seen[item['id']]})", id=item["id"], line=no))
         else:
-            payload[key] = value
-    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=True)
-    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+            seen[item["id"]] = no
+            items.append((no, item))
+    return items, fails
 
 
-def _verify_frozen_manifest(files, failures):
-    manifest_path = files / "manifest.json"
-    if not manifest_path.is_file():
-        failures.append({"kind": "corrupt_manifest", "detail": f"frozen version missing {manifest_path.name}"})
-        return
+def _verify_manifest(files, fails):
     try:
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    except (ValueError, UnicodeDecodeError) as error:
-        failures.append({"kind": "corrupt_manifest", "detail": f"invalid {manifest_path.name}: {error}"})
+        manifest = json.loads((files / "manifest.json").read_text(encoding="utf-8"))
+    except (FileNotFoundError, ValueError, UnicodeDecodeError, OSError) as error:
+        fails.append(_issue("corrupt_manifest", f"invalid or missing manifest.json: {error}"))
         return
-    if not isinstance(manifest, dict) or not isinstance(manifest.get("files"), dict):
-        failures.append({"kind": "corrupt_manifest", "detail": f"{manifest_path.name}: missing files hash table"})
+    fmap = manifest.get("files") if isinstance(manifest, dict) else None
+    if not isinstance(fmap, dict) or not ({"task.toml", "items.jsonl"} <= set(fmap)):
+        fails.append(_issue("corrupt_manifest", "manifest.json missing required task.toml/items.jsonl hashes"))
         return
-    for name, expected in manifest["files"].items():
-        target = files / name
-        if not target.is_file():
-            failures.append({"kind": "corrupt_manifest", "detail": f"frozen file missing: {name}"})
+    for name, expected in fmap.items():
+        try:
+            with open(files / name, "rb") as handle:
+                actual = hashlib.file_digest(handle, "sha256").hexdigest()
+        except OSError as error:
+            fails.append(_issue("corrupt_manifest", f"frozen file {name}: {error}"))
             continue
-        with open(target, "rb") as handle:
-            actual = hashlib.file_digest(handle, "sha256").hexdigest()
         if actual != expected:
-            failures.append({"kind": "corrupt_manifest",
-                             "detail": f"frozen file {name} hash mismatch (expected {str(expected)[:12]}, got {actual[:12]})"})
+            fails.append(_issue("corrupt_manifest", f"frozen file {name} hash mismatch (expected {str(expected)[:12]}, got {actual[:12]})"))
 
 
-def _load_set_index(spec, cache, split_field=None):
-    """Load one gold set and extract its items, media hashes, content hashes, and structural failures."""
-    failures = []
-    warnings = []
+def _load_set(spec, cache, *, split_field=None, key_fields=None):
+    fails, warns = [], []
     try:
         folder, files = gold.open_set(spec)
     except gold.Invalid as error:
-        return {"spec": str(spec), "folder": None, "files": None, "task": None, "records": [],
-                "media_keys": set(), "failures": [{"kind": "invalid_set", "detail": str(error)}], "warnings": []}
-
+        return {"files": None, "task": None, "split_field": None, "hash_fields": [],
+                "records": [], "media_keys": set(), "failures": [_issue("invalid_set", str(error))], "warnings": []}
     frozen = files != folder
     if frozen:
-        _verify_frozen_manifest(files, failures)
-
+        _verify_manifest(files, fails)
     task = None
     try:
         task = gold.load_task(files)
-    except (gold.Invalid, FileNotFoundError) as error:
-        failures.append({"kind": "invalid_task", "detail": str(error)})
-
-    scanned, item_failures = _scan_items(files / "items.jsonl")
-    failures.extend(item_failures)
-
-    active_split = split_field
-    if active_split is None and any(_is_valid_split_val(item.get("split")) for _, item in scanned):
-        active_split = "split"
-
+    except (gold.Invalid, FileNotFoundError, UnicodeDecodeError, OSError) as error:
+        fails.append(_issue("invalid_task", str(error)))
+    scanned, item_fails = _scan_items(files / "items.jsonl")
+    fails.extend(item_fails)
+    active_split = split_field or ("split" if any(_valid_split(it.get("split")) for _, it in scanned) else None)
+    pane_fields, media_panes = [], set()
+    for pane in (task["panes"] if task else ()):
+        pane_fields.append(pane["field"])
+        if pane["show"] in MEDIA_SHOWS or pane["show"] not in gold.DISPLAYS:
+            media_panes.add(pane["field"])
+        if pane["show"] == "diff":
+            pane_fields.append(pane["against"])
+    pane_fields = list(dict.fromkeys(pane_fields))
+    hash_fields = list(dict.fromkeys(key_fields)) if key_fields else pane_fields
     ignore = {"id"} | ({active_split} if active_split else set())
-    pane_fields = []
-    if task is not None:
-        for pane in task["panes"]:
-            pane_fields.append(pane["field"])
-            if pane["show"] == "diff":
-                pane_fields.append(pane["against"])
-
-    folder_root = folder.resolve()
-    media_keys = set()
-    records = []
-    for line_no, item in scanned:
-        item_id = item["id"]
+    root, mkeys, records = folder.resolve(), set(), []
+    for no, item in scanned:
+        iid = item["id"]
         for field in pane_fields:
             if field not in item:
-                failures.append({"kind": "missing_field", "id": item_id, "field": field,
-                                 "detail": f"item {item_id}: missing pane field {field!r}"})
-        media_shas = {}
-        for field, value in item.items():
-            if not _is_media_ref(value):
-                continue
-            expected_sha = None
-            if frozen and "file" in value:
-                failures.append({"kind": "corrupt_media", "id": item_id, "field": field,
-                                 "detail": f"item {item_id} ({field}): frozen version contains unfrozen file reference {value['file']!r}"})
-            if "media" in value:
-                raw_media = str(value["media"])
-                if not gold.MEDIA.fullmatch(raw_media):
-                    failures.append({"kind": "corrupt_media", "id": item_id, "field": field,
-                                     "detail": f"item {item_id}: {field} has invalid media name {raw_media!r}"})
-                    continue
-                expected_sha = raw_media.split(".", 1)[0]
-            try:
-                path = gold.media_path(folder, value)
-            except gold.Invalid as error:
-                failures.append({"kind": "corrupt_media", "id": item_id, "field": field,
-                                 "detail": f"item {item_id}: {field}: {error}"})
-                continue
-            if path is None:
-                continue
-            if "file" in value and not Path(value["file"]).is_absolute():
-                resolved_target = path.resolve()
-                if not resolved_target.is_relative_to(folder_root):
-                    warnings.append({"kind": "external_media_path", "id": item_id, "field": field,
-                                     "detail": f"item {item_id} ({field}): relative path {value['file']!r} resolves outside set folder"})
-            real_key, digest, err_kind, err_detail = _inspect_media_file(path, cache, expected_sha=expected_sha)
-            if real_key is not None:
-                media_keys.add(real_key)
-            if err_kind is not None:
-                failures.append({"kind": err_kind, "id": item_id, "field": field,
-                                 "detail": f"item {item_id} ({field}): {err_detail}"})
-            if digest is not None:
-                media_shas[field] = digest
-
-        c_hash = _content_hash(item, media_shas, ignore)
-        split_val = item.get(active_split) if active_split else None
-        records.append({
-            "id": item_id,
-            "line": line_no,
-            "item": item,
-            "split": None if split_val is None else str(split_val),
-            "content_hash": c_hash,
-            "media_shas": media_shas,
-        })
-
-    return {
-        "spec": str(spec),
-        "folder": folder,
-        "files": files,
-        "task": task,
-        "split_field": active_split,
-        "records": records,
-        "media_keys": media_keys,
-        "failures": failures,
-        "warnings": warnings,
-    }
+                fails.append(_issue("missing_field", f"item {iid}: missing pane field {field!r}", id=iid, field=field))
+        norm, mshas = {}, []
+        for field, val in item.items():
+            norm[field] = _walk_media(val, field, iid, folder, root, frozen, (task is None) or (field in media_panes), cache, mkeys, mshas, fails, warns)
+        payload = {k: norm[k] for k in hash_fields if k in norm and k not in ignore} if hash_fields else {k: v for k, v in norm.items() if k not in ignore}
+        pvals = sorted(json.dumps(norm[k], sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=True) for k in pane_fields if k in norm and k not in ignore)
+        sval = item.get(active_split) if active_split else None
+        records.append({"id": iid, "line": no, "item": item, "split": str(sval) if _valid_split(sval) else None,
+                        "content_hash": _hash_json(payload), "value_hash": _hash_json(pvals), "media_shas": list(dict.fromkeys(mshas))})
+    return {"files": files, "task": task, "split_field": active_split, "hash_fields": hash_fields,
+            "records": records, "media_keys": mkeys, "failures": fails, "warnings": warns}
 
 
-def _skew_summary(name, values, total_items, *, defined_count=0, labeled_items=None):
+def _skew_entry(name, values, total_items, *, defined_count=0, labeled_items=None):
     counts = collections.Counter(values)
-    total_labels = sum(counts.values())
-    n_items = total_labels if labeled_items is None else labeled_items
+    total_labels, n_items = sum(counts.values()), (sum(counts.values()) if labeled_items is None else labeled_items)
     if total_labels == 0:
-        return {
-            "name": name,
-            "total_items": total_items,
-            "labeled_items": 0,
-            "total_labels": 0,
-            "coverage": 0.0,
-            "counts": {},
-            "shares": {},
-            "majority_class": None,
-            "majority_share": None,
-            "minority_class": None,
-            "minority_share": None,
-            "imbalance_ratio": None,
-            "normalized_entropy": None,
-        }
+        return {"name": name, "total_items": total_items, "labeled_items": 0, "total_labels": 0, "coverage": 0.0,
+                "counts": {}, "shares": {}, "majority_class": None, "majority_share": None, "minority_class": None,
+                "minority_share": None, "imbalance_ratio": None, "normalized_entropy": None}
     ordered = counts.most_common()
-    maj_cls, maj_cnt = ordered[0]
-    min_cls, min_cnt = ordered[-1]
-    shares = {cls: round(cnt / total_labels, 4) for cls, cnt in sorted(counts.items())}
-    k = max(len(counts), defined_count)
-    if k >= 2:
-        entropy = -sum((cnt / total_labels) * math.log2(cnt / total_labels) for cnt in counts.values() if cnt > 0)
-        norm_entropy = round(entropy / math.log2(k), 4)
-    else:
-        norm_entropy = 0.0
-    ratio = round(maj_cnt / min_cnt, 2) if len(counts) >= 2 and min_cnt > 0 else None
-    return {
-        "name": name,
-        "total_items": total_items,
-        "labeled_items": n_items,
-        "total_labels": total_labels,
-        "coverage": round(n_items / total_items, 4) if total_items else 0.0,
-        "counts": dict(sorted(counts.items())),
-        "shares": shares,
-        "majority_class": maj_cls,
-        "majority_share": round(maj_cnt / total_labels, 4),
-        "minority_class": min_cls,
-        "minority_share": round(min_cnt / total_labels, 4),
-        "imbalance_ratio": ratio,
-        "normalized_entropy": norm_entropy,
-    }
+    (maj_c, maj_n), (min_c, min_n), k = ordered[0], ordered[-1], max(len(counts), defined_count)
+    ent = -sum((c / total_labels) * math.log2(c / total_labels) for c in counts.values() if c > 0) if k >= 2 else 0.0
+    return {"name": name, "total_items": total_items, "labeled_items": n_items, "total_labels": total_labels,
+            "coverage": round(n_items / total_items, 4) if total_items else 0.0,
+            "counts": dict(sorted(counts.items())), "shares": {c: round(n / total_labels, 4) for c, n in sorted(counts.items())},
+            "majority_class": maj_c, "majority_share": round(maj_n / total_labels, 4),
+            "minority_class": min_c, "minority_share": round(min_n / total_labels, 4),
+            "imbalance_ratio": round(maj_n / min_n, 2) if len(counts) >= 2 and min_n > 0 else None,
+            "normalized_entropy": round(ent / math.log2(k), 4) if k >= 2 else 0.0}
 
 
 def _audit_labels(files, task, records, label_field=None):
-    failures = []
-    warnings = []
-    skew = []
-    by_id = {rec["id"]: rec["item"] for rec in records}
-    total = len(records)
-
-    label_records = []
-    labels_path = files / "labels.jsonl"
-    if labels_path.is_file():
+    fails, warns, skew, valid = [], [], [], []
+    by_id, total, lpath = {r["id"]: r["item"] for r in records}, len(records), files / "labels.jsonl"
+    if lpath.is_file():
         try:
-            label_records = gold.read_labels(labels_path)
-        except gold.Invalid as error:
-            failures.append({"kind": "invalid_label", "detail": str(error)})
+            label_records = gold.read_labels(lpath)
+        except (gold.Invalid, UnicodeDecodeError, OSError) as error:
+            fails.append(_issue("invalid_label", str(error)))
+            label_records = []
+        for no, rec in enumerate(label_records, 1):
+            if not gold._record_shape(rec):
+                fails.append(_issue("invalid_label", f"labels.jsonl:{no}: malformed label record", line=no))
+            elif rec["item"] not in by_id:
+                fails.append(_issue("invalid_label", f"labels.jsonl:{no}: answer for unknown item {rec['item']!r}", id=rec["item"], line=no))
+            else:
+                if task is not None and not rec.get("skip"):
+                    fails.extend(_issue("invalid_label", f"labels: {rec['item']} by {rec['labeller']} r{rec['revision']}: {p}", id=rec["item"], line=no)
+                                 for p in gold.check_answers(task, rec.get("answers", {}), by_id[rec["item"]]))
+                valid.append(rec)
 
-    valid_records = []
-    for line_no, record in enumerate(label_records, 1):
-        if not gold._record_shape(record):
-            failures.append({"kind": "invalid_label", "line": line_no,
-                             "detail": f"labels.jsonl:{line_no}: malformed label record"})
-            continue
-        if record["item"] not in by_id:
-            failures.append({"kind": "invalid_label", "id": record["item"], "line": line_no,
-                             "detail": f"labels.jsonl:{line_no}: answer for unknown item {record['item']!r}"})
-            continue
-        if task is not None and not record.get("skip"):
-            for problem in gold.check_answers(task, record.get("answers", {}), by_id[record["item"]]):
-                failures.append({"kind": "invalid_label", "id": record["item"], "line": line_no,
-                                 "detail": f"labels: {record['item']} by {record['labeller']} r{record['revision']}: {problem}"})
-        valid_records.append(record)
-
-    latest = gold.latest(valid_records)
-    if task is not None:
-        for question in task["questions"]:
-            if question["kind"] not in ("choice", "scale"):
-                continue
-            qid = question["id"]
-            defined_count = (len(question.get("options", []))
-                             if question["kind"] == "choice"
-                             else (question["range"][1] - question["range"][0] + 1))
-            targets = question["panes"] if gold.per_pane(question) else [None]
-            for pane in targets:
-                values = []
-                labeled_ids = set()
-                for (item_id, _who), rec in sorted(latest.items()):
-                    if rec.get("skip") or qid not in rec.get("answers", {}):
-                        continue
-                    ans = rec["answers"][qid]
-                    if pane is not None:
-                        if not isinstance(ans, dict) or pane not in ans:
-                            continue
-                        ans = ans[pane]
-                    if ans is not None:
-                        values.append(str(ans))
-                        labeled_ids.add(item_id)
-                name = f"labels:{qid}" + (f":{pane}" if pane else "")
-                entry = _skew_summary(name, values, total, defined_count=defined_count, labeled_items=len(labeled_ids))
-                skew.append(entry)
-                _collect_skew_warnings(entry, warnings)
-
-    if label_field is not None:
-        values = [str(rec["item"][label_field]) for rec in records
-                  if label_field in rec["item"] and rec["item"][label_field] is not None]
-        if not values and records:
-            warnings.append({"kind": "missing_label_field", "field": label_field,
-                             "detail": f"no items carry label field {label_field!r}"})
-        entry = _skew_summary(f"item:{label_field}", values, total)
+    def _add(entry):
         skew.append(entry)
-        _collect_skew_warnings(entry, warnings)
+        n = entry["labeled_items"]
+        if n == 0:
+            return
+        if len(entry["counts"]) == 1:
+            warns.append(_issue("single_class_labels", f"{entry['name']}: all {n} labeled items have class {entry['majority_class']!r}", target=entry["name"]))
+        elif entry["total_labels"] >= 10 and (entry["majority_share"] >= SEVERE_MAJORITY_SHARE or (entry["imbalance_ratio"] or 0) >= SEVERE_IMBALANCE_RATIO):
+            warns.append(_issue("severe_label_skew", f"{entry['name']}: severe label skew — {entry['majority_class']!r} is {entry['majority_share'] * 100:.1f}% vs {entry['minority_class']!r} {entry['minority_share'] * 100:.1f}% (ratio {entry['imbalance_ratio']}x)", target=entry["name"]))
+        if 0 < n < entry["total_items"]:
+            warns.append(_issue("unlabeled_items", f"{entry['name']}: {entry['total_items'] - n} of {entry['total_items']} items have no label", target=entry["name"]))
 
-    return failures, warnings, skew
+    latest = gold.latest(valid)
+    for q in (task["questions"] if task else ()):
+        if q["kind"] not in ("choice", "scale"):
+            continue
+        qid, dcount = q["id"], (len(q.get("options", [])) if q["kind"] == "choice" else q["range"][1] - q["range"][0] + 1)
+        for pane in (q["panes"] if gold.per_pane(q) else [None]):
+            vals, lids = [], set()
+            for (iid, _), rec in sorted(latest.items()):
+                if rec.get("skip") or qid not in rec.get("answers", {}):
+                    continue
+                ans = rec["answers"][qid]
+                ans = ans.get(pane) if pane is not None and isinstance(ans, dict) else (None if pane is not None else ans)
+                if ans is not None:
+                    vals.append(str(ans))
+                    lids.add(iid)
+            _add(_skew_entry(f"labels:{qid}" + (f":{pane}" if pane else ""), vals, total, defined_count=dcount, labeled_items=len(lids)))
+    if label_field is not None:
+        vals = [str(r["item"][label_field]) for r in records if r["item"].get(label_field) is not None]
+        if not vals and records:
+            warns.append(_issue("missing_label_field", f"no items carry label field {label_field!r}", field=label_field))
+        _add(_skew_entry(f"item:{label_field}", vals, total))
+    return fails, warns, skew
 
 
-def _collect_skew_warnings(entry, warnings):
-    labeled = entry["labeled_items"]
-    if labeled == 0:
-        return
-    if len(entry["counts"]) == 1:
-        warnings.append({"kind": "single_class_labels", "target": entry["name"],
-                         "detail": f"{entry['name']}: all {labeled} labeled items have class {entry['majority_class']!r}"})
-    elif entry["total_labels"] >= 10 and (
-        entry["majority_share"] >= SEVERE_MAJORITY_SHARE
-        or (entry["imbalance_ratio"] is not None and entry["imbalance_ratio"] >= SEVERE_IMBALANCE_RATIO)
-    ):
-        warnings.append({
-            "kind": "severe_label_skew",
-            "target": entry["name"],
-            "detail": (f"{entry['name']}: severe label skew — {entry['majority_class']!r} is "
-                       f"{entry['majority_share'] * 100:.1f}% vs {entry['minority_class']!r} "
-                       f"{entry['minority_share'] * 100:.1f}% (ratio {entry['imbalance_ratio']}x)"),
-        })
-    if 0 < labeled < entry["total_items"]:
-        missing = entry["total_items"] - labeled
-        warnings.append({"kind": "unlabeled_items", "target": entry["name"],
-                         "detail": f"{entry['name']}: {missing} of {entry['total_items']} items have no label"})
-
-
-def audit(spec, *, against=(), split_field=None, label_field=None):
-    """Audit a gold set for duplicates, split/cross-set leakage, corrupt/missing media, and label skew."""
+def audit(spec, *, against=(), split_field=None, label_field=None, key_fields=(), shared_media_fields=()):
+    """Audit a gold set for split/cross-set leakage, duplicates, media integrity, and label skew."""
+    norm_keys = list(dict.fromkeys(p.strip() for raw in (key_fields or ()) for p in str(raw).split(",") if p.strip()))
+    shared_media = set(p.strip() for raw in (shared_media_fields or ()) for p in str(raw).split(",") if p.strip())
     cache = {}
-    primary = _load_set_index(spec, cache, split_field=split_field)
-    failures = list(primary["failures"])
-    warnings = list(primary["warnings"])
-
+    primary = _load_set(spec, cache, split_field=split_field, key_fields=norm_keys or None)
+    fails, warns = list(primary["failures"]), list(primary["warnings"])
     if primary["files"] is None:
-        return {
-            "passed": False,
-            "set": str(spec),
-            "summary": {"items": 0, "splits": {}, "media_files": 0, "failures": len(failures), "warnings": len(warnings)},
-            "failures": failures,
-            "warnings": warnings,
-            "label_skew": [],
-        }
+        return {"passed": False, "set": str(spec), "media_checks": list(MEDIA_CHECKS),
+                "summary": {"items": 0, "splits": {}, "media_files": 0, "failures": len(fails), "warnings": len(warns)},
+                "failures": fails, "warnings": warns, "label_skew": []}
 
-    records = primary["records"]
-    primary_media_count = len(primary["media_keys"])
-    active_split = primary["split_field"]
-    if split_field is not None and records and all(rec["split"] is None for rec in records):
-        failures.append({"kind": "missing_split_field", "field": split_field,
-                         "detail": f"no item has split field {split_field!r}"})
+    records, active_split = primary["records"], primary["split_field"]
+    if key_fields and not norm_keys:
+        fails.append(_issue("missing_key_fields", "--key-fields cannot be empty"))
+    if active_split and active_split in norm_keys:
+        fails.append(_issue("invalid_key_fields", f"--key-fields cannot include split field {active_split!r}"))
+    if split_field is not None and records and all(r["split"] is None for r in records):
+        fails.append(_issue("missing_split_field", f"no item has split field {split_field!r}", field=split_field))
+    if norm_keys and records and (miss := [k for k in norm_keys if not any(k in r["item"] for r in records)]):
+        fails.append(_issue("missing_key_fields", f"--key-fields not present in any item: {', '.join(miss)}", fields=miss))
 
-    by_content = collections.defaultdict(list)
-    by_media = collections.defaultdict(list)
-    split_counts = collections.Counter()
-    missing_split = 0
+    by_content, by_val, by_media = collections.defaultdict(list), collections.defaultdict(list), collections.defaultdict(list)
+    split_counts, missing_split = collections.Counter(), 0
     for rec in records:
         if active_split:
-            if rec["split"] is None:
-                missing_split += 1
-            else:
+            missing_split += rec["split"] is None
+            if rec["split"] is not None:
                 split_counts[rec["split"]] += 1
-        by_content[rec["content_hash"]].append(rec)
-        for field, sha in rec["media_shas"].items():
-            by_media[sha].append((rec, field))
-
+        if rec["content_hash"]:
+            by_content[rec["content_hash"]].append(rec)
+        if rec["value_hash"]:
+            by_val[rec["value_hash"]].append(rec["id"])
+        for field, sha in rec["media_shas"]:
+            if field not in shared_media:
+                by_media[sha].append((rec, field))
     if missing_split:
-        warnings.append({"kind": "missing_split", "field": active_split,
-                         "detail": f"{missing_split} items have no value for split field {active_split!r}"})
+        warns.append(_issue("missing_split", f"{missing_split} items have no value for split field {active_split!r}", field=active_split))
 
-    leaked_content_hashes = set()
-    for c_hash, group in by_content.items():
+    leaked = set()
+    for ch, group in by_content.items():
         if len(group) < 2:
             continue
-        splits = {rec["split"] for rec in group if rec["split"] is not None}
-        ids = [rec["id"] for rec in group]
+        splits, ids = {r["split"] for r in group if r["split"] is not None}, [r["id"] for r in group]
         if active_split and len(splits) > 1:
-            leaked_content_hashes.add(c_hash)
-            pairs = ", ".join(f"{rec['id']} ({rec['split']})" for rec in group[:6])
-            failures.append({
-                "kind": "split_content_leakage",
-                "ids": ids,
-                "splits": sorted(splits),
-                "content_hash": c_hash[:16],
-                "detail": f"content hash {c_hash[:12]} leaks across splits {sorted(splits)}: {pairs}",
-            })
+            leaked.add(ch)
+            fails.append(_issue("split_content_leakage", f"content hash {ch[:12]} leaks across splits {sorted(splits)}: " + ", ".join(f"{r['id']} ({r['split']})" for r in group[:6]), ids=ids, splits=sorted(splits), content_hash=ch[:16]))
         else:
-            failures.append({
-                "kind": "duplicate_content",
-                "ids": ids,
-                "content_hash": c_hash[:16],
-                "detail": f"exact duplicate content ({c_hash[:12]}) in items: {', '.join(ids[:6])}",
-            })
-
+            warns.append(_issue("duplicate_content", f"exact duplicate content ({ch[:12]}) in items: {', '.join(ids[:6])}", ids=ids, content_hash=ch[:16]))
     if active_split and len(split_counts) > 1:
         for sha, entries in by_media.items():
-            splits = {rec["split"] for rec, _ in entries if rec["split"] is not None}
-            if len(splits) <= 1:
+            splits = {r["split"] for r, _ in entries if r["split"] is not None}
+            if len(splits) <= 1 or (len({r["content_hash"] for r, _ in entries}) == 1 and entries[0][0]["content_hash"] in leaked):
                 continue
-            if len({rec["content_hash"] for rec, _ in entries}) == 1 and entries[0][0]["content_hash"] in leaked_content_hashes:
-                continue
-            ids = sorted({rec["id"] for rec, _ in entries})
-            fields = sorted({field for _, field in entries})
-            failures.append({
-                "kind": "split_media_leakage",
-                "ids": ids,
-                "fields": fields,
-                "splits": sorted(splits),
-                "media_sha256": sha[:16],
-                "detail": f"media {sha[:12]} ({', '.join(fields)}) leaks across splits {sorted(splits)}: {', '.join(ids[:6])}",
-            })
+            ids, fields = sorted({r["id"] for r, _ in entries}), sorted({f for _, f in entries})
+            fails.append(_issue("split_media_leakage", f"media {sha[:12]} ({', '.join(fields)}) leaks across splits {sorted(splits)}: {', '.join(ids[:6])} (pass --shared-media-fields if intentional shared reference)", ids=ids, fields=fields, splits=sorted(splits), media_sha256=sha[:16]))
 
-    primary_ids = {rec["id"] for rec in records}
-    primary_contents = collections.defaultdict(list)
-    primary_media = collections.defaultdict(list)
-    for rec in records:
-        primary_contents[rec["content_hash"]].append(rec["id"])
-        for field, sha in rec["media_shas"].items():
-            primary_media[sha].append((rec["id"], field))
-
+    primary_ids = {r["id"] for r in records}
     for other_spec in against:
-        other = _load_set_index(other_spec, cache, split_field=active_split)
-        if other["files"] is None or not other["files"].is_dir() or not (other["files"] / "items.jsonl").is_file():
-            detail = other["failures"][0]["detail"] if other["failures"] else "missing set or items.jsonl"
-            failures.append({"kind": "invalid_against_set", "set": str(other_spec),
-                             "detail": f"--against {other_spec}: {detail}"})
-            continue
-        other_name = str(other_spec)
-        other_ids = {rec["id"] for rec in other["records"]}
-        shared_ids = sorted(primary_ids & other_ids)
-        if shared_ids:
-            failures.append({
-                "kind": "split_id_leakage",
-                "against": other_name,
-                "ids": shared_ids,
-                "detail": f"{len(shared_ids)} item id(s) shared with {other_name}: {', '.join(shared_ids[:6])}",
-            })
-        cross_content_hashes = set()
-        for rec in other["records"]:
-            c_hash = rec["content_hash"]
-            if c_hash in primary_contents and c_hash not in cross_content_hashes:
-                cross_content_hashes.add(c_hash)
-                failures.append({
-                    "kind": "split_content_leakage",
-                    "against": other_name,
-                    "ids": primary_contents[c_hash],
-                    "other_id": rec["id"],
-                    "content_hash": c_hash[:16],
-                    "detail": (f"content hash {c_hash[:12]} leaks into {other_name} "
-                               f"({', '.join(primary_contents[c_hash][:4])} <-> {rec['id']})"),
-                })
-        reported_media = set()
-        for rec in other["records"]:
-            if rec["content_hash"] in cross_content_hashes:
+        other, oname = _load_set(other_spec, cache, split_field=active_split, key_fields=norm_keys or None), str(other_spec)
+        if other["files"] is None or not other["files"].is_dir() or not (other["files"] / "items.jsonl").is_file() or other["failures"]:
+            fails.append(_issue("invalid_against_set", f"--against {oname}: {other['failures'][0]['detail'] if other['failures'] else 'missing set or items.jsonl'}", set=oname))
+            if not other["records"]:
                 continue
-            for field, sha in rec["media_shas"].items():
-                if sha in primary_media and sha not in reported_media:
-                    reported_media.add(sha)
-                    p_ids = sorted({item_id for item_id, _ in primary_media[sha]})
-                    failures.append({
-                        "kind": "split_media_leakage",
-                        "against": other_name,
-                        "ids": p_ids,
-                        "other_id": rec["id"],
-                        "media_sha256": sha[:16],
-                        "detail": (f"media {sha[:12]} ({field}) leaks into {other_name} "
-                                   f"({', '.join(p_ids[:4])} <-> {rec['id']})"),
-                    })
+        if shared := sorted(primary_ids & {r["id"] for r in other["records"]}):
+            fails.append(_issue("split_id_leakage", f"{len(shared)} item id(s) shared with {oname}: {', '.join(shared[:6])}", against=oname, ids=shared))
+        same_schema = set(primary["hash_fields"]) == set(other["hash_fields"])
+        if not norm_keys and not same_schema and primary["hash_fields"] and other["hash_fields"]:
+            warns.append(_issue("against_schema_mismatch", f"--against {oname} pane fields {other['hash_fields']} differ from {primary['hash_fields']}; comparing pane values", against=oname))
+        cross, rep_media = set(), set()
+        for rec in other["records"]:
+            if same_schema and rec["content_hash"] in by_content:
+                h, pids, label = rec["content_hash"], [r["id"] for r in by_content[rec["content_hash"]]], "content hash"
+            elif not same_schema and not norm_keys and rec["value_hash"] in by_val:
+                h, pids, label = rec["value_hash"], by_val[rec["value_hash"]], "pane values"
+            else:
+                h = None
+            if h is not None:
+                if h not in cross:
+                    cross.add(h)
+                    fails.append(_issue("split_content_leakage", f"{label} ({h[:12]}) leaks into {oname} ({', '.join(pids[:4])} <-> {rec['id']})", against=oname, ids=pids, other_id=rec["id"], content_hash=h[:16]))
+                continue
+            for field, sha in rec["media_shas"]:
+                if field not in shared_media and sha in by_media and sha not in rep_media:
+                    rep_media.add(sha)
+                    pids = sorted({r["id"] for r, _ in by_media[sha]})
+                    fails.append(_issue("split_media_leakage", f"media {sha[:12]} ({field}) leaks into {oname} ({', '.join(pids[:4])} <-> {rec['id']})", against=oname, ids=pids, other_id=rec["id"], media_sha256=sha[:16]))
 
-    label_failures, label_warnings, skew = _audit_labels(
-        primary["files"], primary["task"], records, label_field=label_field,
-    )
-    failures.extend(label_failures)
-    warnings.extend(label_warnings)
-
-    return {
-        "passed": len(failures) == 0,
-        "set": str(spec),
-        "split_field": active_split,
-        "against": [str(a) for a in against],
-        "summary": {
-            "items": len(records),
-            "splits": dict(sorted(split_counts.items())),
-            "media_files": primary_media_count,
-            "failures": len(failures),
-            "warnings": len(warnings),
-        },
-        "failures": failures,
-        "warnings": warnings,
-        "label_skew": skew,
-    }
+    lfails, lwarns, skew = _audit_labels(primary["files"], primary["task"], records, label_field=label_field)
+    fails.extend(lfails)
+    warns.extend(lwarns)
+    return {"passed": not fails, "set": str(spec), "split_field": active_split, "hash_fields": primary["hash_fields"],
+            "shared_media_fields": sorted(shared_media), "media_checks": list(MEDIA_CHECKS), "against": [str(a) for a in against],
+            "summary": {"items": len(records), "splits": dict(sorted(split_counts.items())),
+                        "media_files": len(primary["media_keys"]), "failures": len(fails), "warnings": len(warns)},
+            "failures": fails, "warnings": warns, "label_skew": skew}
 
 
 def format_report(result):
-    """Human-readable audit summary."""
-    summary = result["summary"]
-    verdict = "PASS" if result["passed"] else "FAIL"
-    lines = [
-        f"{result['set']}: {verdict} "
-        f"({summary['items']} items, {summary['media_files']} media files, "
-        f"{summary['failures']} failures, {summary['warnings']} warnings)",
-    ]
-    if summary["splits"]:
-        split_text = ", ".join(f"{name}={count}" for name, count in summary["splits"].items())
-        lines.append(f"  splits ({result['split_field']}): {split_text}")
-    for entry in result["label_skew"]:
-        if entry["labeled_items"] == 0:
-            lines.append(f"  labels {entry['name']}: 0/{entry['total_items']} labeled")
-            continue
-        dist = ", ".join(f"{cls}={cnt}" for cls, cnt in entry["counts"].items())
-        ratio = f", ratio {entry['imbalance_ratio']}x" if entry["imbalance_ratio"] is not None else ""
-        lines.append(
-            f"  labels {entry['name']}: {entry['labeled_items']}/{entry['total_items']} labeled "
-            f"({dist}; H={entry['normalized_entropy']:.2f}{ratio})"
-        )
-    for failure in result["failures"]:
-        lines.append(f"  FAIL [{failure['kind']}]: {failure['detail']}")
-    for warning in result["warnings"]:
-        lines.append(f"  WARN [{warning['kind']}]: {warning['detail']}")
-    return "\n".join(lines)
+    s = result["summary"]
+    lines = [f"{result['set']}: {'PASS' if result['passed'] else 'FAIL'} ({s['items']} items, {s['media_files']} media files, {s['failures']} failures, {s['warnings']} warnings)",
+             f"  media checks: {', '.join(result.get('media_checks', MEDIA_CHECKS))} (format decoding not run)"]
+    if s["splits"]:
+        lines.append(f"  splits ({result['split_field']}): " + ", ".join(f"{k}={v}" for k, v in s["splits"].items()))
+    for e in result["label_skew"]:
+        if e["labeled_items"] == 0:
+            lines.append(f"  labels {e['name']}: 0/{e['total_items']} labeled")
+        else:
+            dist = ", ".join(f"{k}={v}" for k, v in e["counts"].items())
+            ratio = f", ratio {e['imbalance_ratio']}x" if e["imbalance_ratio"] is not None else ""
+            lines.append(f"  labels {e['name']}: {e['labeled_items']}/{e['total_items']} labeled ({dist}; H={e['normalized_entropy']:.2f}{ratio})")
+    return "\n".join(lines + [f"  FAIL [{f['kind']}]: {f['detail']}" for f in result["failures"]] + [f"  WARN [{w['kind']}]: {w['detail']}" for w in result["warnings"]])

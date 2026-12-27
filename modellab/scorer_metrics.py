@@ -259,25 +259,54 @@ def two_sided_sign_test_p(pos_count, neg_count):
     return min(1.0, 2.0 * tail)
 
 
+def _split_position_prefix(label):
+    """Split 'model a' / 'response_1' / 'option-left' into (prefix_with_sep, suffix), or (None, label)."""
+    for sep in (" ", "_", "-"):
+        if sep in label:
+            head, tail = label.rsplit(sep, 1)
+            if head and tail:
+                return head + sep, tail
+    return None, label
+
+
 def detect_position_pair(labels):
-    """Identify a canonical pairwise position pair (e.g. ('a', 'b')) if all non-tie labels fit one."""
+    """Identify a canonical pairwise position pair (bare e.g. ('a','b') or prefixed e.g. ('model a','model b'))."""
     non_ties = {label for label in labels if label not in TIE_LABELS}
     if not non_ties:
         return None
     for pair in POSITION_PAIRS:
         if non_ties <= set(pair):
             return pair
+    split = [_split_position_prefix(tok) for tok in non_ties]
+    prefixes = {p for p, _ in split}
+    if len(prefixes) == 1 and None not in prefixes:
+        prefix = next(iter(prefixes))
+        suffixes = {s for _, s in split}
+        for p0, p1 in POSITION_PAIRS:
+            if suffixes <= {p0, p1}:
+                return (prefix + p0, prefix + p1)
     return None
 
 
 def overlapping_position_pair(labels):
-    """Return a canonical position pair if non-tie labels partially match one alongside extra tokens."""
+    """Return a canonical position pair (bare or prefixed) if non-tie labels partially match one alongside extra tokens."""
     non_ties = {label for label in labels if label not in TIE_LABELS}
     if not non_ties:
         return None
     for pair in POSITION_PAIRS:
         if non_ties & set(pair) and not (non_ties <= set(pair)):
             return pair
+    by_prefix = collections.defaultdict(set)
+    for tok in non_ties:
+        prefix, suffix = _split_position_prefix(tok)
+        if prefix is not None:
+            by_prefix[prefix].add(suffix)
+    for prefix, suffixes in by_prefix.items():
+        for p0, p1 in POSITION_PAIRS:
+            if suffixes & {p0, p1}:
+                pair = (prefix + p0, prefix + p1)
+                if not (non_ties <= set(pair)):
+                    return pair
     return None
 
 

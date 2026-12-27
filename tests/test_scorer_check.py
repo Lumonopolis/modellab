@@ -849,7 +849,7 @@ def test_review_regressions_swap_sign_test_vocab_coverage_slices_and_eval_graded
     # 5. Partial --prob-field coverage fails --max-ece; --prob-field rejected in ordinal mode
     part_prob = [{**m, **({"prob": 1.0} if idx == 0 else {})} for idx, m in enumerate(small)]
     _, prob_fail = scorer_check.evaluate(part_prob, max_ece=0.1, seed=1)
-    assert prob_fail["passed"] is False and "probabilities on all" in prob_fail["reason"]
+    assert prob_fail["passed"] is False and "probabilities on at least 90%" in prob_fail["reason"]
     ord_prob = [{"id": f"i{k}", "human": (k % 5) + 1, "scorer": (k % 5) + 1, "reason": None, "prob": 0.9} for k in range(10)]
     with pytest.raises(SystemExit, match="--prob-field applies to categorical"):
         scorer_check.evaluate(ord_prob, kind="ordinal", seed=1)
@@ -869,5 +869,147 @@ def test_review_regressions_swap_sign_test_vocab_coverage_slices_and_eval_graded
     }
     loaded, _, _ = scorer_check.load_eval_scores(partial_log)
     assert loaded == {"i0": (0.0, None), "i1": (0.5, None), "i2": (1.0, None)}
+
+
+def test_false_positive_audit_realistic_messy_good_judges_pass():
+    # 1. Rare class with 1..4 items missed by an otherwise strong judge must NOT falsely fail
+    rare_small = [("a", "a")] * 25 + [("b", "b")] * 25 + [("rare", "a")] * 3
+    _, rare_ok = scorer_check.evaluate(_matched(rare_small), seed=1)
+    assert rare_ok["passed"] is True and rare_ok["collapsed_classes"] == []
+
+    # 2. Valid high-agreement judge on skewed 90/10 classes (n=200: 180 good, 20 bad; judge 178/180 + 16/20)
+    skewed = [("good", "good")] * 178 + [("good", "bad")] * 2 + [("bad", "bad")] * 16 + [("bad", "good")] * 4
+    _, skew_ok = scorer_check.evaluate(_matched(skewed), seed=1)
+    assert skew_ok["passed"] is True and skew_ok["metrics"]["cohen_kappa"] > 0.75
+
+    # 3. Legitimate ties on swapped A/B pairs (both human ties AND forced-choice human + judge ties)
+    ab_ties = (
+        [("a", "a")] * 10 + [("b", "b")] * 10 + [("tie", "tie")] * 10
+        + [("a", "b")] + [("b", "a")]
+    )
+    matched_ties = _matched(ab_ties)
+    swp_ties = {
+        m["id"]: ("b" if m["scorer"] == "a" else ("a" if m["scorer"] == "b" else "tie"), None)
+        for m in matched_ties
+    }
+    _, ties_ok = scorer_check.evaluate(matched_ties, swap_scores=swp_ties, seed=1)
+    assert ties_ok["passed"] is True and ties_ok["swap"]["flip_rate"] == pytest.approx(0.0)
+    assert ties_ok["swap"]["position_bias"] == pytest.approx(0.0)
+
+    # 4. Realistic messy swap run: 199/200 coverage (1 timeout) + 1/200 OOV parse glitch -> still passes!
+    n = 200
+    big = [{"id": f"i{k}", "human": "a" if k < 100 else "b", "scorer": "a" if k < 100 else "b", "reason": None}
+           for k in range(n)]
+    messy_swp = {}
+    for k in range(n - 1):  # 199/200 = 99.5% coverage
+        consistent = "b" if k < 100 else "a"
+        messy_swp[f"i{k}"] = ("parse_err" if k == 0 else consistent, None)  # 1/199 = 0.5% OOV
+    _, messy_ok = scorer_check.evaluate(big, swap_scores=messy_swp, seed=1)
+    assert messy_ok["passed"] is True and messy_ok["swap"]["coverage"] == pytest.approx(199 / 200)
+    assert messy_ok["swap"]["unexpected_items"] == 1
+
+    # 5. Skewed subgroup slice (9 pass + 1 fail): 100% perfect judge MUST NOT be falsely killed by bootstrap!
+    items_by_id = {}
+    slice_matched = []
+    for k in range(40):
+        iid = f"s{k}"
+        if k < 30:
+            items_by_id[iid] = {"difficulty": "normal"}
+            truth = "pass" if k < 15 else "fail"
+        else:
+            items_by_id[iid] = {"difficulty": "easy"}
+            truth = "pass" if k < 39 else "fail"  # 9 pass, 1 fail!
+        slice_matched.append({"id": iid, "human": truth, "scorer": truth, "reason": None, "prob": 0.95})
+    _, perf_slice = scorer_check.evaluate(slice_matched, slices_spec=["difficulty"], items_by_id=items_by_id,
+                                          max_ece=0.10, seed=1)
+    assert perf_slice["passed"] is True
+    assert perf_slice["slices"]["difficulty"]["normal"]["status"] == "pass"
+    assert perf_slice["slices"]["difficulty"]["easy"]["status"] == "underpowered"
+
+    # Yet a collapsed judge (gets only 2/10 on that skewed slice) STILL fails closed!
+    bad_slice = [
+        {**m, "scorer": ("fail" if idx >= 32 else m["scorer"])}
+        for idx, m in enumerate(slice_matched)
+    ]
+    _, collapsed_slice = scorer_check.evaluate(bad_slice, slices_spec=["difficulty"], items_by_id=items_by_id, seed=1)
+    assert collapsed_slice["passed"] is False and collapsed_slice["slices"]["difficulty"]["easy"]["status"] == "fail"
+
+    # 6. Realistic --prob-field with 19/20 (95%) coverage + --max-ece passes (1 null doesn't false-kill)
+    almost_full_prob = [
+        {**m, **({"prob": 0.95} if idx < 39 else {})}
+        for idx, m in enumerate(slice_matched)
+    ]
+    _, prob_ok = scorer_check.evaluate(almost_full_prob, max_ece=0.10, seed=1)
+    assert prob_ok["passed"] is True
+
+    # 7. High-recall safety/defect judge on 90/10 skewed data (160/180 ok, 19/20 defect -> 91.9% bal_acc, k=0.59)
+    #    passes despite raw accuracy 89.5% < 90% majority share!
+    safety = [("ok", "ok")] * 160 + [("ok", "defect")] * 20 + [("defect", "defect")] * 19 + [("defect", "ok")]
+    _, safety_ok = scorer_check.evaluate(_matched(safety), seed=1)
+    assert safety_ok["passed"] is True and safety_ok["better_than_trivial"] is True
+    assert safety_ok["metrics"]["balanced_accuracy"] > 0.90 and safety_ok["metrics"]["cohen_kappa"] > 0.55
+
+    # 8. Prefixed position labels ("Model A"/"Model B") detected in --swap-mode auto (catches 100% biased judge, passes consistent!)
+    ma_matched = [{"id": f"m{k}", "human": "Model A" if k < 10 else "Model B",
+                   "scorer": "Model A" if k < 10 else "Model B", "reason": None} for k in range(20)]
+    ma_biased_swp = {f"m{k}": ("Model A" if k < 10 else "Model B", None) for k in range(20)}  # 100% flipped!
+    _, ma_fail = scorer_check.evaluate(ma_matched, swap_scores=ma_biased_swp, seed=1)
+    assert ma_fail["passed"] is False and ma_fail["swap"]["mode"] == "position"
+    assert ma_fail["swap"]["position_pair"] == ["model a", "model b"] and ma_fail["swap"]["flip_rate"] == pytest.approx(1.0)
+    ma_clean_swp = {f"m{k}": ("Model B" if k < 10 else "Model A", None) for k in range(20)}  # 100% consistent!
+    _, ma_ok = scorer_check.evaluate(ma_matched, swap_scores=ma_clean_swp, seed=1)
+    assert ma_ok["passed"] is True and ma_ok["swap"]["flip_rate"] == pytest.approx(0.0)
+
+    # 9. Practical position-bias floor (0.05): 99.4% consistent judge (n=1000, 6 A-flips vs 0 B-flips, bias=+0.006) passes!
+    big_n = 1000
+    big_m = [{"id": f"b{k}", "human": "a" if k < 500 else "b", "scorer": "a" if k < 500 else "b", "reason": None}
+             for k in range(big_n)]
+    big_swp = {f"b{k}": ("a" if k < 6 else ("b" if k < 500 else "a"), None) for k in range(big_n)}
+    _, big_ok = scorer_check.evaluate(big_m, swap_scores=big_swp, seed=1)
+    assert big_ok["passed"] is True and big_ok["swap"]["passed"] is True
+
+    # 10. Primary scorer coverage gate catches 90% abstaining/crashing judge while sparing pilot subsets
+    _, cov_fail = scorer_check.evaluate(ma_matched[:10], seed=1, attempted_count=100)
+    assert cov_fail["passed"] is False and "primary scorer coverage incomplete" in cov_fail["reason"]
+
+    # 11. Skewed slice with 11 pass / 4 fail and 1 miss (93.3% acc, k=0.815) -> underpowered, NOT falsely killed!
+    #     And explicit --min-class-recall 0.3 is respected on single-class slices (40% passes 0.3!)
+    s15 = [{"id": f"x{k}", "human": "pass" if k < 11 else "fail",
+            "scorer": "pass" if k < 12 else "fail", "reason": None} for k in range(15)]
+    s_rest = [{"id": f"y{k}", "human": "pass" if k < 10 else "fail",
+               "scorer": "pass" if k < 10 else "fail", "reason": None} for k in range(20)]
+    s_meta = {**{f"x{k}": {"g": "skewed"} for k in range(15)}, **{f"y{k}": {"g": "bal"} for k in range(20)}}
+    _, s15_ok = scorer_check.evaluate(s15 + s_rest, slices_spec=["g"], items_by_id=s_meta, seed=1)
+    assert s15_ok["passed"] is True and s15_ok["slices"]["g"]["skewed"]["status"] == "underpowered"
+
+    # 12. load_eval_scores --scorer name:key ignores top-level answer & multi-epoch tolerates 1 empty epoch
+    dict_log = {
+        "path": "dict.eval", "scorers": ["judge"],
+        "rows": [
+            {"id": "i0", "epoch": 1, "targets": ["1"], "target": "1", "reply": "", "error": None,
+             "scores": {"judge": {"value": None, "values": {"safety": 1.0, "style": 0.0}, "raw": None,
+                                  "answer": "FULL COMPLETION", "explanation": None, "reason": None}}},
+            {"id": "i1", "epoch": 1, "targets": ["a"], "target": "a", "reply": "", "error": None,
+             "scores": {"judge": {"value": None, "values": {"safety": 1.0}, "raw": None,
+                                  "answer": "FULL COMPLETION", "explanation": None, "reason": None}}},
+        ],
+    }
+    dict_scores, _, _ = scorer_check.load_eval_scores(dict_log, scorer="judge:safety", hinted_kind="categorical")
+    assert dict_scores["i0"][0] == 1.0
+    ep3_log = {
+        "path": "ep3.eval", "scorers": ["judge"],
+        "rows": [
+            {"id": "i0", "epoch": 1, "targets": ["a"], "target": "a", "reply": "", "error": None,
+             "scores": {"judge": {"value": None, "values": None, "raw": None, "answer": "a", "explanation": None, "reason": None}}},
+            {"id": "i0", "epoch": 2, "targets": ["a"], "target": "a", "reply": "", "error": None,
+             "scores": {"judge": {"value": None, "values": None, "raw": None, "answer": "a", "explanation": None, "reason": None}}},
+            {"id": "i0", "epoch": 3, "targets": ["a"], "target": "a", "reply": "", "error": None,
+             "scores": {"judge": {"value": None, "values": None, "raw": None, "answer": None, "explanation": None, "reason": None}}},
+        ],
+    }
+    ep3_scores, _, ep3_events = scorer_check.load_eval_scores(ep3_log, hinted_kind="categorical")
+    assert ep3_scores["i0"][0] == "a" and len(ep3_events) == 1
+
+
 
 

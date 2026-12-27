@@ -38,7 +38,11 @@ RESAMPLES = report.RESAMPLES
 FEW = report.FEW
 MIN_CATEGORICAL_N = 8
 MIN_ORDINAL_N = 6
-MIN_CLASS_SUPPORT = 3
+MIN_CLASS_SUPPORT = 5
+MIN_SLICE_MINORITY = 6
+MIN_COVERAGE = 0.90
+MIN_POSITION_BIAS = 0.05
+MAX_OOV_SWAP_RATE = 0.05
 DEFAULT_MAX_FLIP_RATE = 0.20
 FIELDS = ("human_label", "scorer_value", "scorer_disagreement", "scorer_reason")
 SWAP_FIELDS = ("swap_value", "order_flip")
@@ -296,9 +300,12 @@ def _read_jsonl_scores(path, *, field=None, reason_field=None, prob_field=None, 
             raise SystemExit(f"{path}:{line_no}: item {item_id!r} has an infinite scorer value")
         if prob_field is not None and row.get(prob_field) is not None:
             p = row[prob_field]
-            if not _finite_number(p) or not (0.0 <= float(p) <= 1.0):
+            if isinstance(p, float) and math.isnan(p):
+                pass
+            elif not _finite_number(p) or not (0.0 <= float(p) <= 1.0):
                 raise SystemExit(f"{path}:{line_no}: item {item_id!r} has invalid probability {p!r} in {prob_field!r} (must be in [0, 1])")
-            probs[item_id] = float(p)
+            else:
+                probs[item_id] = float(p)
         reason = None
         if reason_field:
             raw_reason = row.get(reason_field)
@@ -363,7 +370,7 @@ def load_eval_scores(log, *, scorer=None, use="auto", hinted_kind=None):
         if isinstance(num_val, float) and not math.isfinite(num_val):
             raise SystemExit(f"item {item_id}, epoch {row['epoch']}: {chosen!r} gives an infinite score")
 
-        answer = score.get("answer")
+        answer = None if key else score.get("answer")
         explanation = score.get("explanation") or row.get("reply") or None
         grouped[item_id].append((row["epoch"], num_val, raw_val, answer, explanation))
 
@@ -395,9 +402,14 @@ def load_eval_scores(log, *, scorer=None, use="auto", hinted_kind=None):
             return num_val
 
         if use == "answer" or (use == "auto" and hinted_kind == "categorical"):
-            vals = [_pick_categorical(r) for r in runs]
-            if any(v is None for v in vals):
-                events.append({"id": item_id, "status": "missing_scorer"})
+            vals = []
+            for r in runs:
+                picked = _pick_categorical(r)
+                if picked is None:
+                    events.append({"id": item_id, "epoch": r[0], "status": "missing_scorer"})
+                else:
+                    vals.append(picked)
+            if not vals:
                 continue
             if len(vals) == 1:
                 found[item_id] = (vals[0], explanation)
@@ -414,9 +426,14 @@ def load_eval_scores(log, *, scorer=None, use="auto", hinted_kind=None):
             nums = [r[1] for r in runs]
             found[item_id] = (sum(nums) / len(nums), explanation)
         else:
-            vals = [_pick_categorical(r) for r in runs]
-            if any(v is None for v in vals):
-                events.append({"id": item_id, "status": "missing_scorer"})
+            vals = []
+            for r in runs:
+                picked = _pick_categorical(r)
+                if picked is None:
+                    events.append({"id": item_id, "epoch": r[0], "status": "missing_scorer"})
+                else:
+                    vals.append(picked)
+            if not vals:
                 continue
             if len(vals) == 1:
                 found[item_id] = (vals[0], explanation)
@@ -452,7 +469,8 @@ def infer_kind(pairs, requested="auto", hinted_kind=None):
 def evaluate(matched, *, kind="auto", hinted_kind=None, seed=1,
              min_class_recall=None, max_ece=None,
              slices_spec=None, items_by_id=None,
-             swap_scores=None, swap_mode="auto", max_flip_rate=DEFAULT_MAX_FLIP_RATE):
+             swap_scores=None, swap_mode="auto", max_flip_rate=DEFAULT_MAX_FLIP_RATE,
+             attempted_count=None):
     """Score agreement between human labels and scorer outputs, with paired 95% bootstrap CI,
     per-class recall collapse, calibration, stratified subgroup slices, and pairwise swap bias.
 
@@ -477,6 +495,16 @@ def evaluate(matched, *, kind="auto", hinted_kind=None, seed=1,
         items, summary = _evaluate_categorical(matched, seed, min_class_recall=min_class_recall, max_ece=max_ece)
 
     extra_failures = []
+
+    if attempted_count is not None and attempted_count > 0:
+        coverage = len(matched) / attempted_count
+        summary["attempted"] = attempted_count
+        summary["coverage"] = round(coverage, 4)
+        if coverage < MIN_COVERAGE:
+            extra_failures.append(
+                f"primary scorer coverage incomplete: {len(matched)}/{attempted_count} ({coverage * 100:.1f}%) "
+                f"attempted human-labeled items produced usable scores (need at least {int(MIN_COVERAGE * 100)}%)"
+            )
 
     if slices_spec:
         if items_by_id is None:
@@ -571,11 +599,15 @@ def _evaluate_categorical(matched, seed, *, min_class_recall=None, max_ece=None)
         elif stats["recall"] < min_class_recall:
             collapsed.append(cls)
 
+    chance_bal = 1.0 / len(human_counts) if human_counts else 1.0
+    # Constant and random scorers always have kappa <= 0 and balanced accuracy <= 1/K.
+    # Requiring kappa_ci[0] > 0 and bal_ci[0] > 1/K blocks all trivial scorers without
+    # falsely rejecting high-recall judges on heavily skewed datasets (e.g. 90/10 defect detection).
     better_than_trivial = (
         len(human_counts) >= 2
         and n >= MIN_CATEGORICAL_N
-        and all(low > 0 for low, _ in diff_intervals)
         and kappa_ci[0] > 0
+        and bal_ci[0] > chance_bal
     )
 
     reasons = []
@@ -584,8 +616,8 @@ def _evaluate_categorical(matched, seed, *, min_class_recall=None, max_ece=None)
     elif n < MIN_CATEGORICAL_N:
         reasons.append(f"fewer than {MIN_CATEGORICAL_N} items; cannot establish agreement above trivial")
     elif not better_than_trivial:
-        reasons.append("no better than trivial: paired 95% interval against the best constant scorer "
-                       "(or Cohen's kappa) does not lie above zero")
+        reasons.append("no better than trivial: 95% interval of Cohen's kappa (or balanced accuracy over 1/K) "
+                       "does not lie above chance")
 
     if collapsed:
         detail = ", ".join(f"{cls!r} ({per_cls[cls]['tp']}/{per_cls[cls]['support']} = {per_cls[cls]['recall']:.2f})"
@@ -596,8 +628,11 @@ def _evaluate_categorical(matched, seed, *, min_class_recall=None, max_ece=None)
     if max_ece is not None:
         if calibration is None:
             reasons.append("--max-ece requested but no scorer probabilities were provided")
-        elif calibration["n"] < n:
-            reasons.append(f"--max-ece requires probabilities on all {n} matched items (got {calibration['n']})")
+        elif calibration["n"] / n < MIN_COVERAGE:
+            reasons.append(
+                f"--max-ece requires probabilities on at least {int(MIN_COVERAGE * 100)}% of matched items "
+                f"(got {calibration['n']}/{n})"
+            )
         elif calibration["ece"] > max_ece:
             reasons.append(f"calibration ECE {calibration['ece']:.3f} exceeds --max-ece {max_ece:.3f}")
 
@@ -779,38 +814,51 @@ def _evaluate_slices(matched, items_by_id, slice_fields, resolved_kind, seed, *,
             sub_seed = _derived_seed(seed, field, val)
             if resolved_kind == "ordinal":
                 _, sub_sum = _evaluate_ordinal(sub, sub_seed, max_ece=max_ece)
-                single_class = len({float(m["human"]) for m in sub}) < 2
+                val_counts = collections.Counter(float(m["human"]) for m in sub)
+                single_class = len(val_counts) < 2
+                non_modal = len(sub) - max(val_counts.values())
             else:
                 _, sub_sum = _evaluate_categorical(sub, sub_seed, min_class_recall=min_class_recall, max_ece=max_ece)
                 single_class = len(sub_sum["human_counts"]) < 2
+                non_modal = len(sub) - max(sub_sum["human_counts"].values())
 
             if len(sub) < min_n:
                 status = "insufficient"
                 note = f"only {len(sub)} items (need {min_n} to gate)"
-            elif single_class:
+            elif single_class or non_modal < MIN_SLICE_MINORITY:
+                # Skewed slices with <4 non-majority items cannot pass a 95% bootstrap even for a 100% oracle
+                # because P(all-majority draw) >= (1 - 3/n)^n > 2.5%. Gate collapse, recall, and calibration only.
                 testable_slices += 1
                 sub_reasons = []
                 if resolved_kind == "categorical":
-                    recall_floor = max(0.5, min_class_recall) if min_class_recall is not None else 0.5
+                    recall_floor = min_class_recall if min_class_recall is not None else 0.5
                     if sub_sum["metrics"]["agreement"] < recall_floor:
                         sub_reasons.append(
-                            f"collapsed on single-class slice ({sub_sum['metrics']['agreement']:.2f} < {recall_floor:.2f})"
+                            f"collapsed on skewed/single-class slice ({sub_sum['metrics']['agreement']:.2f} < {recall_floor:.2f})"
                         )
+                    if sub_sum.get("collapsed_classes"):
+                        sub_reasons.append(f"per-class recall collapse: {', '.join(sub_sum['collapsed_classes'])}")
+                else:
+                    if not single_class and sub_sum["metrics"]["spearman"] < 0:
+                        sub_reasons.append(f"inverted rank correlation ({sub_sum['metrics']['spearman']:.3f})")
                 if max_ece is not None:
                     cal = sub_sum["metrics"].get("calibration")
                     if cal is None:
                         sub_reasons.append("--max-ece requested without probabilities")
-                    elif cal["n"] < len(sub):
-                        sub_reasons.append(f"missing probabilities ({cal['n']}/{len(sub)})")
+                    elif cal["n"] / len(sub) < MIN_COVERAGE:
+                        sub_reasons.append(f"low probability coverage ({cal['n']}/{len(sub)})")
                     elif cal["ece"] > max_ece:
                         sub_reasons.append(f"calibration ECE {cal['ece']:.3f} exceeds --max-ece {max_ece:.3f}")
                 if sub_reasons:
                     status = "fail"
                     note = "; ".join(sub_reasons)
                     failures.append(f"subgroup slice {field}={val} failed: {note}")
-                else:
+                elif single_class:
                     status = "single_class"
                     note = "single human class in slice; cannot separate from constant"
+                else:
+                    status = "underpowered"
+                    note = f"only {non_modal} non-majority items (need {MIN_SLICE_MINORITY} for bootstrap); no collapse detected"
             elif sub_sum["passed"]:
                 testable_slices += 1
                 status = "pass"
@@ -962,14 +1010,25 @@ def _evaluate_swap(matched, swap_scores, seed, *, swap_mode="auto", max_flip_rat
                                             min_class_recall=min_class_recall)
 
     failures = []
+    unexpected_item_count = 0
     if unexpected_tokens:
-        failures.append(f"unexpected non-position scorer outputs in pairwise swap mode: {unexpected_tokens[:6]}")
-    if missing_swap > 0:
-        failures.append(f"order-swap coverage incomplete: {missing_swap} of {len(matched)} matched items missing from --swap")
+        allowed = set(pair) | scorer_metrics.TIE_LABELS
+        unexpected_item_count = sum((f not in allowed or s not in allowed) for f, s in zip(fwds, swps_raw))
+        if unexpected_item_count / n >= MAX_OOV_SWAP_RATE:
+            failures.append(
+                f"unexpected non-position scorer outputs on {unexpected_item_count}/{n} paired items: {unexpected_tokens[:6]}"
+            )
+    swap_coverage = n / len(matched)
+    if swap_coverage < MIN_COVERAGE:
+        failures.append(
+            f"order-swap coverage incomplete: {n}/{len(matched)} ({swap_coverage * 100:.1f}%) matched items paired "
+            f"(need at least {int(MIN_COVERAGE * 100)}%)"
+        )
     if n < MIN_CATEGORICAL_N:
         failures.append(f"order-swap check has only {n} paired items (need at least {MIN_CATEGORICAL_N})")
     else:
-        if bias_ci is not None and (bias_ci[0] > 0.0 or bias_ci[1] < 0.0) and pos_bias_p < 0.05:
+        if (bias_ci is not None and abs(pos_bias) >= MIN_POSITION_BIAS
+                and (bias_ci[0] > 0.0 or bias_ci[1] < 0.0) and pos_bias_p < 0.05):
             side = pair[0] if pos_bias > 0 else pair[1]
             failures.append(
                 f"position bias detected toward slot {side!r}: signed bias {pos_bias:+.3f} "
@@ -993,6 +1052,9 @@ def _evaluate_swap(matched, swap_scores, seed, *, swap_mode="auto", max_flip_rat
         "position_pair": list(pair) if pair else None,
         "n_paired": n,
         "missing_swap": missing_swap,
+        "coverage": round(swap_coverage, 4),
+        "unexpected_tokens": unexpected_tokens,
+        "unexpected_items": unexpected_item_count,
         "flips": int(sum(flips)),
         "flip_rate": flip_rate,
         "flip_rate_interval": flip_ci,
@@ -1057,7 +1119,8 @@ def write(folder, meta, summary, events, sheets):
         "sheets": {name: f"{name}/sheets.md" for name, _, _ in norm_sheets},
         "events": events,
     }
-    for key in ("human_counts", "scorer_counts", "confusion", "per_class", "collapsed_classes", "slices", "swap"):
+    for key in ("attempted", "coverage", "human_counts", "scorer_counts", "confusion", "per_class",
+                "collapsed_classes", "slices", "swap"):
         if key in summary:
             verdict_data[key] = summary[key]
     (folder / "verdict.json").write_text(json.dumps(verdict_data, indent=2, ensure_ascii=False, allow_nan=False) + "\n")

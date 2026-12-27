@@ -79,53 +79,57 @@ def _fast_ps(given):
 
 
 class _FastGoldAuditArgs:
-    __slots__ = ("command", "gold_command", "set", "against", "split_field", "label_field", "json", "argv_given")
+    __slots__ = ("command", "gold_command", "set", "against", "split_field", "label_field",
+                 "key_fields", "shared_media_fields", "json", "argv_given")
 
-    def __init__(self, target, against, split_field, label_field, as_json, argv_given):
+    def __init__(self, target, against, split_field, label_field, key_fields, shared_media_fields, as_json, argv_given):
         self.command = "gold"
         self.gold_command = "audit"
         self.set = target
         self.against = against
         self.split_field = split_field
         self.label_field = label_field
+        self.key_fields = key_fields
+        self.shared_media_fields = shared_media_fields
         self.json = as_json
         self.argv_given = argv_given
 
 
 def _fast_gold_audit(given):
-    """Parse `modellab gold audit <set> [--against S]... [--split-field F] [--label-field F] [--json]` without argparse."""
-    target = None
-    against = []
-    split_field = None
-    label_field = None
+    """Parse `modellab gold audit <set> [options]` without argparse."""
+    target, against, key_fields, shared_media_fields = None, [], [], []
+    split_field = label_field = None
     as_json = False
-    i = 2
-    n = len(given)
+    i, n = 2, len(given)
     while i < n:
         arg = given[i]
         if arg == "--json":
             as_json = True
-        elif arg == "--against":
+        elif arg in ("--against", "--split-field", "--label-field", "--key-fields", "--shared-media-fields"):
             if i + 1 >= n or given[i + 1].startswith("-"):
                 return None
-            against.append(given[i + 1])
+            val = given[i + 1]
+            if arg == "--against":
+                against.append(val)
+            elif arg == "--split-field":
+                split_field = val
+            elif arg == "--label-field":
+                label_field = val
+            elif arg == "--key-fields":
+                key_fields.append(val)
+            else:
+                shared_media_fields.append(val)
             i += 1
         elif arg.startswith("--against="):
             against.append(arg[10:])
-        elif arg == "--split-field":
-            if i + 1 >= n or given[i + 1].startswith("-"):
-                return None
-            split_field = given[i + 1]
-            i += 1
         elif arg.startswith("--split-field="):
             split_field = arg[14:]
-        elif arg == "--label-field":
-            if i + 1 >= n or given[i + 1].startswith("-"):
-                return None
-            label_field = given[i + 1]
-            i += 1
         elif arg.startswith("--label-field="):
             label_field = arg[14:]
+        elif arg.startswith("--key-fields="):
+            key_fields.append(arg[13:])
+        elif arg.startswith("--shared-media-fields="):
+            shared_media_fields.append(arg[22:])
         elif arg.startswith("-"):
             return None
         elif target is None:
@@ -135,7 +139,7 @@ def _fast_gold_audit(given):
         i += 1
     if target is None:
         return None
-    return _FastGoldAuditArgs(target, against, split_field, label_field, as_json, given)
+    return _FastGoldAuditArgs(target, against, split_field, label_field, key_fields, shared_media_fields, as_json, given)
 
 
 def main(argv=None):

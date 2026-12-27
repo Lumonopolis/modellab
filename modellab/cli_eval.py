@@ -14,12 +14,16 @@ def register(commands, Parser):
                             help="outputs joined to the items by id, checked with them")
     gold_check.set_defaults(handler=cmd_gold_check)
     gold_audit_p = gold_commands.add_parser(
-        "audit", help="check split/cross-set leakage, duplicate rows, media integrity, and label skew; exit 1 on failure")
+        "audit", help="check split/cross-set leakage, duplicates, media integrity, and label skew; exit 1 on failure")
     gold_audit_p.add_argument("set", help="a gold-set folder, or <folder>@<version>")
     gold_audit_p.add_argument("--against", action="append", default=[], metavar="SET",
                               help="other gold-set folder or <folder>@<version> to check cross-set leakage against (repeatable)")
     gold_audit_p.add_argument("--split-field", help="item field naming each item's split (auto-detected if 'split' exists)")
     gold_audit_p.add_argument("--label-field", help="item field to include in the label-skew summary")
+    gold_audit_p.add_argument("--key-fields", action="append", default=[], metavar="FIELD[,FIELD...]",
+                              help="fields hashed for duplicate/leakage detection (default: declared task.toml pane fields)")
+    gold_audit_p.add_argument("--shared-media-fields", action="append", default=[], metavar="FIELD[,FIELD...]",
+                              help="media fields intentionally shared across splits (excluded from split_media_leakage)")
     gold_audit_p.add_argument("--json", action="store_true", help="print the audit report as JSON")
     gold_audit_p.set_defaults(handler=cmd_gold_audit)
     gold_freeze = gold_commands.add_parser("freeze", help="keep the set as it is now, as a version with its own id")
@@ -82,7 +86,7 @@ def register(commands, Parser):
     scorer_check.add_argument("--max-flip-rate", type=float, default=0.20,
                               help="maximum allowed order-swap flip rate before failing closed (default: 0.20)")
     scorer_check.add_argument("--min-class-recall", type=float,
-                              help="fail closed if any human class with >=3 items has recall below this threshold (default: fail on 0.0 collapse)")
+                              help="fail closed if any human class with >=5 items has recall below this threshold (default: fail on 0.0 collapse)")
     scorer_check.add_argument("--max-ece", type=float,
                               help="fail closed if calibration ECE exceeds this threshold")
     scorer_check.add_argument("--sample", type=int, default=24, help="items per sheet set (default 24)")
@@ -118,6 +122,7 @@ def cmd_gold_audit(args):
     from . import gold_audit
     result = gold_audit.audit(
         args.set, against=args.against, split_field=args.split_field, label_field=args.label_field,
+        key_fields=args.key_fields, shared_media_fields=args.shared_media_fields,
     )
     if args.json:
         print(json.dumps(result, ensure_ascii=False, allow_nan=False))
@@ -304,12 +309,15 @@ def cmd_scorer_check(args):
             entry["prob"] = probs[item_id]
         matched.append(entry)
 
+    failed_human_ids = {event["id"] for event in score_events if event["id"] in humans and event["id"] not in scores}
+    attempted_count = len(matched) + len(failed_human_ids)
     seed = args.seed if args.seed is not None else random.randrange(2**31)
     evaluated, summary = scorer_check.evaluate(
         matched, kind=args.kind, hinted_kind=hinted_kind, seed=seed,
         min_class_recall=args.min_class_recall, max_ece=args.max_ece,
         slices_spec=args.slice_by, items_by_id=known,
         swap_scores=swap_scores, swap_mode=args.swap_mode, max_flip_rate=args.max_flip_rate,
+        attempted_count=attempted_count,
     )
     all_events = [*human_events, *score_events, *swap_events, *match_events]
     recorded = str(folder.resolve()) + (f"@{files.name}" if files != folder else "")

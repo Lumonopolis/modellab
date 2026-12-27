@@ -152,27 +152,31 @@ audit:
 
 ```sh
 modellab gold audit <gold set> [--against <other set> ...] [--split-field FIELD] \
-  [--label-field FIELD] [--json]
+  [--label-field FIELD] [--key-fields F1,F2] [--shared-media-fields F1,F2] [--json]
 ```
 
-Fails closed (exit code `1`) if any structural, duplicate, leakage, or media-integrity defect is
-found, collecting every failure in one pass:
+Fails closed (exit code `1`) on provable structural, leakage, or media-integrity defects, collecting
+every failure in one pass while avoiding false positives on legitimate calibration duplicates,
+shared reference media, or vendor container quirks:
 
-- **Duplicate rows & malformed records:** catches malformed JSONL lines, duplicate item ids, and
-  exact duplicate canonical content hashes within a set.
-- **Split & cross-set leakage:** when items carry a split column (`split` auto-detected, or
-  `--split-field FIELD`) or when `--against <other set>` (repeatable, including frozen `@<id>`
-  versions) is passed, catches shared item ids, identical canonical content hashes, and identical
-  media SHA-256 bytes across splits or sets even under different filenames.
-- **Missing & corrupt media (streaming):** catches missing files, empty 0-byte files, frozen
-  `manifest.json` and `media/<sha>.<ext>` hash mismatches (and unfrozen `{"file": ...}` refs in a
-  frozen version), and truncated or invalid media headers (PNG IHDR/IDAT/IEND chunk walk, JPEG
-  segment-to-SOS + EOI check supporting Motion Photo / Gain Map trailers, WebP, GIF, BMP, WAV,
-  MP4/MOV atoms, MP3, FLAC, Ogg, PDF) via streaming SHA-256 without buffering large media files
-  or importing Pillow/OpenCV.
+- **Malformed records & duplicate ids:** catches malformed JSONL lines and duplicate item ids
+  (hard failure). Exact duplicate content within the same split is reported as an advisory warning
+  so sets with intra-rater calibration repeats are not falsely rejected.
+- **Split & cross-set leakage:** hashes declared `task.toml` pane fields (or explicit
+  `--key-fields`), recursively resolving nested media references to content SHA-256s so changing
+  arbitrary metadata (timestamps, source tags, notes) never masks a leaked row. When items carry a
+  split column (`split` auto-detected, or `--split-field FIELD`) or when `--against <other set>`
+  (repeatable, including frozen `@<id>` versions) is passed, catches shared item ids, identical
+  content hashes, and identical media SHA-256 bytes across splits or sets. Use
+  `--shared-media-fields` to exclude intentionally shared reference or baseline panes.
+- **Zero-false-positive media integrity:** checks only provable facts — regular file exists, is
+  readable and non-empty (`> 0` bytes), streaming SHA-256 matches frozen `media/<sha>.<ext>` names
+  and `manifest.json` file hashes (and frozen versions carry no unfrozen `{"file": ...}` refs).
+  Format decoding is explicitly not run, so valid vendor files are never rejected by brittle header
+  heuristics.
 - **Label-skew summary:** prints per-question (and optional `--label-field`) class counts,
-  normalized Shannon entropy, and majority/minority imbalance ratio, flagging single-class or
-  severe (`>= 90%` majority or `>= 10x` ratio) skew as warnings.
+  distinct-item coverage, normalized Shannon entropy, and majority/minority imbalance ratio,
+  flagging single-class or severe (`>= 90%` majority or `>= 10x` ratio) skew as warnings.
 
 ## `modellab look`
 
