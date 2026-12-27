@@ -12,12 +12,10 @@ version never depends on files outside the set. Standard library only: this runs
 """
 
 import hashlib
-import importlib.util
 import json
 import math
 import os
 import re
-import subprocess
 import time
 import tomllib
 from pathlib import Path
@@ -376,6 +374,7 @@ _PLUGINS = {}
 def _plugin(path):
     """A plugin kind's check part: a module with check(question, value) -> problem or None."""
     if path not in _PLUGINS:
+        import importlib.util
         spec = importlib.util.spec_from_file_location(f"modellab_plugin_{len(_PLUGINS)}", path)
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
@@ -593,6 +592,7 @@ def _store(folder, source):
     name = f"{digest}{source.suffix.lower()}" if source.suffix else f"{digest}.bin"
     target = folder / "media" / name
     if not target.exists():
+        import subprocess
         target.parent.mkdir(exist_ok=True)
         temporary = target.with_name(f".{name}.{os.getpid()}")
         # An APFS clone takes no space and does not change when the original does.

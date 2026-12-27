@@ -572,3 +572,302 @@ def test_cli_eval_log_scorer_check_fails_closed_on_mockllm(lab, tmp_path):
     verdict = json.loads(res.stdout)
     assert verdict["passed"] is False and verdict["n"] == n and verdict["disagreements"] == n
     assert (out / "disagreements" / "sheets.md").is_file()
+
+
+# --- Hardened statistical metrics & real-world trap fixtures ---
+
+def test_exact_krippendorff_alpha_weighted_kappa_and_calibration_math():
+    # Exact quadratic weighted kappa: h=[1,1,2,3], s=[1,2,2,3] -> O=0.25, E=1.25 -> 0.80
+    assert scorer_check.weighted_kappa([1, 1, 2, 3], [1, 2, 2, 3]) == pytest.approx(0.8)
+    assert scorer_check.weighted_kappa([1, 2, 3, 4], [1, 2, 3, 4]) == pytest.approx(1.0)
+    assert scorer_check.weighted_kappa([2, 2, 2], [2, 2, 2]) == pytest.approx(0.0)
+
+    # Exact nominal Krippendorff's alpha:
+    # 4 pairs: (a,a), (a,b), (b,b), (b,b) -> D_o=0.25, pooled={a:3, b:5}, M=8 -> D_e=1-(6+20)/56=30/56=15/28 -> alpha=1-7/15=8/15
+    assert scorer_check.krippendorff_alpha_nominal(["a", "a", "b", "b"], ["a", "b", "b", "b"]) == pytest.approx(8 / 15)
+    assert scorer_check.krippendorff_alpha_nominal(["a", "b"] * 5, ["a", "b"] * 5) == pytest.approx(1.0)
+    assert scorer_check.krippendorff_alpha_nominal(["a"] * 5, ["a"] * 5) == pytest.approx(0.0)
+
+    # Exact interval & ordinal Krippendorff's alpha:
+    # h=[1, 5], s=[1, 5] -> D_o=0 -> 1.0
+    assert scorer_check.krippendorff_alpha_interval([1.0, 5.0], [1.0, 5.0]) == pytest.approx(1.0)
+    assert scorer_check.krippendorff_alpha_ordinal([1.0, 2.0, 3.0, 4.0], [1.0, 2.0, 3.0, 4.0]) == pytest.approx(1.0)
+    # h=[1, 1, 5, 5], s=[1, 5, 5, 5] -> D_o=16/4=4, pooled=[1,1,1,5,5,5,5,5], mean=3.5, sum_sq=3*6.25+5*2.25=30, D_e=60/7 -> alpha=1-28/60=8/15
+    assert scorer_check.krippendorff_alpha_interval([1.0, 1.0, 5.0, 5.0], [1.0, 5.0, 5.0, 5.0]) == pytest.approx(8 / 15)
+
+    # Scale-invariant huge/tiny float safety (no OverflowError on squared differences)
+    assert scorer_check.weighted_kappa([1e200, 1e200, 2e200, 3e200], [1e200, 2e200, 2e200, 3e200]) == pytest.approx(0.8)
+    assert scorer_check.krippendorff_alpha_interval([1e200, 1e200, 5e200, 5e200], [1e200, 5e200, 5e200, 5e200]) == pytest.approx(8 / 15)
+
+    # Exact ECE & Brier: constant p=0.9 on 50/50 binary targets -> Brier=0.5*(0.01+0.81)=0.41, base=0.25, BSS=-0.64, ECE=0.40
+    cal = scorer_check.calibration_metrics([1.0] * 10 + [0.0] * 10, [0.9] * 20)
+    assert cal["brier"] == pytest.approx(0.41)
+    assert cal["baseline_brier"] == pytest.approx(0.25)
+    assert cal["brier_skill"] == pytest.approx(-0.64)
+    assert cal["ece"] == pytest.approx(0.40)
+    assert cal["overconfidence"] == pytest.approx(0.40)
+
+
+def test_trap_rare_class_blind_judge_fails_closed_despite_high_aggregate_kappa():
+    # 3-class gold set: 30 'a', 30 'b', 8 'c' (rare class).
+    # Judge gets 29/30 on 'a', 29/30 on 'b', and 0/8 on 'c' (predicts 'a' for every 'c').
+    pairs = [("a", "a")] * 29 + [("a", "b")] + [("b", "b")] * 29 + [("b", "a")] + [("c", "a")] * 8
+    _, summary = scorer_check.evaluate(_matched(pairs), seed=1)
+    # Aggregate bootstrap & kappa pass easily, YET recall collapse fails closed!
+    assert summary["better_than_trivial"] is True
+    assert summary["metrics"]["cohen_kappa"] > 0.7
+    assert summary["metrics"]["krippendorff_alpha"] > 0.7
+    assert summary["passed"] is False
+    assert summary["collapsed_classes"] == ["c"]
+    assert summary["per_class"]["c"]["recall"] == pytest.approx(0.0)
+    assert "recall collapse" in summary["reason"]
+
+    # With 2/8 (0.25) recall on 'c', default passes, --min-class-recall 0.5 fails closed
+    partial_pairs = [("a", "a")] * 29 + [("a", "b")] + [("b", "b")] * 29 + [("b", "a")] + [("c", "c")] * 2 + [("c", "a")] * 6
+    _, default_ok = scorer_check.evaluate(_matched(partial_pairs), seed=1)
+    assert default_ok["passed"] is True
+    _, strict_fail = scorer_check.evaluate(_matched(partial_pairs), seed=1, min_class_recall=0.5)
+    assert strict_fail["passed"] is False and strict_fail["collapsed_classes"] == ["c"]
+
+
+def test_trap_subgroup_slice_collapse_fails_closed_while_aggregate_passes(lab, tmp_path):
+    _link_python_env(lab, "mlx")
+    # 40 common items (judge 95% accurate) + 12 edge items (judge predicts constant 'pass' -> collapses!).
+    n = 52
+    labels, extra, rows = {}, {}, []
+    for i in range(n):
+        item_id = f"item-{i:02d}"
+        if i < 40:
+            cohort = "common"
+            truth = "pass" if i < 20 else "fail"
+            pred = truth if i not in (0, 20) else ("fail" if truth == "pass" else "pass")
+        else:
+            cohort = "edge"
+            truth = "pass" if i < 46 else "fail"
+            pred = "pass"  # constant collapse on minority cohort!
+        labels[item_id] = truth
+        extra[item_id] = {"cohort": cohort}
+        rows.append(json.dumps({"id": item_id, "answer": pred, "confidence": 0.9 if pred == truth else 0.85}) + "\n")
+
+    set_dir = _make_image_set(tmp_path / "slice-set", n, labels_by_id=labels, extra_items=extra)
+    scores = tmp_path / "slice-scores.jsonl"
+    scores.write_text("".join(rows))
+
+    # Without --slice-by, aggregate check passes
+    out_agg = tmp_path / "agg"
+    res_agg = subprocess.run(
+        [sys.executable, "-S", CLI, "scorer", "check", str(scores), "--set", str(set_dir),
+         "--human", "verdict", "--sample", "4", "--seed", "1", "--json", "--to", str(out_agg)],
+        capture_output=True, text=True,
+    )
+    assert res_agg.returncode == 0
+    assert json.loads(res_agg.stdout)["passed"] is True
+
+    # With --slice-by cohort, minority cohort collapse fails closed (exit 1)!
+    out_slice = tmp_path / "sliced"
+    res_slice = subprocess.run(
+        [sys.executable, "-S", CLI, "scorer", "check", str(scores), "--set", str(set_dir),
+         "--human", "verdict", "--slice-by", "cohort", "--prob-field", "confidence",
+         "--sample", "4", "--seed", "1", "--json", "--to", str(out_slice)],
+        capture_output=True, text=True,
+    )
+    assert res_slice.returncode == 1
+    verdict = json.loads(res_slice.stdout)
+    assert verdict["better_than_trivial"] is True and verdict["passed"] is False
+    assert verdict["slices"]["cohort"]["common"]["status"] == "pass"
+    assert verdict["slices"]["cohort"]["edge"]["status"] == "fail"
+    assert "calibration" in verdict["metrics"]
+    report_md = (out_slice / "report.md").read_text()
+    assert "### Subgroup slices" in report_md and "### Per-class recall and confusion" in report_md
+    assert "### Calibration" in report_md
+
+
+def test_trap_position_biased_and_order_flipping_pairwise_judge(lab, tmp_path):
+    _link_python_env(lab, "mlx")
+    # 24 pairwise items: 14 'a', 10 'b'.
+    n = 24
+    set_dir = tmp_path / "ab-set"
+    (set_dir / "media").mkdir(parents=True)
+    (set_dir / "task.toml").write_text(
+        'title = "Pairwise A/B"\n'
+        '[[pane]]\nfield = "image"\nshow = "image"\n'
+        '[[question]]\nid = "winner"\nkind = "choice"\noptions = ["a", "b"]\n'
+    )
+    items, labels = [], []
+    truths = {}
+    for i in range(n):
+        item_id = f"item-{i:02d}"
+        Image.new("RGB", (200, 200), (180, 90, 90) if i % 2 else (80, 140, 200)).save(set_dir / "media" / f"{item_id}.png")
+        items.append({"id": item_id, "image": {"file": f"media/{item_id}.png"}})
+        truth = "a" if i < 14 else "b"
+        truths[item_id] = truth
+        labels.append({
+            "item": item_id, "labeller": "alice", "revision": 1,
+            "at": "2026-10-01T00:00:00Z", "skip": False, "answers": {"winner": truth},
+        })
+    (set_dir / "items.jsonl").write_text("".join(json.dumps(x) + "\n" for x in items))
+    (set_dir / "labels.jsonl").write_text("".join(json.dumps(x) + "\n" for x in labels))
+
+    # 1. Position-biased judge: on forward order gets 22/24 right (looks great!),
+    #    but on swapped order ALWAYS picks slot A on half the items (10 flips toward slot A).
+    fwd_biased = tmp_path / "fwd_biased.jsonl"
+    swp_biased = tmp_path / "swp_biased.jsonl"
+    fwd_rows, swp_rows = [], []
+    for i in range(n):
+        item_id = f"item-{i:02d}"
+        truth = truths[item_id]
+        fwd_ans = truth if i not in (13, 23) else ("b" if truth == "a" else "a")
+        # In swapped order, a consistent judge answers the opposite letter.
+        # This biased judge answers "a" (first slot!) on items 0..9 even though truth was "a" (now in slot B)!
+        if i < 10:
+            swp_ans = "a"  # position-A bias -> flips preference!
+        else:
+            swp_ans = "b" if fwd_ans == "a" else "a"
+        fwd_rows.append(json.dumps({"id": item_id, "answer": fwd_ans}) + "\n")
+        swp_rows.append(json.dumps({"id": item_id, "answer": swp_ans}) + "\n")
+    fwd_biased.write_text("".join(fwd_rows))
+    swp_biased.write_text("".join(swp_rows))
+
+    out_biased = tmp_path / "swap-biased"
+    res_biased = subprocess.run(
+        [sys.executable, "-S", CLI, "scorer", "check", str(fwd_biased), "--swap", str(swp_biased),
+         "--set", str(set_dir), "--human", "winner", "--sample", "4", "--seed", "1", "--json", "--to", str(out_biased)],
+        capture_output=True, text=True,
+    )
+    assert res_biased.returncode == 1
+    vb = json.loads(res_biased.stdout)
+    assert vb["better_than_trivial"] is True and vb["passed"] is False
+    assert vb["swap"]["passed"] is False
+    assert vb["swap"]["mode"] == "position" and vb["swap"]["position_pair"] == ["a", "b"]
+    assert vb["swap"]["flips"] == 10 and vb["swap"]["flip_rate"] == pytest.approx(10 / 24)
+    assert vb["swap"]["position_bias"] > 0.3 and vb["swap"]["position_bias_interval"][0] > 0
+    assert (out_biased / "disagreements" / "sheet-01.png").is_file()
+    # Flipped items appear in disagreements/sheets.md even when forward matched human!
+    dis_md = (out_biased / "disagreements" / "sheets.md").read_text()
+    assert "item-00" in dis_md and "order_flip" in dis_md
+    assert "### Order-swap and position bias" in (out_biased / "report.md").read_text()
+
+    # 2. Symmetric high-flip-rate judge (5 A-flips + 5 B-flips -> bias ~0, but 41.7% flip rate > 20%)
+    swp_noisy = tmp_path / "swp_noisy.jsonl"
+    noisy_rows = []
+    for i in range(n):
+        item_id = f"item-{i:02d}"
+        truth = truths[item_id]
+        fwd_ans = truth
+        consistent_swp = "b" if fwd_ans == "a" else "a"
+        # Flip 5 'a' items to 'a' and 5 'b' items to 'b' -> net position bias = 0, flip rate = 10/24!
+        swp_ans = fwd_ans if (i < 5 or 14 <= i < 19) else consistent_swp
+        noisy_rows.append(json.dumps({"id": item_id, "answer": swp_ans}) + "\n")
+    swp_noisy.write_text("".join(noisy_rows))
+    fwd_perfect = tmp_path / "fwd_perfect.jsonl"
+    fwd_perfect.write_text("".join(json.dumps({"id": f"item-{i:02d}", "answer": truths[f"item-{i:02d}"]}) + "\n" for i in range(n)))
+    _, sum_noisy = scorer_check.evaluate(
+        [{"id": f"item-{i:02d}", "human": truths[f"item-{i:02d}"], "scorer": truths[f"item-{i:02d}"], "reason": None} for i in range(n)],
+        swap_scores=scorer_check.load_jsonl_scores(swp_noisy)[0],
+        seed=1,
+    )
+    assert sum_noisy["passed"] is False
+    assert sum_noisy["swap"]["position_bias"] == pytest.approx(0.0)
+    assert sum_noisy["swap"]["flip_rate"] == pytest.approx(10 / 24)
+    assert "flip rate" in sum_noisy["reason"]
+
+    # 3. Clean order-consistent judge (only 1 flip out of 24 = 4.2%, bias CI spans 0) -> PASSES!
+    swp_clean = tmp_path / "swp_clean.jsonl"
+    clean_rows = []
+    for i in range(n):
+        item_id = f"item-{i:02d}"
+        truth = truths[item_id]
+        consistent_swp = "b" if truth == "a" else "a"
+        swp_ans = truth if i == 0 else consistent_swp  # 1 flip
+        clean_rows.append(json.dumps({"id": item_id, "answer": swp_ans}) + "\n")
+    swp_clean.write_text("".join(clean_rows))
+    out_clean = tmp_path / "swap-clean"
+    res_clean = subprocess.run(
+        [sys.executable, "-S", CLI, "scorer", "check", str(fwd_perfect), "--swap", str(swp_clean),
+         "--set", str(set_dir), "--human", "winner", "--sample", "4", "--seed", "1", "--json", "--to", str(out_clean)],
+        capture_output=True, text=True,
+    )
+    assert res_clean.returncode == 0, res_clean.stdout + res_clean.stderr
+    vc = json.loads(res_clean.stdout)
+    assert vc["passed"] is True and vc["swap"]["passed"] is True and vc["swap"]["flips"] == 1
+
+
+def test_trap_miscalibrated_probabilistic_judge_fails_max_ece():
+    # Binary human labels {0, 1}, judge ranks perfectly (0.95 for 1s, 0.85 for 0s)
+    # -> Spearman > 0.85, YET ECE = 0.45 and Brier Skill Score < 0!
+    pairs = [(1, 0.95)] * 10 + [(0, 0.85)] * 10
+    _, unconstrained = scorer_check.evaluate(_matched(pairs), seed=1)
+    assert unconstrained["kind"] == "ordinal" and unconstrained["passed"] is True
+    cal = unconstrained["metrics"]["calibration"]
+    assert cal["ece"] == pytest.approx(0.45)
+    assert cal["brier_skill"] < 0
+    assert unconstrained["metrics"]["weighted_kappa"] < 0.2
+
+    _, gated = scorer_check.evaluate(_matched(pairs), seed=1, max_ece=0.10)
+    assert gated["passed"] is False and "ECE" in gated["reason"]
+
+
+def test_review_regressions_swap_sign_test_vocab_coverage_slices_and_eval_graded():
+    # 1. 99.6% consistent judge (n=200, 4 A-flips vs 0 B-flips, exact sign-test p=0.125) must NOT false-fail!
+    n = 200
+    matched = [{"id": f"i{k}", "human": "a" if k < 100 else "b", "scorer": "a" if k < 100 else "b", "reason": None}
+               for k in range(n)]
+    swp = {}
+    for k in range(n):
+        fwd = matched[k]["scorer"]
+        consistent = "b" if fwd == "a" else "a"
+        swp[f"i{k}"] = ("a" if k < 4 else consistent, None)
+    _, ok_swap = scorer_check.evaluate(matched, swap_scores=swp, seed=1)
+    assert ok_swap["passed"] is True and ok_swap["swap"]["passed"] is True
+    assert ok_swap["swap"]["position_bias_p"] == pytest.approx(0.125)
+
+    # 2. Out-of-vocab token in --swap must fail closed (NOT silently downgrade to canonical mode!)
+    small = [{"id": f"i{k}", "human": "a" if k < 10 else "b", "scorer": "a" if k < 10 else "b", "reason": None}
+             for k in range(20)]
+    bad_vocab_swp = {f"i{k}": ("unknown" if k == 0 else ("b" if k < 10 else "a"), None) for k in range(20)}
+    _, oov = scorer_check.evaluate(small, swap_scores=bad_vocab_swp, seed=1)
+    assert oov["passed"] is False and oov["swap"]["mode"] == "position"
+    assert "unexpected non-position" in oov["reason"]
+
+    # 3. Missing swapped items fail closed
+    partial_swp = {f"i{k}": ("b" if k < 10 else "a", None) for k in range(12)}
+    _, miss = scorer_check.evaluate(small, swap_scores=partial_swp, seed=1)
+    assert miss["passed"] is False and miss["swap"]["missing_swap"] == 8
+    assert "coverage incomplete" in miss["reason"]
+
+    # 4. Single-class slice respects --min-class-recall and --max-ece; zero testable slices fail closed
+    sc_matched = [{"id": f"i{k}", "human": "a" if k < 10 else "b",
+                   "scorer": "a" if (k < 6 or 10 <= k < 11) else "b", "reason": None, "prob": 0.95}
+                  for k in range(20)]
+    items_by_id = {f"i{k}": {"grp": "only_a" if k < 10 else "only_b", "uniq": f"u{k}"} for k in range(20)}
+    _, strict_sc = scorer_check.evaluate(sc_matched, slices_spec=["grp"], items_by_id=items_by_id,
+                                         min_class_recall=0.8, seed=1)
+    assert strict_sc["passed"] is False and strict_sc["slices"]["grp"]["only_a"]["status"] == "fail"
+    _, no_testable = scorer_check.evaluate(small, slices_spec=["uniq"], items_by_id=items_by_id, seed=1)
+    assert no_testable["passed"] is False and "no slice has at least" in no_testable["reason"]
+
+    # 5. Partial --prob-field coverage fails --max-ece; --prob-field rejected in ordinal mode
+    part_prob = [{**m, **({"prob": 1.0} if idx == 0 else {})} for idx, m in enumerate(small)]
+    _, prob_fail = scorer_check.evaluate(part_prob, max_ece=0.1, seed=1)
+    assert prob_fail["passed"] is False and "probabilities on all" in prob_fail["reason"]
+    ord_prob = [{"id": f"i{k}", "human": (k % 5) + 1, "scorer": (k % 5) + 1, "reason": None, "prob": 0.9} for k in range(10)]
+    with pytest.raises(SystemExit, match="--prob-field applies to categorical"):
+        scorer_check.evaluate(ord_prob, kind="ordinal", seed=1)
+
+    # 6. load_eval_scores decides log-wide graded mode consistently on partial-credit {0.0, 0.5, 1.0} logs
+    partial_log = {
+        "path": "partial.eval",
+        "scorers": ["rubric"],
+        "rows": [
+            {"id": "i0", "epoch": 1, "targets": ["1"], "target": "1", "reply": "", "error": None,
+             "scores": {"rubric": {"value": 0.0, "values": None, "raw": 0.0, "answer": "bad", "explanation": None, "reason": None}}},
+            {"id": "i1", "epoch": 1, "targets": ["1"], "target": "1", "reply": "", "error": None,
+             "scores": {"rubric": {"value": 0.5, "values": None, "raw": 0.5, "answer": "ok", "explanation": None, "reason": None}}},
+            {"id": "i2", "epoch": 1, "targets": ["1"], "target": "1", "reply": "", "error": None,
+             "scores": {"rubric": {"value": 1.0, "values": None, "raw": 1.0, "answer": "good", "explanation": None, "reason": None}}},
+        ],
+    }
+    loaded, _, _ = scorer_check.load_eval_scores(partial_log)
+    assert loaded == {"i0": (0.0, None), "i1": (0.5, None), "i2": (1.0, None)}
+
+

@@ -145,6 +145,35 @@ auto_save = {verdict = ["keep"], quality = [5]}  # save and move on without Ente
 - The page stays one screen: panes, questions, keys. Configuration adds to
   the file, not to the screen.
 
+## `modellab gold audit`
+
+Before spending GPU time training or evaluating on a gold set, run a fast pure-stdlib preflight
+audit:
+
+```sh
+modellab gold audit <gold set> [--against <other set> ...] [--split-field FIELD] \
+  [--label-field FIELD] [--json]
+```
+
+Fails closed (exit code `1`) if any structural, duplicate, leakage, or media-integrity defect is
+found, collecting every failure in one pass:
+
+- **Duplicate rows & malformed records:** catches malformed JSONL lines, duplicate item ids, and
+  exact duplicate canonical content hashes within a set.
+- **Split & cross-set leakage:** when items carry a split column (`split` auto-detected, or
+  `--split-field FIELD`) or when `--against <other set>` (repeatable, including frozen `@<id>`
+  versions) is passed, catches shared item ids, identical canonical content hashes, and identical
+  media SHA-256 bytes across splits or sets even under different filenames.
+- **Missing & corrupt media (streaming):** catches missing files, empty 0-byte files, frozen
+  `manifest.json` and `media/<sha>.<ext>` hash mismatches (and unfrozen `{"file": ...}` refs in a
+  frozen version), and truncated or invalid media headers (PNG IHDR/IDAT/IEND chunk walk, JPEG
+  segment-to-SOS + EOI check supporting Motion Photo / Gain Map trailers, WebP, GIF, BMP, WAV,
+  MP4/MOV atoms, MP3, FLAC, Ogg, PDF) via streaming SHA-256 without buffering large media files
+  or importing Pillow/OpenCV.
+- **Label-skew summary:** prints per-question (and optional `--label-field`) class counts,
+  normalized Shannon entropy, and majority/minority imbalance ratio, flagging single-class or
+  severe (`>= 90%` majority or `>= 10x` ratio) skew as warnings.
+
 ## `modellab look`
 
 ```sh

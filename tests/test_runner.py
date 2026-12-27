@@ -168,6 +168,7 @@ def test_stray_entries_in_runs_are_ignored(lab):
 def test_sigterm_to_the_supervisor_kills_its_job(lab):
     path = lab.run(sys.executable, "-c", "import time; time.sleep(60)")
     lab.wait(path, states=("running",))
+    wait_for(lambda: "job_pid" in runs.read_json(path / "status.json"))
     status = runs.read_json(path / "status.json")
     os.kill(status["supervisor_pid"], signal.SIGTERM)
     state, status = lab.wait(path)
@@ -178,6 +179,7 @@ def test_sigterm_to_the_supervisor_kills_its_job(lab):
 def test_a_job_without_the_hook_is_reported_unguarded_when_its_supervisor_dies(lab):
     path = lab.run(sys.executable, "-c", "import time; time.sleep(60)")
     lab.wait(path, states=("running",))
+    wait_for(lambda: "job_pid" in runs.read_json(path / "status.json"))
     status = runs.read_json(path / "status.json")
     os.kill(status["supervisor_pid"], signal.SIGKILL)
     try:

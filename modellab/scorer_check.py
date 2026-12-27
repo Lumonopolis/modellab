@@ -4,27 +4,45 @@ Compares a scorer's outputs (JSONL or Inspect AI .eval log) against human labels
 set's labels.jsonl or an item field) and renders a `disagreements/` sheet beside a random
 `sample/` via `modellab look`.
 
-Fails closed: when the scorer's paired 95% bootstrap interval over the best trivial constant
-scorer does not lie strictly above zero, the verdict marks the scorer failed (`passed: false`)
-so downstream scripts refuse to select training data from it.
+Catches aggregate triviality, per-class recall collapse, calibration drift (ECE/Brier),
+subgroup slice collapse (`--slice-by`), and pairwise A/B order-swap / position bias (`--swap`).
+Fails closed (`passed: false`, exit 1) so downstream scripts refuse to select training data
+from an unreliable scorer.
 
 Standard library only; visual sheets come from `look`.
 """
 
 import collections
 import datetime
+import hashlib
 import json
 import math
 import random
 from pathlib import Path
 
-from . import gold, report
+from . import gold, report, scorer_metrics
+from .scorer_metrics import (
+    balanced_accuracy,
+    calibration_metrics,
+    cohen_kappa,
+    kendall_tau_b,
+    krippendorff_alpha_interval,
+    krippendorff_alpha_nominal,
+    krippendorff_alpha_ordinal,
+    per_class_metrics,
+    spearman,
+    weighted_kappa,
+)
 
 RESAMPLES = report.RESAMPLES
 FEW = report.FEW
 MIN_CATEGORICAL_N = 8
 MIN_ORDINAL_N = 6
+MIN_CLASS_SUPPORT = 3
+DEFAULT_MAX_FLIP_RATE = 0.20
 FIELDS = ("human_label", "scorer_value", "scorer_disagreement", "scorer_reason")
+SWAP_FIELDS = ("swap_value", "order_flip")
+PROB_FIELD = "scorer_prob"
 SUPPORTED_QUESTION_KINDS = ("choice", "scale", "number")
 REASON_FIELDS = ("reason", "explanation", "eval_reply")
 
@@ -51,104 +69,17 @@ def _normal_category(value):
     return normed if normed or not raw else raw.lower()
 
 
-def _rank_average(values):
-    """1-based average ranks (midranks for ties)."""
-    n = len(values)
-    indexed = sorted(range(n), key=lambda idx: values[idx])
-    ranks = [0.0] * n
-    i = 0
-    while i < n:
-        j = i + 1
-        while j < n and values[indexed[j]] == values[indexed[i]]:
-            j += 1
-        avg = (i + 1 + j) / 2.0
-        for k in range(i, j):
-            ranks[indexed[k]] = avg
-        i = j
-    return ranks
-
-
-def _pearson(xs, ys):
-    n = len(xs)
-    if n < 2:
-        return 0.0
-    mx = sum(xs) / n
-    my = sum(ys) / n
-    num = sum((x - mx) * (y - my) for x, y in zip(xs, ys))
-    dx = math.sqrt(sum((x - mx) ** 2 for x in xs))
-    dy = math.sqrt(sum((y - my) ** 2 for y in ys))
-    if dx == 0.0 or dy == 0.0:
-        return 0.0
-    return max(-1.0, min(1.0, num / (dx * dy)))
-
-
-def spearman(xs, ys):
-    """Spearman rank correlation; 0.0 when either side is constant or fewer than 2 items."""
-    if len(xs) < 2:
-        return 0.0
-    return _pearson(_rank_average(xs), _rank_average(ys))
-
-
-def kendall_tau_b(xs, ys):
-    """Tie-adjusted Kendall's tau-b; 0.0 when either side is constant or fewer than 2 items."""
-    n = len(xs)
-    if n < 2:
-        return 0.0
-    concordant = discordant = ties_x = ties_y = 0
-    for i in range(n):
-        xi, yi = xs[i], ys[i]
-        for j in range(i + 1, n):
-            dx = xs[j] - xi
-            dy = ys[j] - yi
-            if dx == 0 and dy == 0:
-                continue
-            if dx == 0:
-                ties_x += 1
-            elif dy == 0:
-                ties_y += 1
-            elif (dx > 0 and dy > 0) or (dx < 0 and dy < 0):
-                concordant += 1
-            else:
-                discordant += 1
-    denom = math.sqrt((concordant + discordant + ties_x) * (concordant + discordant + ties_y))
-    if denom == 0.0:
-        return 0.0
-    return max(-1.0, min(1.0, (concordant - discordant) / denom))
-
-
-def cohen_kappa(humans, scorers):
-    """Cohen's kappa; 0.0 when expected agreement is 1.0 (degenerate single class)."""
-    n = len(humans)
-    if n == 0:
-        return 0.0
-    observed = sum(h == s for h, s in zip(humans, scorers)) / n
-    h_counts = collections.Counter(humans)
-    s_counts = collections.Counter(scorers)
-    expected = sum((h_counts[c] / n) * (s_counts[c] / n) for c in set(h_counts) | set(s_counts))
-    if expected >= 1.0:
-        return 0.0
-    return (observed - expected) / (1.0 - expected)
-
-
-def balanced_accuracy(humans, scorers):
-    """Macro recall across human classes present in `humans`."""
-    classes = sorted(set(humans))
-    if not classes:
-        return 0.0
-    recalls = []
-    for cls in classes:
-        total = sum(h == cls for h in humans)
-        hits = sum(h == cls and s == cls for h, s in zip(humans, scorers))
-        recalls.append(hits / total)
-    return sum(recalls) / len(recalls)
-
-
 def _median(values):
     ordered = sorted(values)
     mid = len(ordered) // 2
     if len(ordered) % 2:
         return ordered[mid]
     return (ordered[mid - 1] + ordered[mid]) / 2.0
+
+
+def _derived_seed(base_seed, *parts):
+    key = "|".join([str(base_seed), *(str(p) for p in parts)]).encode("utf-8")
+    return int.from_bytes(hashlib.sha256(key).digest()[:4], "big")
 
 
 def _validated_labels(path):
@@ -165,11 +96,7 @@ def _validated_labels(path):
 
 
 def load_human_labels(files, task, items, spec, *, labeller=None):
-    """Extract {item_id: value}, (source_desc, hinted_kind, events) from labels.jsonl or items.jsonl.
-
-    spec may be prefixed with 'labels:' or 'item:' to disambiguate when a question id matches an item field.
-    For per-pane questions in labels.jsonl, use 'question_id:pane_field' (or 'labels:question_id:pane_field').
-    """
+    """Extract {item_id: value}, (source_desc, hinted_kind, events) from labels.jsonl or items.jsonl."""
     files = Path(files)
     explicit = None
     target = spec
@@ -290,8 +217,17 @@ def load_human_labels(files, task, items, spec, *, labeller=None):
     return found, source_desc, hinted_kind, events
 
 
-def load_jsonl_scores(path, *, field=None, reason_field=None):
-    """Read scorer outputs from JSONL as ({item_id: (value, reason)}, source_desc, events)."""
+def load_jsonl_scores(path, *, field=None, reason_field=None, prob_field=None, ignore_fields=()):
+    """Read scorer outputs from JSONL as ({item_id: (value, reason)}, source_desc, events)
+    or with probabilities when `prob_field` is provided."""
+    found, probs, src, events = _read_jsonl_scores(
+        path, field=field, reason_field=reason_field, prob_field=prob_field, ignore_fields=ignore_fields)
+    if prob_field is not None:
+        return found, probs, src, events
+    return found, src, events
+
+
+def _read_jsonl_scores(path, *, field=None, reason_field=None, prob_field=None, ignore_fields=()):
     path = Path(path)
     if not path.is_file():
         raise SystemExit(f"Scorer outputs file not found: {path}")
@@ -314,13 +250,19 @@ def load_jsonl_scores(path, *, field=None, reason_field=None):
         raise SystemExit(f"{path} holds no rows")
 
     all_keys = {key for _, row in rows for key in row if key != "id"}
+    if prob_field is not None:
+        if prob_field == "id":
+            raise SystemExit("--prob-field cannot be 'id'")
+        if prob_field not in all_keys:
+            raise SystemExit(f"{path}: no row has probability field {prob_field!r} (found: {', '.join(sorted(all_keys)) or 'none'})")
     if field is None:
         if "score" in all_keys:
             field = "score"
         elif "answer" in all_keys:
             field = "answer"
         else:
-            non_reason = sorted(all_keys - set(REASON_FIELDS))
+            ignored = set(REASON_FIELDS) | set(ignore_fields) | ({prob_field} if prob_field else set())
+            non_reason = sorted(all_keys - ignored)
             if len(non_reason) == 1:
                 field = non_reason[0]
             else:
@@ -334,7 +276,7 @@ def load_jsonl_scores(path, *, field=None, reason_field=None):
     if reason_field is not None and reason_field not in all_keys:
         raise SystemExit(f"{path}: no row has reason field {reason_field!r} (found: {', '.join(sorted(all_keys)) or 'none'})")
 
-    found, seen, events = {}, set(), []
+    found, probs, seen, events = {}, {}, set(), []
     for line_no, row in rows:
         raw_id = row["id"]
         if not isinstance(raw_id, (str, int)) or isinstance(raw_id, bool) or not str(raw_id):
@@ -352,17 +294,22 @@ def load_jsonl_scores(path, *, field=None, reason_field=None):
             continue
         if isinstance(value, float) and not math.isfinite(value):
             raise SystemExit(f"{path}:{line_no}: item {item_id!r} has an infinite scorer value")
+        if prob_field is not None and row.get(prob_field) is not None:
+            p = row[prob_field]
+            if not _finite_number(p) or not (0.0 <= float(p) <= 1.0):
+                raise SystemExit(f"{path}:{line_no}: item {item_id!r} has invalid probability {p!r} in {prob_field!r} (must be in [0, 1])")
+            probs[item_id] = float(p)
         reason = None
         if reason_field:
             raw_reason = row.get(reason_field)
             reason = None if raw_reason is None else str(raw_reason)
         else:
             for candidate in REASON_FIELDS:
-                if candidate != field and row.get(candidate) is not None:
+                if candidate != field and candidate != prob_field and row.get(candidate) is not None:
                     reason = str(row[candidate])
                     break
         found[item_id] = (value, reason)
-    return found, f"{path.name}:{field}", events
+    return found, probs, f"{path.name}:{field}", events
 
 
 def load_eval_scores(log, *, scorer=None, use="auto", hinted_kind=None):
@@ -423,14 +370,19 @@ def load_eval_scores(log, *, scorer=None, use="auto", hinted_kind=None):
     if not grouped:
         raise SystemExit(f"No item of {log.get('path', 'log')} has a usable score for {chosen!r}")
 
+    # Decide log-wide graded mode once under auto/unhinted so partial-credit logs stay consistent across items
+    all_nums = [r[1] for runs in grouped.values() for r in runs]
+    log_is_graded = all(v is not None for v in all_nums) and any(v not in (0.0, 1.0) for v in all_nums)
+
     found = {}
     for item_id, runs in grouped.items():
         runs.sort(key=lambda r: r[0])
         explanation = next((r[4] for r in runs if r[4]), None)
         if use == "score" or (use == "auto" and hinted_kind == "ordinal"):
+            bad_run = next((r for r in runs if r[1] is None), None)
+            if bad_run is not None:
+                raise SystemExit(f"{chosen!r} gives item {item_id} a non-numeric score {bad_run[2]!r}")
             nums = [r[1] for r in runs]
-            if any(v is None for v in nums):
-                raise SystemExit(f"{chosen!r} gives item {item_id} a non-numeric score {runs[0][2]!r}")
             found[item_id] = (sum(nums) / len(nums), explanation)
             continue
 
@@ -458,13 +410,14 @@ def load_eval_scores(log, *, scorer=None, use="auto", hinted_kind=None):
                 found[item_id] = (top_val, explanation)
             continue
 
-        # use == "auto" and hinted_kind is None
-        nums = [r[1] for r in runs]
-        is_graded = all(v is not None for v in nums) and any(v not in (0.0, 1.0) for v in nums)
-        if is_graded:
+        if log_is_graded:
+            nums = [r[1] for r in runs]
             found[item_id] = (sum(nums) / len(nums), explanation)
         else:
             vals = [_pick_categorical(r) for r in runs]
+            if any(v is None for v in vals):
+                events.append({"id": item_id, "status": "missing_scorer"})
+                continue
             if len(vals) == 1:
                 found[item_id] = (vals[0], explanation)
             else:
@@ -496,27 +449,80 @@ def infer_kind(pairs, requested="auto", hinted_kind=None):
     return "categorical"
 
 
-def evaluate(matched, *, kind="auto", hinted_kind=None, seed=1):
-    """Score agreement between human labels and scorer outputs, with paired 95% bootstrap CI.
+def evaluate(matched, *, kind="auto", hinted_kind=None, seed=1,
+             min_class_recall=None, max_ece=None,
+             slices_spec=None, items_by_id=None,
+             swap_scores=None, swap_mode="auto", max_flip_rate=DEFAULT_MAX_FLIP_RATE):
+    """Score agreement between human labels and scorer outputs, with paired 95% bootstrap CI,
+    per-class recall collapse, calibration, stratified subgroup slices, and pairwise swap bias.
 
-    matched: list of {"id", "human", "scorer", "reason"}.
+    matched: list of {"id", "human", "scorer", "reason", optional "prob"}.
     Returns (evaluated_items, summary_dict).
     """
     if not matched:
         raise SystemExit("No items have both a human label and a scorer value")
+    if min_class_recall is not None and not (0.0 < min_class_recall <= 1.0):
+        raise SystemExit("--min-class-recall must be in (0.0, 1.0] (omit to use default zero-recall collapse check)")
+    if max_ece is not None and not (0.0 <= max_ece <= 1.0):
+        raise SystemExit("--max-ece must be between 0.0 and 1.0")
+    if not (0.0 <= max_flip_rate <= 1.0):
+        raise SystemExit("--max-flip-rate must be between 0.0 and 1.0")
+
     resolved_kind = infer_kind([(m["human"], m["scorer"]) for m in matched], requested=kind, hinted_kind=hinted_kind)
     if resolved_kind == "ordinal":
-        return _evaluate_ordinal(matched, seed)
-    return _evaluate_categorical(matched, seed)
+        if any(m.get("prob") is not None for m in matched):
+            raise SystemExit("--prob-field applies to categorical scorers; in ordinal mode calibration is computed directly when scores lie in [0, 1]")
+        items, summary = _evaluate_ordinal(matched, seed, max_ece=max_ece)
+    else:
+        items, summary = _evaluate_categorical(matched, seed, min_class_recall=min_class_recall, max_ece=max_ece)
+
+    extra_failures = []
+
+    if slices_spec:
+        if items_by_id is None:
+            raise SystemExit("items_by_id is required when slices_spec is given")
+        slice_results, slice_failures = _evaluate_slices(
+            matched, items_by_id, list(dict.fromkeys(slices_spec)), resolved_kind, seed,
+            min_class_recall=min_class_recall, max_ece=max_ece,
+        )
+        summary["slices"] = slice_results
+        extra_failures.extend(slice_failures)
+
+    if swap_scores is not None:
+        if resolved_kind != "categorical":
+            raise SystemExit("--swap applies to categorical / pairwise A/B judges, not ordinal scorers")
+        swap_summary, swap_failures, swap_by_id = _evaluate_swap(
+            matched, swap_scores, seed, swap_mode=swap_mode, max_flip_rate=max_flip_rate,
+            min_class_recall=min_class_recall,
+        )
+        summary["swap"] = swap_summary
+        extra_failures.extend(swap_failures)
+        for item in items:
+            sw = swap_by_id.get(item["id"])
+            if sw is not None:
+                item["swap_value"] = sw["swap_raw"]
+                item["order_flip"] = sw["flipped"]
+                if sw["flipped"]:
+                    item["disagreement"] = max(item["disagreement"], 1.0)
+        summary["disagreements"] = sum(item["disagreement"] > 0 for item in items)
+
+    if extra_failures:
+        summary["failure_reasons"] = ([summary["reason"]] if not summary["passed"] else []) + extra_failures
+        summary["passed"] = False
+        summary["reason"] = "; ".join(summary["failure_reasons"])
+
+    return items, summary
 
 
-def _evaluate_categorical(matched, seed):
+def _evaluate_categorical(matched, seed, *, min_class_recall=None, max_ece=None):
     n = len(matched)
     humans = [_normal_category(m["human"]) for m in matched]
     scorers = [_normal_category(m["scorer"]) for m in matched]
     agreement = sum(h == s for h, s in zip(humans, scorers)) / n
     bal_acc = balanced_accuracy(humans, scorers)
     kappa = cohen_kappa(humans, scorers)
+    k_alpha = krippendorff_alpha_nominal(humans, scorers)
+    per_cls, macro_f1 = per_class_metrics(humans, scorers)
 
     human_counts = collections.Counter(humans)
     scorer_counts = collections.Counter(scorers)
@@ -547,56 +553,104 @@ def _evaluate_categorical(matched, seed):
     diff_intervals = [report._interval(gap) for gap in gaps.values()]
     difference = min(diff_intervals)
 
+    # Confidence calibration if probabilities were supplied
+    prob_pairs = [(1.0 if h == s else 0.0, m["prob"])
+                  for m, h, s in zip(matched, humans, scorers) if m.get("prob") is not None]
+    calibration = None
+    if prob_pairs:
+        calibration = calibration_metrics([y for y, _ in prob_pairs], [p for _, p in prob_pairs])
+
+    # Per-class recall collapse check
+    collapsed = []
+    for cls, stats in per_cls.items():
+        if stats["support"] < MIN_CLASS_SUPPORT:
+            continue
+        if min_class_recall is None:
+            if stats["recall"] <= 0.0:
+                collapsed.append(cls)
+        elif stats["recall"] < min_class_recall:
+            collapsed.append(cls)
+
+    better_than_trivial = (
+        len(human_counts) >= 2
+        and n >= MIN_CATEGORICAL_N
+        and all(low > 0 for low, _ in diff_intervals)
+        and kappa_ci[0] > 0
+    )
+
+    reasons = []
     if len(human_counts) < 2:
-        passed = False
-        reason = "human labels have only one class; cannot distinguish a scorer from a constant"
+        reasons.append("human labels have only one class; cannot distinguish a scorer from a constant")
     elif n < MIN_CATEGORICAL_N:
-        passed = False
-        reason = f"fewer than {MIN_CATEGORICAL_N} items; cannot establish agreement above trivial"
-    elif all(low > 0 for low, _ in diff_intervals) and kappa_ci[0] > 0:
-        passed = True
-        reason = "better than trivial: paired 95% interval over the best constant scorer and Cohen's kappa both lie above zero"
-    else:
-        passed = False
-        reason = ("no better than trivial: paired 95% interval against the best constant scorer "
-                  "(or Cohen's kappa) does not lie above zero")
+        reasons.append(f"fewer than {MIN_CATEGORICAL_N} items; cannot establish agreement above trivial")
+    elif not better_than_trivial:
+        reasons.append("no better than trivial: paired 95% interval against the best constant scorer "
+                       "(or Cohen's kappa) does not lie above zero")
+
+    if collapsed:
+        detail = ", ".join(f"{cls!r} ({per_cls[cls]['tp']}/{per_cls[cls]['support']} = {per_cls[cls]['recall']:.2f})"
+                           for cls in collapsed)
+        floor = "0.00" if min_class_recall is None else f"{min_class_recall:.2f}"
+        reasons.append(f"per-class recall collapse (below {floor}): {detail}")
+
+    if max_ece is not None:
+        if calibration is None:
+            reasons.append("--max-ece requested but no scorer probabilities were provided")
+        elif calibration["n"] < n:
+            reasons.append(f"--max-ece requires probabilities on all {n} matched items (got {calibration['n']})")
+        elif calibration["ece"] > max_ece:
+            reasons.append(f"calibration ECE {calibration['ece']:.3f} exceeds --max-ece {max_ece:.3f}")
+
+    passed = len(reasons) == 0
+    reason = ("better than trivial: paired 95% interval over the best constant scorer and Cohen's kappa both lie above zero"
+              if passed else "; ".join(reasons))
 
     items = []
     for entry, h, s in zip(matched, humans, scorers):
-        items.append({
+        row = {
             "id": entry["id"],
             "human": h,
             "scorer": s,
             "disagreement": 0.0 if h == s else 1.0,
             "reason": entry.get("reason"),
-        })
+        }
+        if entry.get("prob") is not None:
+            row["prob"] = entry["prob"]
+        items.append(row)
     disagreements = sum(item["disagreement"] > 0 for item in items)
+    metrics = {
+        "agreement": agreement,
+        "agreement_interval": acc_ci,
+        "balanced_accuracy": bal_acc,
+        "balanced_accuracy_interval": bal_ci,
+        "macro_f1": macro_f1,
+        "cohen_kappa": kappa,
+        "cohen_kappa_interval": kappa_ci,
+        "krippendorff_alpha": k_alpha,
+        "baselines": baselines,
+        "difference_vs_trivial": difference,
+    }
+    if calibration is not None:
+        metrics["calibration"] = calibration
     summary = {
         "passed": passed,
-        "better_than_trivial": passed,
+        "better_than_trivial": better_than_trivial,
         "kind": "categorical",
         "n": n,
         "disagreements": disagreements,
         "seed": seed,
         "reason": reason,
-        "metrics": {
-            "agreement": agreement,
-            "agreement_interval": acc_ci,
-            "balanced_accuracy": bal_acc,
-            "balanced_accuracy_interval": bal_ci,
-            "cohen_kappa": kappa,
-            "cohen_kappa_interval": kappa_ci,
-            "baselines": baselines,
-            "difference_vs_trivial": difference,
-        },
+        "metrics": metrics,
         "human_counts": dict(human_counts),
         "scorer_counts": dict(scorer_counts),
         "confusion": confusion,
+        "per_class": per_cls,
+        "collapsed_classes": collapsed,
     }
     return items, summary
 
 
-def _evaluate_ordinal(matched, seed):
+def _evaluate_ordinal(matched, seed, *, max_ece=None):
     for entry in matched:
         if not _finite_number(entry["human"]):
             raise SystemExit(f"item {entry['id']}: human label {entry['human']!r} is not a finite number for ordinal check")
@@ -608,11 +662,19 @@ def _evaluate_ordinal(matched, seed):
     scorers = [float(m["scorer"]) for m in matched]
     rho = spearman(humans, scorers)
     tau = kendall_tau_b(humans, scorers)
+    w_kappa = weighted_kappa(humans, scorers)
+    k_alpha_ord = krippendorff_alpha_ordinal(humans, scorers)
+    k_alpha_int = krippendorff_alpha_interval(humans, scorers)
     mae = sum(abs(h - s) / n for h, s in zip(humans, scorers))
     med = _median(humans)
     median_mae = sum(abs(h - med) / n for h in humans)
     if not (math.isfinite(mae) and math.isfinite(median_mae)):
         raise SystemExit("Ordinal values overflow finite arithmetic when computing MAE")
+
+    # Automatic calibration when human and scorer values are both on [0, 1] (probabilistic / normalized)
+    calibration = None
+    if all(0.0 <= h <= 1.0 for h in humans) and all(0.0 <= s <= 1.0 for s in scorers):
+        calibration = calibration_metrics(humans, scorers)
 
     rng = random.Random(seed)
     rho_draws = []
@@ -623,24 +685,35 @@ def _evaluate_ordinal(matched, seed):
 
     human_constant = len(set(humans)) < 2
     scorer_constant = len(set(scorers)) < 2
-    if human_constant:
-        passed = False
-        reason = "human labels are constant; cannot distinguish a scorer from a trivial constant"
-    elif scorer_constant:
-        passed = False
-        reason = "no better than trivial: scorer outputs are constant"
-    elif n < MIN_ORDINAL_N:
-        passed = False
-        reason = f"fewer than {MIN_ORDINAL_N} items; cannot establish rank agreement above trivial"
-    elif rho_ci[0] > 0 and tau > 0:
-        passed = True
-        reason = "better than trivial: paired 95% interval of Spearman rho lies above zero (constant scorer = 0)"
-    else:
-        passed = False
-        reason = "no better than trivial: 95% interval of Spearman rho against a constant scorer does not lie above zero"
+    better_than_trivial = (
+        not human_constant and not scorer_constant and n >= MIN_ORDINAL_N and rho_ci[0] > 0 and tau > 0
+    )
 
-    h_ranks = _rank_average(humans)
-    s_ranks = _rank_average(scorers)
+    reasons = []
+    if human_constant:
+        reasons.append("human labels are constant; cannot distinguish a scorer from a trivial constant")
+    elif scorer_constant:
+        reasons.append("no better than trivial: scorer outputs are constant")
+    elif n < MIN_ORDINAL_N:
+        reasons.append(f"fewer than {MIN_ORDINAL_N} items; cannot establish rank agreement above trivial")
+    elif not better_than_trivial:
+        if rho_ci[0] > 0 and tau <= 0:
+            reasons.append(f"no better than trivial: Kendall tau-b ({tau:.3f}) does not lie above zero")
+        else:
+            reasons.append("no better than trivial: 95% interval of Spearman rho against a constant scorer does not lie above zero")
+
+    if max_ece is not None:
+        if calibration is None:
+            reasons.append("--max-ece requires human and scorer values in [0, 1]")
+        elif calibration["ece"] > max_ece:
+            reasons.append(f"calibration ECE {calibration['ece']:.3f} exceeds --max-ece {max_ece:.3f}")
+
+    passed = len(reasons) == 0
+    reason = ("better than trivial: paired 95% interval of Spearman rho lies above zero (constant scorer = 0)"
+              if passed else "; ".join(reasons))
+
+    h_ranks = scorer_metrics.rank_average(humans)
+    s_ranks = scorer_metrics.rank_average(scorers)
     span = max(n - 1, 1)
     items = []
     disagreements = 0
@@ -655,24 +728,291 @@ def _evaluate_ordinal(matched, seed):
             "disagreement": round(raw_gap, 6),
             "reason": entry.get("reason"),
         })
+    metrics = {
+        "spearman": rho,
+        "spearman_interval": rho_ci,
+        "kendall_tau_b": tau,
+        "weighted_kappa": w_kappa,
+        "krippendorff_alpha": k_alpha_ord,
+        "krippendorff_alpha_interval": k_alpha_int,
+        "mae": mae,
+        "median_baseline_mae": median_mae,
+        "trivial_spearman": 0.0,
+    }
+    if calibration is not None:
+        metrics["calibration"] = calibration
     summary = {
         "passed": passed,
-        "better_than_trivial": passed,
+        "better_than_trivial": better_than_trivial,
         "kind": "ordinal",
         "n": n,
         "disagreements": disagreements,
         "seed": seed,
         "reason": reason,
-        "metrics": {
-            "spearman": rho,
-            "spearman_interval": rho_ci,
-            "kendall_tau_b": tau,
-            "mae": mae,
-            "median_baseline_mae": median_mae,
-            "trivial_spearman": 0.0,
-        },
+        "metrics": metrics,
     }
     return items, summary
+
+
+def _evaluate_slices(matched, items_by_id, slice_fields, resolved_kind, seed, *, min_class_recall=None, max_ece=None):
+    results = {}
+    failures = []
+    min_n = MIN_CATEGORICAL_N if resolved_kind == "categorical" else MIN_ORDINAL_N
+
+    for field in slice_fields:
+        has_any = any(field in items_by_id.get(m["id"], {}) and items_by_id[m["id"]][field] is not None for m in matched)
+        if not has_any:
+            sample_keys = sorted({k for m in matched for k in items_by_id.get(m["id"], {}) if k != "id"})
+            raise SystemExit(f"--slice-by {field!r}: no matched item has field {field!r} "
+                             f"(available: {', '.join(sample_keys[:12]) or 'none'})")
+
+        groups = collections.defaultdict(list)
+        for entry in matched:
+            raw_val = items_by_id.get(entry["id"], {}).get(field)
+            key = "<missing>" if raw_val is None else str(raw_val)
+            groups[key].append(entry)
+
+        field_report = {}
+        testable_slices = 0
+        for val in sorted(groups):
+            sub = groups[val]
+            sub_seed = _derived_seed(seed, field, val)
+            if resolved_kind == "ordinal":
+                _, sub_sum = _evaluate_ordinal(sub, sub_seed, max_ece=max_ece)
+                single_class = len({float(m["human"]) for m in sub}) < 2
+            else:
+                _, sub_sum = _evaluate_categorical(sub, sub_seed, min_class_recall=min_class_recall, max_ece=max_ece)
+                single_class = len(sub_sum["human_counts"]) < 2
+
+            if len(sub) < min_n:
+                status = "insufficient"
+                note = f"only {len(sub)} items (need {min_n} to gate)"
+            elif single_class:
+                testable_slices += 1
+                sub_reasons = []
+                if resolved_kind == "categorical":
+                    recall_floor = max(0.5, min_class_recall) if min_class_recall is not None else 0.5
+                    if sub_sum["metrics"]["agreement"] < recall_floor:
+                        sub_reasons.append(
+                            f"collapsed on single-class slice ({sub_sum['metrics']['agreement']:.2f} < {recall_floor:.2f})"
+                        )
+                if max_ece is not None:
+                    cal = sub_sum["metrics"].get("calibration")
+                    if cal is None:
+                        sub_reasons.append("--max-ece requested without probabilities")
+                    elif cal["n"] < len(sub):
+                        sub_reasons.append(f"missing probabilities ({cal['n']}/{len(sub)})")
+                    elif cal["ece"] > max_ece:
+                        sub_reasons.append(f"calibration ECE {cal['ece']:.3f} exceeds --max-ece {max_ece:.3f}")
+                if sub_reasons:
+                    status = "fail"
+                    note = "; ".join(sub_reasons)
+                    failures.append(f"subgroup slice {field}={val} failed: {note}")
+                else:
+                    status = "single_class"
+                    note = "single human class in slice; cannot separate from constant"
+            elif sub_sum["passed"]:
+                testable_slices += 1
+                status = "pass"
+                note = sub_sum["reason"]
+            else:
+                testable_slices += 1
+                status = "fail"
+                note = sub_sum["reason"]
+                failures.append(f"subgroup slice {field}={val} failed (n={len(sub)}): {note}")
+
+            compact_metrics = (
+                {
+                    "agreement": sub_sum["metrics"]["agreement"],
+                    "balanced_accuracy": sub_sum["metrics"]["balanced_accuracy"],
+                    "cohen_kappa": sub_sum["metrics"]["cohen_kappa"],
+                    "cohen_kappa_interval": sub_sum["metrics"]["cohen_kappa_interval"],
+                    "krippendorff_alpha": sub_sum["metrics"]["krippendorff_alpha"],
+                    "difference_vs_trivial": sub_sum["metrics"]["difference_vs_trivial"],
+                }
+                if resolved_kind == "categorical"
+                else {
+                    "spearman": sub_sum["metrics"]["spearman"],
+                    "spearman_interval": sub_sum["metrics"]["spearman_interval"],
+                    "kendall_tau_b": sub_sum["metrics"]["kendall_tau_b"],
+                    "weighted_kappa": sub_sum["metrics"]["weighted_kappa"],
+                }
+            )
+            if "calibration" in sub_sum["metrics"]:
+                compact_metrics["calibration"] = {
+                    "n": sub_sum["metrics"]["calibration"]["n"],
+                    "ece": sub_sum["metrics"]["calibration"]["ece"],
+                    "brier": sub_sum["metrics"]["calibration"]["brier"],
+                }
+            entry_report = {
+                "n": len(sub),
+                "disagreements": sub_sum["disagreements"],
+                "status": status,
+                "passed": status != "fail",
+                "reason": note,
+                "metrics": compact_metrics,
+            }
+            if resolved_kind == "categorical" and sub_sum.get("collapsed_classes"):
+                entry_report["collapsed_classes"] = sub_sum["collapsed_classes"]
+            field_report[val] = entry_report
+        if testable_slices == 0:
+            failures.append(f"subgroup slice {field}: no slice has at least {min_n} items to test")
+        results[field] = field_report
+    return results, failures
+
+
+def _evaluate_swap(matched, swap_scores, seed, *, swap_mode="auto", max_flip_rate=DEFAULT_MAX_FLIP_RATE, min_class_recall=None):
+    paired = []
+    missing_swap = 0
+    for entry in matched:
+        item_id = entry["id"]
+        if item_id not in swap_scores:
+            missing_swap += 1
+            continue
+        swap_val, _ = swap_scores[item_id]
+        paired.append((entry, _normal_category(entry["human"]), _normal_category(entry["scorer"]), _normal_category(swap_val)))
+
+    if not paired:
+        raise SystemExit("--swap source shares no scored items with the primary scorer outputs")
+
+    all_scorer_labels = [fwd for _, _, fwd, _ in paired] + [swp for _, _, _, swp in paired]
+    all_human_labels = [h for _, h, _, _ in paired]
+    human_pair = scorer_metrics.detect_position_pair(all_human_labels)
+    scorer_pair = scorer_metrics.detect_position_pair(all_scorer_labels)
+    overlap_pair = scorer_metrics.overlapping_position_pair(all_scorer_labels)
+
+    unexpected_tokens = []
+    if swap_mode == "position":
+        pair = scorer_pair or human_pair or overlap_pair
+        if pair is None:
+            raise SystemExit(f"--swap-mode position expects position labels such as A/B, 1/2, left/right, or first/second "
+                             f"(found: {sorted(set(all_scorer_labels))[:8]})")
+        resolved_mode = "position"
+        allowed = set(pair) | scorer_metrics.TIE_LABELS
+        unexpected_tokens = sorted({tok for tok in all_scorer_labels if tok not in allowed})
+    elif swap_mode == "canonical":
+        resolved_mode, pair = "canonical", None
+    else:
+        if scorer_pair is not None:
+            resolved_mode, pair = "position", scorer_pair
+        elif human_pair is not None:
+            resolved_mode, pair = "position", human_pair
+            allowed = set(pair) | scorer_metrics.TIE_LABELS
+            unexpected_tokens = sorted({tok for tok in all_scorer_labels if tok not in allowed})
+        elif overlap_pair is not None:
+            resolved_mode, pair = "position", overlap_pair
+            allowed = set(pair) | scorer_metrics.TIE_LABELS
+            unexpected_tokens = sorted({tok for tok in all_scorer_labels if tok not in allowed})
+        else:
+            resolved_mode, pair = "canonical", None
+
+    n = len(paired)
+    humans = all_human_labels
+    fwds = [f for _, _, f, _ in paired]
+    swps_raw = [s for _, _, _, s in paired]
+    swps_canon = [scorer_metrics.unswap_label(s, pair) for s in swps_raw]
+
+    flips = [1.0 if f != sc else 0.0 for f, sc in zip(fwds, swps_canon)]
+    fwd_hits = [1.0 if f == h else 0.0 for h, f in zip(humans, fwds)]
+    swp_hits = [1.0 if sc == h else 0.0 for h, sc in zip(humans, swps_canon)]
+    both_hits = [1.0 if (f == h and sc == h) else 0.0 for h, f, sc in zip(humans, fwds, swps_canon)]
+
+    flip_rate = sum(flips) / n
+    fwd_acc = sum(fwd_hits) / n
+    swp_acc = sum(swp_hits) / n
+    consistent_acc = sum(both_hits) / n
+    acc_shift = fwd_acc - swp_acc
+
+    bias_items = None
+    pos_bias = None
+    pos_bias_p = None
+    first_pick_rate = None
+    second_pick_rate = None
+    if pair is not None:
+        first_tok, second_tok = pair
+        bias_items = [
+            0.5 * ((f == first_tok) + (s == first_tok)) - 0.5 * ((f == second_tok) + (s == second_tok))
+            for f, s in zip(fwds, swps_raw)
+        ]
+        pos_bias = sum(bias_items) / n
+        pos_count = sum(b > 0 for b in bias_items)
+        neg_count = sum(b < 0 for b in bias_items)
+        pos_bias_p = scorer_metrics.two_sided_sign_test_p(pos_count, neg_count)
+        first_pick_rate = sum((f == first_tok) + (s == first_tok) for f, s in zip(fwds, swps_raw)) / (2 * n)
+        second_pick_rate = sum((f == second_tok) + (s == second_tok) for f, s in zip(fwds, swps_raw)) / (2 * n)
+
+    rng = random.Random(_derived_seed(seed, "swap"))
+    flip_draws, shift_draws, cons_draws, bias_draws = [], [], [], []
+    for _ in range(RESAMPLES):
+        draw = [rng.randrange(n) for _ in range(n)]
+        flip_draws.append(sum(flips[i] for i in draw) / n)
+        shift_draws.append(sum(fwd_hits[i] - swp_hits[i] for i in draw) / n)
+        cons_draws.append(sum(both_hits[i] for i in draw) / n)
+        if bias_items is not None:
+            bias_draws.append(sum(bias_items[i] for i in draw) / n)
+
+    flip_ci = report._interval(flip_draws)
+    shift_ci = report._interval(shift_draws)
+    cons_ci = report._interval(cons_draws)
+    bias_ci = report._interval(bias_draws) if bias_items is not None else None
+
+    swapped_matched = [{"id": entry["id"], "human": h, "scorer": sc, "reason": None}
+                       for (entry, h, _, _), sc in zip(paired, swps_canon)]
+    _, swapped_eval = _evaluate_categorical(swapped_matched, _derived_seed(seed, "swap_eval"),
+                                            min_class_recall=min_class_recall)
+
+    failures = []
+    if unexpected_tokens:
+        failures.append(f"unexpected non-position scorer outputs in pairwise swap mode: {unexpected_tokens[:6]}")
+    if missing_swap > 0:
+        failures.append(f"order-swap coverage incomplete: {missing_swap} of {len(matched)} matched items missing from --swap")
+    if n < MIN_CATEGORICAL_N:
+        failures.append(f"order-swap check has only {n} paired items (need at least {MIN_CATEGORICAL_N})")
+    else:
+        if bias_ci is not None and (bias_ci[0] > 0.0 or bias_ci[1] < 0.0) and pos_bias_p < 0.05:
+            side = pair[0] if pos_bias > 0 else pair[1]
+            failures.append(
+                f"position bias detected toward slot {side!r}: signed bias {pos_bias:+.3f} "
+                f"(95% CI {bias_ci[0]:+.3f} to {bias_ci[1]:+.3f}, sign-test p={pos_bias_p:.4f})"
+            )
+        if flip_rate > max_flip_rate:
+            failures.append(
+                f"order-swap flip rate {flip_rate:.3f} (95% CI {flip_ci[0]:.3f} to {flip_ci[1]:.3f}) "
+                f"exceeds limit {max_flip_rate:.3f}"
+            )
+        if not swapped_eval["passed"]:
+            failures.append(f"swapped-order evaluation failed: {swapped_eval['reason']}")
+
+    by_id = {
+        entry["id"]: {"swap_raw": s_raw, "swap_canon": s_can, "flipped": bool(fl)}
+        for (entry, _, _, _), s_raw, s_can, fl in zip(paired, swps_raw, swps_canon, flips)
+    }
+    swap_summary = {
+        "passed": len(failures) == 0,
+        "mode": resolved_mode,
+        "position_pair": list(pair) if pair else None,
+        "n_paired": n,
+        "missing_swap": missing_swap,
+        "flips": int(sum(flips)),
+        "flip_rate": flip_rate,
+        "flip_rate_interval": flip_ci,
+        "max_flip_rate": max_flip_rate,
+        "forward_agreement": fwd_acc,
+        "swapped_agreement": swp_acc,
+        "accuracy_shift": acc_shift,
+        "accuracy_shift_interval": shift_ci,
+        "consistent_agreement": consistent_acc,
+        "consistent_agreement_interval": cons_ci,
+        "position_bias": pos_bias,
+        "position_bias_interval": bias_ci,
+        "position_bias_p": pos_bias_p,
+        "first_position_rate": first_pick_rate,
+        "second_position_rate": second_pick_rate,
+        "swapped_passed": swapped_eval["passed"],
+        "swapped_cohen_kappa": swapped_eval["metrics"]["cohen_kappa"],
+        "reasons": failures,
+    }
+    return swap_summary, failures, by_id
 
 
 def outputs(path, items):
@@ -688,6 +1028,11 @@ def outputs(path, items):
         }
         if item.get("reason") is not None:
             row["scorer_reason"] = item["reason"]
+        if item.get("prob") is not None:
+            row[PROB_FIELD] = item["prob"]
+        if "swap_value" in item:
+            row["swap_value"] = item["swap_value"]
+            row["order_flip"] = item["order_flip"]
         lines.append(json.dumps(row, ensure_ascii=False, allow_nan=False) + "\n")
     path.write_text("".join(lines))
     return path
@@ -712,15 +1057,19 @@ def write(folder, meta, summary, events, sheets):
         "sheets": {name: f"{name}/sheets.md" for name, _, _ in norm_sheets},
         "events": events,
     }
-    if "confusion" in summary:
-        verdict_data["human_counts"] = summary["human_counts"]
-        verdict_data["scorer_counts"] = summary["scorer_counts"]
-        verdict_data["confusion"] = summary["confusion"]
+    for key in ("human_counts", "scorer_counts", "confusion", "per_class", "collapsed_classes", "slices", "swap"):
+        if key in summary:
+            verdict_data[key] = summary[key]
     (folder / "verdict.json").write_text(json.dumps(verdict_data, indent=2, ensure_ascii=False, allow_nan=False) + "\n")
 
     fmt = lambda v: f"{v:.3f}"
-    verdict_line = ("**PASS — better than trivial**" if summary["passed"]
-                    else "**SCORER FAILED — no better than trivial**: do not let this scorer select training data")
+    if summary["passed"]:
+        verdict_line = "**PASS — better than trivial**"
+    elif not summary["better_than_trivial"]:
+        verdict_line = "**SCORER FAILED — no better than trivial**: do not let this scorer select training data"
+    else:
+        verdict_line = "**SCORER FAILED — diagnostic gate failed**: do not let this scorer select training data"
+
     lines = [
         f"# Scorer check: {meta['scorer_source']} vs {meta['human_source']}",
         "",
@@ -742,6 +1091,7 @@ def write(folder, meta, summary, events, sheets):
         lines.append("- No sheets rendered.")
     if summary["disagreements"] == 0:
         lines.append("- No disagreements found between human labels and scorer outputs.")
+
     lines += ["", "## Numbers", ""]
     metrics = summary["metrics"]
     if summary["kind"] == "categorical":
@@ -752,22 +1102,87 @@ def write(folder, meta, summary, events, sheets):
         lines += [
             f"- Exact agreement: {fmt(metrics['agreement'])} (95% interval {fmt(low)} to {fmt(high)}, "
             f"{summary['n']} items, bootstrap seed {summary['seed']})",
-            f"- Balanced accuracy: {fmt(metrics['balanced_accuracy'])} (95% interval {fmt(b_low)} to {fmt(b_high)})",
-            f"- Cohen's kappa: {fmt(metrics['cohen_kappa'])} (95% interval {fmt(k_low)} to {fmt(k_high)})",
+            f"- Balanced accuracy: {fmt(metrics['balanced_accuracy'])} (95% interval {fmt(b_low)} to {fmt(b_high)}); "
+            f"macro F1: {fmt(metrics['macro_f1'])}",
+            f"- Cohen's kappa: {fmt(metrics['cohen_kappa'])} (95% interval {fmt(k_low)} to {fmt(k_high)}); "
+            f"Krippendorff's alpha (nominal): {fmt(metrics['krippendorff_alpha'])}",
             "- Trivial constant-scorer accuracy: "
             + ", ".join(f'"{k}" {fmt(v)}' for k, v in metrics["baselines"].items()),
             f"- Against best constant scorer: paired 95% interval {d_low:+.3f} to {d_high:+.3f}",
             f"- Human labels: {report._counts(summary['human_counts'])}",
             f"- Scorer outputs: {report._counts(summary['scorer_counts'])}",
         ]
+        if summary.get("per_class"):
+            lines += ["", "### Per-class recall and confusion", "",
+                      "| Class | Support | Predicted | Recall | Precision | F1 |",
+                      "|---|---:|---:|---:|---:|---:|"]
+            for cls, stats in summary["per_class"].items():
+                flag = " (collapsed)" if cls in summary.get("collapsed_classes", []) else ""
+                lines.append(
+                    f"| `{cls}`{flag} | {stats['support']} | {stats['predicted']} | "
+                    f"{fmt(stats['recall'])} | {fmt(stats['precision'])} | {fmt(stats['f1'])} |"
+                )
     else:
         r_low, r_high = metrics["spearman_interval"]
         lines += [
             f"- Spearman rho: {fmt(metrics['spearman'])} (95% interval {fmt(r_low)} to {fmt(r_high)}, "
             f"{summary['n']} items, bootstrap seed {summary['seed']}; constant scorer = 0.000)",
             f"- Kendall tau-b: {fmt(metrics['kendall_tau_b'])}",
+            f"- Quadratic weighted kappa: {fmt(metrics['weighted_kappa'])}; "
+            f"Krippendorff's alpha (ordinal): {fmt(metrics['krippendorff_alpha'])}, "
+            f"(interval): {fmt(metrics['krippendorff_alpha_interval'])}",
             f"- Mean absolute error: {fmt(metrics['mae'])} (constant-median baseline MAE {fmt(metrics['median_baseline_mae'])}; comparable only on matching scales)",
         ]
+
+    if cal := metrics.get("calibration"):
+        bss = f"{cal['brier_skill']:+.3f}" if cal["brier_skill"] is not None else "n/a"
+        lines += [
+            "",
+            "### Calibration",
+            "",
+            f"- ECE ({cal['n_bins']} bins): {fmt(cal['ece'])} (MCE {fmt(cal['mce'])}, overconfidence {cal['overconfidence']:+.3f})",
+            f"- Brier score: {fmt(cal['brier'])} (constant base-rate Brier {fmt(cal['baseline_brier'])}, skill {bss})",
+        ]
+
+    if swap := summary.get("swap"):
+        f_lo, f_hi = swap["flip_rate_interval"]
+        c_lo, c_hi = swap["consistent_agreement_interval"]
+        s_lo, s_hi = swap["accuracy_shift_interval"]
+        lines += [
+            "",
+            "### Order-swap and position bias",
+            "",
+            f"- Verdict: {'PASS' if swap['passed'] else 'FAIL'} ({swap['n_paired']} paired items, "
+            f"{swap['missing_swap']} missing from swap, mode: {swap['mode']})",
+            f"- Flip rate: {fmt(swap['flip_rate'])} ({swap['flips']}/{swap['n_paired']}, 95% CI {fmt(f_lo)} to {fmt(f_hi)}; limit {fmt(swap['max_flip_rate'])})",
+            f"- Order-consistent agreement: {fmt(swap['consistent_agreement'])} (95% CI {fmt(c_lo)} to {fmt(c_hi)})",
+            f"- Forward vs swapped agreement: {fmt(swap['forward_agreement'])} vs {fmt(swap['swapped_agreement'])} "
+            f"(shift {swap['accuracy_shift']:+.3f}, 95% CI {s_lo:+.3f} to {s_hi:+.3f})",
+        ]
+        if swap["position_bias"] is not None:
+            b_lo, b_hi = swap["position_bias_interval"]
+            p0, p1 = swap["position_pair"]
+            p_txt = f", sign-test p={swap['position_bias_p']:.4f}" if swap.get("position_bias_p") is not None else ""
+            lines.append(
+                f"- Signed position bias ({p0} vs {p1}): {swap['position_bias']:+.3f} "
+                f"(95% CI {b_lo:+.3f} to {b_hi:+.3f}{p_txt}; pick rates {p0}={fmt(swap['first_position_rate'])}, {p1}={fmt(swap['second_position_rate'])})"
+            )
+
+    if slices := summary.get("slices"):
+        esc = lambda text: str(text).replace("|", "\\|").replace("\n", " ")
+        lines += ["", "### Subgroup slices", ""]
+        for field, groups in slices.items():
+            lines += [f"#### `{esc(field)}`", "",
+                      "| Slice | n | Status | Metric | Note |",
+                      "|---|---:|---|---|---|"]
+            for val, info in groups.items():
+                m = info["metrics"]
+                score_txt = (f"acc={fmt(m['agreement'])}, κ={fmt(m['cohen_kappa'])}"
+                             if summary["kind"] == "categorical"
+                             else f"ρ={fmt(m['spearman'])}, τ={fmt(m['kendall_tau_b'])}")
+                lines.append(f"| `{esc(val)}` | {info['n']} | {info['status']} | {score_txt} | {esc(info['reason'])} |")
+            lines.append("")
+
     if summary["n"] < FEW:
         lines.append(f"- With fewer than {FEW} items the bootstrap interval is rough; read the sheets.")
     if events:
