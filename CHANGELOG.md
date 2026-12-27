@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- `shared_gpu` outside-process detection now requires both at least `1.5 s` of GPU time and at
+  least `2%` of run wall time, filtering idle macOS desktop daemon trickle on multi-hour runs
+  while still flagging material GPU contention.
+- Polite `"make room"` yields for `--resumable` jobs now send `SIGTERM` first with a bounded
+  `yield_grace` checkpoint-save window (default `30` s in `[memory]`), escalating immediately
+  to `SIGKILL` if the grace window expires or if memory/disk crosses the emergency floor
+  (emergency memory/disk pressure stops remain immediate `SIGKILL`).
+
 - `modellab scorer check <source> --set SET --human SPEC` checks a model judge, agent critic, or
   heuristic scorer (JSONL or Inspect AI `.eval` log) against human labels (`labels.jsonl` or
   `items.jsonl`) in categorical (exact agreement, balanced accuracy, Cohen's kappa, paired 95%

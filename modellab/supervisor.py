@@ -65,6 +65,7 @@ class Supervisor:
         self.exclusive = bool(self.spec.get("exclusive"))
         self.pressure = None  # the last macOS pressure level seen, logged when it changes
         self.asked_for_room = 0.0  # when this queued job last asked resumable jobs to make room
+        self.yield_stop = None  # (reason, deadline) while a resumable job saves on SIGTERM to make room
         self._admitted_alongside = []  # live running peers seen when admission succeeded
         self.shared_runs = set((self.status.get("shared_gpu") or {}).get("runs", ()))
         self.gpu_share = guard.GpuShare()
@@ -167,8 +168,11 @@ class Supervisor:
         if self.resumable:
             return reason
         # Freed memory shows in the readings about a second late; asking again sooner would
-        # stop more jobs than the first request needed.
-        if time.time() < self.asked_for_room + self.memory["settle"]:
+        # stop more jobs than the first request needed. Also wait while a victim is in yield_grace.
+        room_wait = self.memory["settle"]
+        if any(runs.read_json(p / "guard-stop", {}).get("kind") == "make room" for p in running_paths):
+            room_wait = max(room_wait, self.memory.get("yield_grace", self.memory["stop_grace"]))
+        if time.time() < self.asked_for_room + room_wait:
             return f"{reason}; waiting for resumable jobs to make room"
         victims = guard.make_room(self.budget, running, self.allowance, available, self.floor, exclusive=self.exclusive)
         if not victims:
@@ -298,6 +302,8 @@ class Supervisor:
         stop it asked for."""
         if runs.read_json(victim / "status.json")["state"] != "running":
             return False
+        if kind == "make room" and runs.read_json(victim / "guard-stop", {}):
+            return True  # already stopping; never overwrite an emergency stop or reset grace
         runs.write_json(victim / "guard-stop", {"reason": reason, "kind": kind})
         return True
 
@@ -322,6 +328,7 @@ class Supervisor:
         if info := macos.process(self.proc.pid):
             self.tracked[self.proc.pid] = info.start
             self.seen_own_pids.add(self.proc.pid)
+        self.yield_stop = None
         self.gpu_share.reset_attempt()
         self.measure()
         self.sample_gpu(force=True)
@@ -381,6 +388,13 @@ class Supervisor:
             exit_code = self.proc.poll()
             footprint = self.measure()
             if exit_code is not None:
+                if (self.yield_stop is not None and not (self.path / "stop").exists()
+                        and not self.status.get("guard_action")):
+                    reason = self.yield_stop[0]
+                    self.yield_stop = None
+                    if self._requeue_after_yield(reason, "make room"):
+                        return True
+                self.yield_stop = None
                 self.finish(exit_code)
                 return False
             pressure, available = macos.memory_state()
@@ -390,11 +404,36 @@ class Supervisor:
             request = runs.read_json(self.path / "guard-stop", {})
             if guard.over_budget(job, factor):
                 self.kill(f"footprint {format_size(footprint)} passed budget {format_size(self.budget)}")
-            elif request:
+            elif request and request.get("kind", "memory short") != "make room":
                 if self.give_way(request["reason"], request.get("kind", "memory short")):
                     return True
             elif self.relieve_pressure(pressure, available):
                 return True
+            elif (self.path / "stop").exists():
+                if self.yield_stop is not None:
+                    self.yield_stop = None
+                    if stop_deadline is None:
+                        # SIGTERM was already delivered for the yield; avoid re-entering a handler.
+                        stop_deadline = time.monotonic() + self.memory["stop_grace"]
+                stop_deadline = self.handle_stop(stop_deadline)
+            elif self.yield_stop is not None:
+                reason, deadline = self.yield_stop
+                if guard.short_of_memory(pressure, available, self.floor):
+                    if self.give_way(f"{reason}; escalated to SIGKILL (memory short)", "make room"):
+                        return True
+                elif time.monotonic() >= deadline:
+                    if self.give_way(f"{reason}; did not exit within yield grace", "make room"):
+                        return True
+            elif request:
+                kind = request.get("kind", "memory short")
+                yield_grace = self.memory.get("yield_grace", self.memory["stop_grace"])
+                if not self.resumable or yield_grace <= 0 or guard.short_of_memory(pressure, available, self.floor):
+                    if self.give_way(request["reason"], kind):
+                        return True
+                else:
+                    self.signal_all(signal.SIGTERM)
+                    self.set(reason=f"yielding: {request['reason']}")
+                    self.yield_stop = (request["reason"], time.monotonic() + yield_grace)
             else:
                 stop_deadline = self.handle_stop(stop_deadline)
                 if not guard.short_of_memory(pressure, available, self.floor):
@@ -465,34 +504,24 @@ class Supervisor:
         return footprint
 
     def kill(self, reason):
+        self.yield_stop = None
         self.set(guard_action=reason)
         self.terminate(reason)
 
-    def give_way(self, reason, kind):
-        """Stop the job to give memory or disk back. kind: "memory short", "disk short" or
-        "make room".
-
-        A resumable job goes back in the queue (returns True). After more than `requeues`
-        stops for short memory or disk it is killed like any other job: it keeps running short itself.
-        """
-        if self.proc.poll() is not None:
-            return False  # it ended on its own; the next pass records that
-        if not self.resumable:
-            self.kill(reason)
-            return False
-        stops = [*self.status.get("stops", []), {"at": time.time(), "kind": kind, "reason": reason}]
-        short = sum(stop["kind"] in _SHORT for stop in stops)
-        if short > self.memory["requeues"]:
-            self.set(stops=stops)
-            self.kill(f"{reason}; not requeued after {short} stops for short memory or disk")
-            return False
+    def _requeue_after_yield(self, reason, kind, *, stops=None):
+        """Clean up any leftover child processes after a graceful yield exit and requeue."""
         self.sample_gpu(force=True)
-        self.kill(reason)
-        if self.proc.poll() is None or self.alive():
-            return False  # something survived SIGKILL; never start a second copy beside it
-        if self.proc.returncode != -signal.SIGKILL:  # it ended on its own just before the kill
-            self.status.pop("guard_action", None)
-            return False
+        self.discover()
+        if self.alive():
+            self.terminate(reason)
+            if self.alive():
+                self.set(guard_action=reason)
+                return False  # something survived SIGKILL; never start a second copy beside it
+        if stops is None:
+            stops = [*self.status.get("stops", []), {"at": time.time(), "kind": kind, "reason": reason}]
+        return self._requeue(reason, stops)
+
+    def _requeue(self, reason, stops):
         os.close(self.pipe)
         with runs.locked(self.root / "admit.lock"):
             (self.path / "guard-stop").unlink(missing_ok=True)
@@ -509,6 +538,38 @@ class Supervisor:
         if self.owner:  # a queued job must not keep other supervisors from relieving memory
             self.release_pressure(self.owner[0])
         return True
+
+    def give_way(self, reason, kind):
+        """Stop the job to give memory or disk back. kind: "memory short", "disk short" or
+        "make room".
+
+        A resumable job goes back in the queue (returns True). After more than `requeues`
+        stops for short memory or disk it is killed like any other job: it keeps running short itself.
+        """
+        already_signaled = self.yield_stop is not None
+        self.yield_stop = None
+        stops = [*self.status.get("stops", []), {"at": time.time(), "kind": kind, "reason": reason}]
+        short = sum(stop["kind"] in _SHORT for stop in stops)
+        user_stopped = (self.path / "stop").exists()
+        if self.proc.poll() is not None:
+            if already_signaled and self.resumable and not user_stopped and short <= self.memory["requeues"]:
+                return self._requeue_after_yield(reason, kind, stops=stops)
+            return False  # it ended on its own (or user stopped / requeues cap hit); next pass records that
+        if not self.resumable or user_stopped:
+            self.kill(reason)
+            return False
+        if short > self.memory["requeues"]:
+            self.set(stops=stops)
+            self.kill(f"{reason}; not requeued after {short} stops for short memory or disk")
+            return False
+        self.sample_gpu(force=True)
+        self.kill(reason)
+        if self.proc.poll() is None or self.alive():
+            return False  # something survived SIGKILL; never start a second copy beside it
+        if not already_signaled and self.proc.returncode != -signal.SIGKILL:  # it ended on its own just before the kill
+            self.status.pop("guard_action", None)
+            return False
+        return self._requeue(reason, stops)
 
     def signal_all(self, sig):
         self.proc.poll()
