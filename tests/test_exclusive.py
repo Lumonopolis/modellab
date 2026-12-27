@@ -88,17 +88,34 @@ def test_gpu_share_baseline_deltas_reset_multi_context_and_noise_thresholds():
     tracker.sample(25.0, {2: (200, "RenderApp", 100_000_000_000)})
     assert tracker.competitors() == [{"name": "RenderApp", "gpu_seconds": 3.5}]
 
-    # Short-run fractional sharing: 0.25s in a 2s run (12.5% >= 5% and >= 0.1s) counts.
+    # Sub-1.5s burst on a short run does not trigger even above 2%.
     short = guard.GpuShare()
     short.sample(0.0, {10: (300, "Browser", 1_000_000_000)})
     short.sample(2.0, {10: (300, "Browser", 1_250_000_000)})
-    assert short.competitors() == [{"name": "Browser", "gpu_seconds": 0.2}]
+    assert short.competitors() == []
 
     # Sub-0.1s activity on a very short run does not trigger false positives.
     tiny = guard.GpuShare()
     tiny.sample(0.0, {11: (100, "WindowServer", 1_000_000_000)})
     tiny.sample(0.5, {11: (100, "WindowServer", 1_040_000_000)})
     assert tiny.competitors() == []
+
+    # Multi-hour daemon trickle (> 1.5s absolute, < 2% duty cycle) is filtered out, while real
+    # contention (>= 1.5s and >= 2% duty cycle) stays flagged.
+    long_run = guard.GpuShare()
+    long_run.sample(0.0, {
+        20: (101, "loginwindow", 10_000_000_000),
+        21: (102, "mediaanalysisd", 5_000_000_000),
+        22: (103, "WindowServer", 50_000_000_000),
+        23: (204, "RenderApp", 0),
+    })
+    long_run.sample(14400.0, {
+        20: (101, "loginwindow", 34_600_000_000),     # +24.6s / 14400s = 0.17% (trickle)
+        21: (102, "mediaanalysisd", 14_500_000_000),  # +9.5s / 14400s = 0.07% (trickle)
+        22: (103, "WindowServer", 63_100_000_000),    # +13.1s / 14400s = 0.09% (trickle)
+        23: (204, "RenderApp", 400_000_000_000),      # +400.0s / 14400s = 2.78% (real contention)
+    })
+    assert long_run.competitors() == [{"name": "RenderApp", "gpu_seconds": 400.0}]
 
     # Reset on requeue skips time spent queued, then resumes cleanly on restart.
     tracker.reset_attempt()
@@ -209,6 +226,7 @@ def test_exclusive_crash_cleanup_immediately_releases_exclusive_mode(lab):
     crashed = lab.run(sys.executable, "-c", "import time; time.sleep(60)", name="excl-crash",
                       extra=("--exclusive",))
     lab.wait(crashed, states=("running",))
+    wait_for(lambda: "job_pid" in runs.read_json(crashed / "status.json"))
     crashed_status = runs.read_json(crashed / "status.json")
 
     waiting = lab.run(sys.executable, "-c", "print('unblocked')", name="after-crash")
@@ -365,3 +383,287 @@ def test_remote_run_forwards_exclusive_flag(tmp_path, monkeypatch):
 
     commands.main(["run", "--host", "lab2", "--exclusive", "--", "python", "bench.py"])
     assert "--exclusive" in sent[0][:sent[0].index("--")]
+
+
+# Graceful "make room" yield tests
+
+
+CHECKPOINT_ON_TERM = (
+    "import os, pathlib, signal, sys, time\n"
+    "out = pathlib.Path(os.environ['MODELLAB_RUN_DIR'], 'out')\n"
+    "starts = out / 'starts'\n"
+    "ckpt = out / 'ckpt'\n"
+    "count = len(starts.read_text()) + 1 if starts.exists() else 1\n"
+    "starts.write_text('x' * count)\n"
+    "def on_term(*_):\n"
+    "    time.sleep(0.3)\n"
+    "    ckpt.write_text(f'saved-{count}')\n"
+    "    sys.exit(0)\n"
+    "signal.signal(signal.SIGTERM, on_term)\n"
+    "if count == 1:\n"
+    "    time.sleep(60)\n"
+)
+
+
+def test_make_room_yield_sends_sigterm_allows_checkpoint_and_requeues(lab):
+    lab.configure(settle=1, yield_grace=10, requeues=0)
+    training = lab.run(sys.executable, "-c", CHECKPOINT_ON_TERM, budget="256M", name="ckpt-train",
+                       extra=("--resumable",))
+    lab.wait(training, states=("running",))
+    wait_for(lambda: (training / "out" / "starts").exists())
+
+    bench = lab.run(sys.executable, "-c", "import time; time.sleep(0.5)", budget="256M", name="bench",
+                    extra=("--exclusive",))
+    assert lab.wait(bench)[0] == "exited"
+    state, train_status = lab.wait(training)
+
+    assert state == "exited" and train_status["exit_code"] == 0
+    assert (training / "out" / "ckpt").read_text() == "saved-1"
+    assert (training / "out" / "starts").read_text() == "xx"
+    assert [stop["kind"] for stop in train_status["stops"]] == ["make room"]
+
+
+def test_make_room_yield_escalates_to_sigkill_after_yield_grace(lab):
+    lab.configure(settle=1, yield_grace=1, requeues=0)
+    ignore_first = (
+        "import os, pathlib, signal, time\n"
+        "starts = pathlib.Path(os.environ['MODELLAB_RUN_DIR'], 'out', 'starts')\n"
+        "count = len(starts.read_text()) + 1 if starts.exists() else 1\n"
+        "starts.write_text('x' * count)\n"
+        "if count == 1:\n"
+        "    signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+        "    time.sleep(60)\n"
+    )
+    training = lab.run(sys.executable, "-c", ignore_first, budget="256M", name="stubborn-train",
+                       extra=("--resumable",))
+    lab.wait(training, states=("running",))
+    wait_for(lambda: (training / "out" / "starts").exists())
+
+    bench = lab.run(sys.executable, "-c", "import time; time.sleep(0.5)", budget="256M", name="bench",
+                    extra=("--exclusive",))
+    assert lab.wait(bench)[0] == "exited"
+    state, train_status = lab.wait(training)
+
+    assert state == "exited" and (training / "out" / "starts").read_text() == "xx"
+    assert [stop["kind"] for stop in train_status["stops"]] == ["make room"]
+    assert "yield grace" in train_status["stops"][0]["reason"]
+
+
+def test_make_room_yield_escalates_immediately_on_memory_emergency(lab, monkeypatch):
+    lab.configure(settle=1, yield_grace=60, requeues=3)
+    host = config.load()["local"].to_json()
+    ignore = (
+        "import os, pathlib, signal, time\n"
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+        "pathlib.Path(os.environ['MODELLAB_RUN_DIR'], 'out', 'ready').write_text('1')\n"
+        "time.sleep(60)\n"
+    )
+    path = runs.new_run(lab.root, {
+        "host": host, "name": "emerg-yield", "command": [sys.executable, "-c", ignore],
+        "cwd": "/", "env": None, "budget": 256 * M, "resumable": True, "exclusive": False})
+    lock = os.open(path / "lock", os.O_WRONLY | os.O_CREAT)
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    try:
+        polls = {"n": 0}
+        # First 3 polls: normal memory (lets job start and enter SIGTERM yield grace).
+        # Poll 4+: memory drops below emergency floor -> must escalate immediately to SIGKILL
+        # without waiting out the 60s yield_grace.
+        def fake_memory():
+            polls["n"] += 1
+            if polls["n"] == 2:
+                runs.write_json(path / "guard-stop", {"reason": "make room test", "kind": "make room"})
+            if polls["n"] >= 4:
+                return ("critical", 1)
+            return ("normal", 2**40)
+
+        monkeypatch.setattr(macos, "memory_state", fake_memory)
+        monkeypatch.setattr(macos, "disk_free", lambda volume: 2**50)
+        monkeypatch.setattr(macos, "gpu_clients", lambda: {})
+        job = supervisor.Supervisor(path)
+        job.set(supervisor_pid=os.getpid(), supervisor_start=macos.process(os.getpid()).start, state="running")
+        t0 = time.monotonic()
+        job.start(lock)
+        wait_for(lambda: (path / "out" / "ready").exists())
+        requeued = job.guard()
+        elapsed = time.monotonic() - t0
+
+        assert requeued is True
+        assert elapsed < 5.0, f"did not escalate immediately on emergency memory: {elapsed:.1f}s"
+        status = runs.read_json(path / "status.json")
+        assert status["state"] == "queued" and status["stops"][0]["kind"] == "memory short"
+    finally:
+        os.close(lock)
+
+
+def test_user_stop_during_make_room_yield_grace_stops_for_good(lab):
+    lab.configure(settle=1, yield_grace=15, stop_grace=1)
+    trap_slow = (
+        "import os, pathlib, signal, time\n"
+        "out = pathlib.Path(os.environ['MODELLAB_RUN_DIR'], 'out')\n"
+        "def on_term(*_):\n"
+        "    (out / 'got_term').write_text('1')\n"
+        "    time.sleep(30)\n"
+        "signal.signal(signal.SIGTERM, on_term)\n"
+        "(out / 'ready').write_text('1')\n"
+        "time.sleep(60)\n"
+    )
+    training = lab.run(sys.executable, "-c", trap_slow, budget="256M", name="stop-mid-yield",
+                       extra=("--resumable",))
+    lab.wait(training, states=("running",))
+    wait_for(lambda: (training / "out" / "ready").exists())
+
+    runs.write_json(training / "guard-stop", {"reason": "make room test", "kind": "make room"})
+    wait_for(lambda: (training / "out" / "got_term").exists())
+    assert cli("stop", training.name).returncode == 0
+    state, status = lab.wait(training)
+    assert state in ("stopped", "killed") and state != "queued" and "stops" not in status
+
+
+def test_ask_to_yield_preserves_emergency_and_in_flight_yield(lab):
+    host = config.load()["local"].to_json()
+    victim = runs.new_run(lab.root, {
+        "host": host, "name": "v", "command": ["true"], "cwd": "/", "env": None,
+        "budget": 256 * M, "resumable": True, "exclusive": False})
+    runs.write_json(victim / "status.json", {"state": "running"})
+    asker = supervisor.Supervisor(victim)
+
+    # Polite make room writes guard-stop, and duplicate make room does not overwrite it.
+    assert asker.ask_to_yield(victim, "first room", "make room") is True
+    assert asker.ask_to_yield(victim, "second room", "make room") is True
+    assert runs.read_json(victim / "guard-stop") == {"reason": "first room", "kind": "make room"}
+
+    # Emergency memory short DOES upgrade an in-flight make room request, and subsequent
+    # make room never downgrades an emergency stop.
+    assert asker.ask_to_yield(victim, "oom now", "memory short") is True
+    assert runs.read_json(victim / "guard-stop") == {"reason": "oom now", "kind": "memory short"}
+    assert asker.ask_to_yield(victim, "third room", "make room") is True
+    assert runs.read_json(victim / "guard-stop") == {"reason": "oom now", "kind": "memory short"}
+
+
+def test_over_budget_and_requeues_cap_during_yield_grace_kill_for_good(lab, monkeypatch):
+    # 1. Passing budget during yield_grace must kill permanently (never requeue).
+    lab.configure(settle=1, yield_grace=30, requeues=3)
+    host = config.load()["local"].to_json()
+    ignore = (
+        "import os, pathlib, signal, time\n"
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+        "pathlib.Path(os.environ['MODELLAB_RUN_DIR'], 'out', 'ready').write_text('1')\n"
+        "time.sleep(60)\n"
+    )
+    path = runs.new_run(lab.root, {
+        "host": host, "name": "ob-yield", "command": [sys.executable, "-c", ignore],
+        "cwd": "/", "env": None, "budget": 256 * M, "resumable": True, "exclusive": False})
+    lock = os.open(path / "lock", os.O_WRONLY | os.O_CREAT)
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    try:
+        polls = {"n": 0}
+        real_measure = supervisor.Supervisor.measure
+
+        def fake_measure(self):
+            fp = real_measure(self)
+            polls["n"] += 1
+            if polls["n"] == 2:
+                runs.write_json(path / "guard-stop", {"reason": "make room", "kind": "make room"})
+            if polls["n"] >= 4:
+                return 512 * M  # way above 256M * 1.1 budget
+            return fp
+
+        monkeypatch.setattr(supervisor.Supervisor, "measure", fake_measure)
+        monkeypatch.setattr(macos, "memory_state", lambda: ("normal", 2**40))
+        monkeypatch.setattr(macos, "disk_free", lambda volume: 2**50)
+        monkeypatch.setattr(macos, "gpu_clients", lambda: {})
+        job = supervisor.Supervisor(path)
+        job.set(supervisor_pid=os.getpid(), supervisor_start=macos.process(os.getpid()).start, state="running")
+        job.start(lock)
+        wait_for(lambda: (path / "out" / "ready").exists())
+        assert job.guard() is False
+        status = runs.read_json(path / "status.json")
+        assert status["state"] == "killed" and "passed budget" in status["guard_action"]
+    finally:
+        os.close(lock)
+
+    # 2. Emergency memory short hitting requeues cap during yield_grace kills permanently (never requeues).
+    lab.configure(settle=1, yield_grace=30, requeues=0)
+    host2 = config.load()["local"].to_json()
+    path2 = runs.new_run(lab.root, {
+        "host": host2, "name": "cap-yield", "command": [sys.executable, "-c", ignore],
+        "cwd": "/", "env": None, "budget": 256 * M, "resumable": True, "exclusive": False})
+    lock2 = os.open(path2 / "lock", os.O_WRONLY | os.O_CREAT)
+    fcntl.flock(lock2, fcntl.LOCK_EX)
+    try:
+        polls2 = {"n": 0}
+        monkeypatch.setattr(supervisor.Supervisor, "measure", real_measure)
+
+        def fake_mem2():
+            polls2["n"] += 1
+            if polls2["n"] == 2:
+                runs.write_json(path2 / "guard-stop", {"reason": "make room", "kind": "make room"})
+            if polls2["n"] >= 4:
+                return ("critical", 1)
+            return ("normal", 2**40)
+
+        monkeypatch.setattr(macos, "memory_state", fake_mem2)
+        job2 = supervisor.Supervisor(path2)
+        job2.set(supervisor_pid=os.getpid(), supervisor_start=macos.process(os.getpid()).start, state="running")
+        job2.start(lock2)
+        wait_for(lambda: (path2 / "out" / "ready").exists())
+        assert job2.guard() is False
+        status2 = runs.read_json(path2 / "status.json")
+        assert status2["state"] == "killed" and "not requeued" in status2["guard_action"]
+    finally:
+        os.close(lock2)
+
+
+def test_emergency_memory_preempts_user_stop_grace_and_config_validates_yield_grace(lab, tmp_path, monkeypatch):
+    # Config validation rejects bad yield_grace / stop_grace values.
+    for bad in ('yield_grace = -1', 'yield_grace = "30"', 'yield_grace = nan', 'yield_grace = inf',
+                'yield_grace = true', 'stop_grace = -5'):
+        cfg = tmp_path / "bad.toml"
+        cfg.write_text(f"[memory]\n{bad}\n")
+        with pytest.raises(ValueError, match="non-negative"):
+            config.load(cfg)
+
+    # Zero yield_grace is valid.
+    ok_cfg = tmp_path / "ok.toml"
+    ok_cfg.write_text("[memory]\nyield_grace = 0\n")
+    assert config.load(ok_cfg)["local"].memory["yield_grace"] == 0
+
+    # Emergency memory pressure kills immediately even if user stop_grace is active.
+    lab.configure(settle=1, stop_grace=60, yield_grace=60, requeues=3)
+    host = config.load()["local"].to_json()
+    ignore = (
+        "import os, pathlib, signal, time\n"
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+        "pathlib.Path(os.environ['MODELLAB_RUN_DIR'], 'out', 'ready').write_text('1')\n"
+        "time.sleep(60)\n"
+    )
+    path = runs.new_run(lab.root, {
+        "host": host, "name": "stop-then-oom", "command": [sys.executable, "-c", ignore],
+        "cwd": "/", "env": None, "budget": 256 * M, "resumable": True, "exclusive": False})
+    lock = os.open(path / "lock", os.O_WRONLY | os.O_CREAT)
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    try:
+        polls = {"n": 0}
+
+        def fake_mem():
+            polls["n"] += 1
+            if polls["n"] == 2:
+                (path / "stop").touch()
+            if polls["n"] >= 4:
+                return ("critical", 1)
+            return ("normal", 2**40)
+
+        monkeypatch.setattr(macos, "memory_state", fake_mem)
+        monkeypatch.setattr(macos, "disk_free", lambda volume: 2**50)
+        monkeypatch.setattr(macos, "gpu_clients", lambda: {})
+        job = supervisor.Supervisor(path)
+        job.set(supervisor_pid=os.getpid(), supervisor_start=macos.process(os.getpid()).start, state="running")
+        t0 = time.monotonic()
+        job.start(lock)
+        wait_for(lambda: (path / "out" / "ready").exists())
+        assert job.guard() is False
+        assert time.monotonic() - t0 < 5.0
+        status = runs.read_json(path / "status.json")
+        assert status["state"] == "killed" and "memory short" in status["guard_action"]
+    finally:
+        os.close(lock)

@@ -18,9 +18,8 @@ from .config import format_size
 
 WRITING = 2**20  # bytes per second: a job writing less (logs, a save now and then) cannot fill a disk soon
 DAY = 86400      # seconds: a slower writer still counts once it would fill what is left within a day
-GPU_SHARE_SECONDS = 1.0       # outside GPU time that counts regardless of run length
-GPU_SHARE_MIN_SECONDS = 0.1   # minimum outside GPU time for short-run fractional sharing
-GPU_SHARE_FRACTION = 0.05     # outside GPU share of elapsed run time that counts above the minimum
+GPU_SHARE_MIN_SECONDS = 1.5   # minimum outside GPU time before it counts as material contention
+GPU_SHARE_FRACTION = 0.02     # minimum share of elapsed run time (2%), filtering long-run daemon trickle
 
 
 SYSTEM = ("/System/", "/bin/", "/sbin/", "/usr/")  # macOS's own programs, except under /usr/local/
@@ -131,7 +130,7 @@ class GpuShare:
         elapsed = max(self.elapsed, 1e-6)
         found = []
         for name, seconds in self.by_name.items():
-            if seconds >= GPU_SHARE_SECONDS or (seconds >= GPU_SHARE_MIN_SECONDS and seconds / elapsed >= GPU_SHARE_FRACTION):
+            if seconds >= GPU_SHARE_MIN_SECONDS and seconds / elapsed >= GPU_SHARE_FRACTION:
                 found.append({"name": name, "gpu_seconds": round(seconds, 1)})
         return sorted(found, key=lambda entry: (-entry["gpu_seconds"], entry["name"]))
 

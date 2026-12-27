@@ -190,8 +190,12 @@ job keeps its GPU memory while paused.
     memory used outside ModelLab.
 - A job that is not resumable and does not fit asks running resumable jobs to
   make room, largest budget first, but only if stopping them would be enough.
-  They go back in the queue behind it. It asks at most once per `settle`
-  seconds, because freed memory shows in the readings about a second late.
+  For polite `"make room"` yields, the supervisor sends `SIGTERM` first and
+  waits up to `yield_grace` (default `30` s) so the job can flush a checkpoint,
+  escalating immediately to `SIGKILL` if the grace window expires or if memory
+  or disk crosses the emergency floor. The yielded job goes back in the queue
+  behind the arriving job. It asks at most once per `settle` seconds, because
+  freed memory shows in the readings about a second late.
 - A job started with `--exclusive` runs alone among ModelLab jobs: it waits
   until no other ModelLab job is running (asking running `--resumable` jobs to
   yield if it is not itself resumable, only when stopping them clears the host),
@@ -201,8 +205,8 @@ job keeps its GPU memory while paused.
   outside ModelLab (Design rule 4).
 - When a job shares the GPU while running — either with another ModelLab job
   (including a short overlapping run) or with an outside process whose IOKit
-  `accumulatedGPUTime` crosses the share threshold (`1.0 s`, or at least `0.1 s`
-  and `5%` of run duration) — the supervisor records `shared_gpu` (`{"runs": [...],
+  `accumulatedGPUTime` crosses both `1.5 s` and `2%` of run duration — the
+  supervisor records `shared_gpu` (`{"runs": [...],
   "outside": [{"name", "gpu_seconds"}]}`) in `status.json`, keeping `run.json`
   write-once. `ps --json` and `wait --json` include both `exclusive` and
   `shared_gpu`, and `ps` notes them on the row.

@@ -1,5 +1,6 @@
 """Configuration. Everything specific to one machine lives in the config file, not in code."""
 
+import math
 import os
 import re
 import tomllib
@@ -20,6 +21,7 @@ MEMORY_DEFAULTS = {
     "disk_floor": "100%",       # free disk to keep on the swap volume (% of RAM, so swap can hold it all)
     "write_window": 1800,       # seconds over which a job's writing is judged when disk is short
     "stop_grace": 10,           # seconds between SIGTERM and SIGKILL for `modellab stop`
+    "yield_grace": 30,          # seconds between SIGTERM and SIGKILL for polite "make room" yields
     "guard_least": "25%",       # `modellab guard`: the smallest process outside ModelLab it may stop
     "guard_spare": [],          # folders whose programs it never stops, besides macOS's own and Applications
     "guard_notify": [],         # command it runs after a stop; the message is added as the last argument
@@ -127,8 +129,12 @@ def _host(name, spec, memory, path):
 def _checked(memory, name, path):
     for key in ("poll", "write_window"):
         value = memory[key]
-        if isinstance(value, bool) or not isinstance(value, (int, float)) or not value > 0:
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or not value > 0:
             raise ValueError(f"{path}: host {name!r}: {key} must be a positive number of seconds, not {value!r}")
+    for key in ("stop_grace", "yield_grace"):
+        value = memory[key]
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
+            raise ValueError(f"{path}: host {name!r}: {key} must be a non-negative number of seconds, not {value!r}")
     for key in ("guard_spare", "guard_notify"):
         value = memory[key]
         if not isinstance(value, list) or not all(isinstance(item, str) and item for item in value):
