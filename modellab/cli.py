@@ -1,32 +1,99 @@
 """modellab: run guarded jobs and manage environments on configured Macs."""
 
-import argparse
-import functools
-import fcntl
-import json
 import os
-import random
-import re
-import shutil
-import socket
-import subprocess
 import sys
-import tempfile
-import time
-import urllib.request
-from pathlib import Path
 
-from . import HOME, config, env, gold, macos, models, probe, prune, remote, revision, runs, source
-from .config import format_size
-
-Parser = functools.partial(argparse.ArgumentParser, allow_abbrev=False)  # "--hos" must not mean "--host"
 USAGE = 2  # a mistake in the command, such as an unknown run: argparse's own status for one
 TIMED_OUT = 124  # `wait --timeout` ran out, as timeout(1) exits
 SSH_FAILED = 255  # ssh's own exit status when the connection fails or drops
 REMOTE_MARGIN = 30  # seconds past `wait --timeout` for SSH to connect and the host to answer
 
+_TOP_HELP = """\
+usage: modellab [-h]
+                {run,serve,ps,wait,logs,stop,prune,env,models,fetch,gold,look,colour,report,scorer,label,host,guard} ...
+
+modellab: run guarded jobs and manage environments on configured Macs.
+
+positional arguments:
+  {run,serve,ps,wait,logs,stop,prune,env,models,fetch,gold,look,colour,report,scorer,label,host,guard}
+    run                 run a command as a guarded job
+    serve               serve a pulled model on 127.0.0.1 as a guarded job
+    ps                  list runs
+    wait                wait until runs end; exit 0 only if each exited 0
+    logs                print a run's output
+    stop                stop a run (SIGTERM, then SIGKILL after a grace period)
+    prune               remove old finished run folders and unused work folders
+    env                 manage environments
+    models              pin, pull and locate models
+    fetch               copy a remote run's folder (log, status, out/) to this Mac
+    gold                check and freeze gold sets (docs/gold-sets.md)
+    look                render a gold set, with outputs, as sheets an agent can see whole
+    colour              how different pictures of the same framing look (CIEDE2000)
+    report              an evaluation's items first, then its numbers (an Inspect AI log)
+    scorer              check a model or agent scorer against human labels
+    label               answer a gold set's questions in a page on this Mac
+    host                prepare hosts
+    guard               watch this Mac; stop a process outside ModelLab that runs it out of memory
+
+options:
+  -h, --help            show this help message and exit
+"""
+
+
+class _FastArgs:
+    __slots__ = ("command", "host", "all", "json", "argv_given")
+
+    def __init__(self, host, show_all, as_json, argv_given):
+        self.command = "ps"
+        self.host = host
+        self.all = show_all
+        self.json = as_json
+        self.argv_given = argv_given
+
+
+def _fast_ps(given):
+    """Parse `modellab ps [--host H] [--all] [--json]` without importing argparse.
+    Returns None on --help or any unrecognized argument so argparse handles errors/help."""
+    host, show_all, as_json = "local", False, False
+    i = 1
+    n = len(given)
+    while i < n:
+        arg = given[i]
+        if arg == "--all":
+            show_all = True
+        elif arg == "--json":
+            as_json = True
+        elif arg == "--host":
+            if i + 1 >= n or given[i + 1].startswith("-"):
+                return None
+            host = given[i + 1]
+            i += 1
+        elif arg.startswith("--host="):
+            host = arg[7:]
+        else:
+            return None
+        i += 1
+    return _FastArgs(host, show_all, as_json, given)
+
 
 def main(argv=None):
+    given = list(sys.argv[1:] if argv is None else argv)
+    if given in (["-h"], ["--help"]):
+        sys.stdout.write(_TOP_HELP)
+        return 0
+    if given and given[0] == "ps":
+        fast = _fast_ps(given)
+        if fast is not None:
+            return cmd_ps(fast) or 0
+    if (len(given) == 3 and given[0] == "_supervise"
+            and not given[1].startswith("-") and given[2].isascii() and given[2].isdigit()):
+        from . import supervisor
+        return supervisor.main(given[1], int(given[2])) or 0
+
+    import argparse
+    import functools
+
+    Parser = functools.partial(argparse.ArgumentParser, allow_abbrev=False)  # "--hos" must not mean "--host"
     parser = Parser(prog="modellab", description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True, parser_class=Parser)
 
@@ -227,12 +294,13 @@ def main(argv=None):
     supervise.add_argument("lock", type=int)
     supervise.set_defaults(handler=cmd_supervise)
 
-    args = parser.parse_args(argv)
-    args.argv_given = list(sys.argv[1:] if argv is None else argv)
+    args = parser.parse_args(given)
+    args.argv_given = given
     return args.handler(args) or 0
 
 
 def host_named(name):
+    from . import config
     hosts = config.load()
     if name not in hosts:
         raise SystemExit(f"Unknown host {name!r}. Configured: {', '.join(hosts)} ({config.config_path()})")
@@ -263,6 +331,7 @@ def forwarded(args):
 
 def forward(host, args, **kwargs):
     """Run the same command on a remote host."""
+    from . import remote
     return remote.invoke(host, forwarded(args), **kwargs)
 
 
@@ -270,12 +339,14 @@ MIN_BUDGET = 64 * 2**20
 
 
 def cmd_run(args):
+    from pathlib import Path
     host = host_named(args.host)
     command = args.argv[1:] if args.argv[:1] == ["--"] else args.argv
     if not command:
         raise SystemExit("Give the command after --, e.g. modellab run -- python train.py")
     name = args.name or Path(command[0]).name
     if host.ssh:
+        from . import remote, source
         remote.push_code(host)
         work = remote.prepare_work(host, args.sync)
         cwd = args.cwd if args.cwd and args.cwd.startswith("/") else f"{work}/{args.cwd}" if args.cwd else work
@@ -303,6 +374,14 @@ def submit(host, command, budget_text, env_arg, aliases, name, cwd, extra=None, 
 
     keep_code: record the Git commit at cwd and keep any uncommitted code in the run folder.
     """
+    import fcntl
+    import shutil
+    import subprocess
+    import tempfile
+    from pathlib import Path
+    from . import HOME, config, macos, models, revision, runs, source
+    from .config import format_size
+
     total = macos.total_memory()
     allowance = host.allowance(total)
     if allowance < MIN_BUDGET:
@@ -350,7 +429,7 @@ def submit(host, command, budget_text, env_arg, aliases, name, cwd, extra=None, 
     lock = os.open(path / "lock", os.O_WRONLY | os.O_CREAT, 0o644)
     fcntl.flock(lock, fcntl.LOCK_EX)
     with open(path / "supervisor.log", "ab") as log:
-        subprocess.Popen([sys.executable, str(HOME / "bin" / "modellab"), "_supervise", str(path), str(lock)],
+        subprocess.Popen([sys.executable, "-S", str(HOME / "bin" / "modellab"), "_supervise", str(path), str(lock)],
                          cwd=path, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
                          pass_fds=(lock,), start_new_session=True)
     os.close(lock)
@@ -360,6 +439,8 @@ def submit(host, command, budget_text, env_arg, aliases, name, cwd, extra=None, 
 def report_start(path):
     """Print the run id alone on standard output, so `id=$(modellab run ...)` works, and the
     first state on standard error."""
+    import time
+    from . import runs
     print(path.name, flush=True)
     deadline = time.monotonic() + 5
     while time.monotonic() < deadline:
@@ -370,7 +451,7 @@ def report_start(path):
         if state != "queued" or status.get("reason") != "starting":
             print(state + (f": {status['reason']}" if status.get("reason") else ""), file=sys.stderr)
             return state
-        time.sleep(0.1)
+        time.sleep(0.02)
     print(f"queued; the supervisor has not reported yet (see {path / 'supervisor.log'})", file=sys.stderr)
     return "queued"
 
@@ -380,6 +461,9 @@ SERVERS = {"mlx-lm": "mlx_lm.server", "mlx-vlm": "mlx_vlm.server"}
 
 def cmd_serve(args):
     """Serve a pulled model on 127.0.0.1 as a guarded job."""
+    import time
+    from pathlib import Path
+    from . import HOME, models, remote, runs
     host = host_named(args.host)
     if host.ssh:
         remote.push_code(host)
@@ -406,6 +490,7 @@ def cmd_serve(args):
                   extra={"serve": {"model": args.alias, "url": url}}, keep_code=False)
     if report_start(path) != "running":
         return
+    import urllib.request
     deadline = time.monotonic() + args.wait
     while time.monotonic() < deadline and runs.state(path)[0] == "running":
         try:
@@ -419,6 +504,7 @@ def cmd_serve(args):
 
 
 def free_port():
+    import socket
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
         return probe.getsockname()[1]
@@ -429,21 +515,23 @@ def _last_line(text):
 
 
 def cmd_ps(args):
+    import json
+    from . import runs
     host = host_named(args.host)
     if host.ssh:
-        note = ("runs there are not affected." if args.dry_run
-                else "active runs there are not affected; partial pruning is safe to re-run.")
-        return forward_reading(host, args, note=note)
-    paths = runs.all_runs(host.root)
-    if not args.all:  # a long-lived job, such as a server, never drops off the list
+        return forward_reading(host, args)
+    if args.all:
+        paths = runs.all_runs(host.root)
+    else:  # a long-lived job, such as a server, never drops off the list
+        older_candidates, recent = runs.recent_and_live(host.root, limit=20)
         older_live = []
-        for path in paths[:-20]:
+        for path in older_candidates:
             try:
                 if runs.state(path)[0] in LIVE:
                     older_live.append(path)
             except FileNotFoundError:
                 continue
-        paths = older_live + paths[-20:]
+        paths = older_live + recent
     if short := _disk_short(host):
         print(short, file=sys.stderr if args.json else sys.stdout)
     if not args.json:
@@ -463,6 +551,7 @@ PS_HEADER = f"{'RUN':<21} {'STATE':<8} {'BUDGET':>7} {'NOW':>7} {'PEAK':>7} {'TI
 def run_record(path):
     """A run as `ps --json` and `wait --json` give it: sizes in bytes, times in seconds since
     the epoch, and null for what does not apply. `serve` is {"model", "url"} for a server."""
+    from . import runs
     spec = runs.read_json(path / "run.json")
     state, status = runs.state(path)
     live = runs.read_json(path / "live.json", {}) if state in ("running", "unguarded") else {}
@@ -480,6 +569,8 @@ def run_record(path):
 
 
 def _ps_row(record):
+    import time
+    from .config import format_size
     now = format_size(record["footprint"]) if record["footprint"] is not None else "-"
     peak = format_size(record["peak"]) if record["peak"] is not None else "-"
     started = record["started"]
@@ -514,6 +605,9 @@ def _ps_row(record):
 def cmd_wait(args):
     """Wait until each run has ended. A requeued resumable job has not ended. Stopping `wait`
     never touches the runs."""
+    import json
+    import time
+    from . import runs
     try:  # an unknown host or run is a mistake in the command, not a run that failed
         host = host_named(args.host)
         waiting = {} if host.ssh else {run_id: runs.find(host.root, run_id) for run_id in args.run_ids}
@@ -540,12 +634,13 @@ def cmd_wait(args):
         if deadline is not None and time.monotonic() >= deadline:
             print(f"Still active after {args.timeout:g} s: {' '.join(waiting)}", file=sys.stderr)
             return TIMED_OUT
-        time.sleep(1 if deadline is None else max(0, min(1, deadline - time.monotonic())))
+        time.sleep(0.15 if deadline is None else max(0, min(0.15, deadline - time.monotonic())))
 
 
 def forward_reading(host, args, timeout=None, note="runs there are not affected."):
     """Forward a command that reads run records, and say what an SSH failure, or a host whose
     ModelLab code is older than the command, means."""
+    import subprocess
     try:
         result = forward(host, args, stderr=subprocess.PIPE, text=True, errors="replace", timeout=timeout)
     except subprocess.TimeoutExpired as expired:  # what ssh said so far, such as why it cannot connect
@@ -564,6 +659,8 @@ def forward_reading(host, args, timeout=None, note="runs there are not affected.
 
 def _disk_short(host):
     """A line for `ps` while the swap volume is below the disk floor, as the guard reads it."""
+    from . import macos
+    from .config import format_size
     volume, floor = macos.swap_volume(), disk_floor(host)
     try:
         free = macos.disk_free(volume)
@@ -582,6 +679,8 @@ def _duration(seconds):
 
 
 def cmd_logs(args):
+    import time
+    from . import runs
     host = host_named(args.host)
     if host.ssh:
         return forward(host, args).returncode
@@ -602,6 +701,7 @@ def cmd_logs(args):
 
 
 def cmd_stop(args):
+    from . import runs
     host = host_named(args.host)
     if host.ssh:
         return forward(host, args).returncode
@@ -622,6 +722,9 @@ def _plural(count, singular, plural=None):
 
 
 def cmd_prune(args):
+    import json
+    from . import prune
+    from .config import format_size
     try:
         seconds = prune.parse_duration(args.older_than)
     except ValueError as error:
@@ -668,6 +771,7 @@ def cmd_prune(args):
 
 
 def cmd_env_sync(args):
+    from . import env, remote
     host = host_named(args.host)
     if host.ssh:
         return remote.env_sync(host, local_host(), args.name)
@@ -675,12 +779,14 @@ def cmd_env_sync(args):
 
 
 def cmd_models_add(args):
+    from . import models
     alias, entry, old = models.add(local_host(), args.spec, args.alias, args.replace)
     was = f" (was {old['repo']}@{old['revision'][:10]})" if old and old != entry else ""
     print(f"{alias}: {entry['repo']}@{entry['revision']} ({entry['kind']}, {entry['quantization']}){was}")
 
 
 def cmd_models_pull(args):
+    from . import models, remote
     host = host_named(args.host)
     aliases = args.aliases or list(models.load())
     if not aliases:
@@ -695,6 +801,7 @@ def cmd_models_pull(args):
 
 
 def cmd_models_path(args):
+    from . import models, remote
     host = host_named(args.host)
     if host.ssh:
         remote.push_lock(host)
@@ -706,6 +813,7 @@ def cmd_models_path(args):
 
 
 def cmd_models_list(args):
+    from . import models, remote
     host = host_named(args.host)
     if host.ssh:
         remote.push_lock(host)
@@ -719,11 +827,11 @@ def cmd_models_list(args):
               f"{entry['quantization']}  [{pulled}]")
 
 
-RUN_ID = re.compile(r"\d{8}-\d{6}-[0-9a-f]{4}")
-
-
 def cmd_fetch(args):
-    if not RUN_ID.fullmatch(args.run_id):
+    import json
+    import re
+    from . import remote, runs
+    if not re.fullmatch(r"\d{8}-\d{6}-[0-9a-f]{4}", args.run_id):
         raise SystemExit(f"Not a run id: {args.run_id!r}")
     host = host_named(args.host)
     if not host.ssh:
@@ -739,6 +847,7 @@ def cmd_fetch(args):
 
 
 def cmd_gold_check(args):
+    from . import gold
     problems = gold.check(args.set, args.outputs)
     for problem in problems:
         print(problem)
@@ -748,6 +857,7 @@ def cmd_gold_check(args):
 
 
 def cmd_gold_freeze(args):
+    from . import gold
     try:
         version = gold.freeze(args.set)
     except gold.Invalid as error:
@@ -756,6 +866,9 @@ def cmd_gold_freeze(args):
 
 
 def cmd_look(args):
+    import random
+    import time
+    from pathlib import Path
     try:
         width, height = (int(side) for side in args.size.lower().split("x"))
     except ValueError:
@@ -777,7 +890,10 @@ def cmd_look(args):
 
 
 def cmd_report(args):
-    from . import report
+    import random
+    import shutil
+    from pathlib import Path
+    from . import gold, report
     log_path = Path(args.log).resolve()
     to = Path(args.to or f"report-{log_path.stem}").resolve()
     if to.exists():
@@ -832,7 +948,11 @@ def cmd_report(args):
 
 
 def cmd_scorer_check(args):
-    from . import scorer_check
+    import json
+    import random
+    import shutil
+    from pathlib import Path
+    from . import gold, scorer_check
 
     source_path = Path(args.source).resolve()
     to = Path(args.to or f"scorer-check-{source_path.stem}").resolve()
@@ -939,6 +1059,8 @@ def cmd_scorer_check(args):
 
 
 def cmd_colour(args):
+    import json
+    from pathlib import Path
     if len(args.pictures) % 2:
         raise SystemExit("Give pictures in pairs: FIRST SECOND [FIRST SECOND ...]")
     pictures = [str(Path(path).resolve()) for path in args.pictures]
@@ -957,6 +1079,9 @@ def cmd_colour(args):
 def in_env(host, module, request, env=None):
     """Run a ModelLab module in an environment (the host's, unless named) with one JSON request;
     its last output line is the JSON result. Errors go to the terminal."""
+    import json
+    import subprocess
+    from . import HOME
     env = env or host.env
     python = host.root / "envs" / env / "bin" / "python"
     if not python.exists():
@@ -969,7 +1094,8 @@ def in_env(host, module, request, env=None):
 
 
 def cmd_label(args):
-    from . import label
+    import subprocess
+    from . import gold, label
     if "@" in args.set:
         raise SystemExit("A frozen version does not change; label the set's folder, then freeze it again")
     if not gold.ID.fullmatch(args.labeller):
@@ -994,6 +1120,7 @@ def cmd_label(args):
 
 
 def cmd_host_init(args):
+    from . import probe, remote
     host = host_named(args.name)
     report = remote.init(host, local_host()) if host.ssh else probe.run(host.root, disk_floor(host))
     for check, result in report.items():
@@ -1003,15 +1130,19 @@ def cmd_host_init(args):
 
 
 def cmd_probe(args):
+    import json
+    from . import probe
     host = local_host()
     print(json.dumps(probe.run(host.root, disk_floor(host))))
 
 
 def disk_floor(host):
+    from . import macos
     return host.size("disk_floor", macos.total_memory())
 
 
 def cmd_record_pulled(args):
+    from . import models
     models.record(local_host(), args.alias, args.path, args.how)
 
 

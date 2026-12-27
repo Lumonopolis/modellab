@@ -28,14 +28,16 @@ class Lab:
         self.configure()
 
     def configure(self, **memory):
-        memory = {"reserve": "1G", **memory}  # fits any machine, a 7 GB CI runner too; a test may set its own
-        lines = [f'[hosts.local]\nroot = "{self.root}"\n[memory]\npoll = 0.2\n']
+        memory = {"reserve": "1G", "poll": 0.05, **memory}  # fits any machine, a 7 GB CI runner too; a test may set its own
+        lines = [f'[hosts.local]\nroot = "{self.root}"\n[memory]\n']
         lines += [f"{key} = {json.dumps(value)}\n" for key, value in memory.items()]
         self.config_path.write_text("".join(lines))
 
     def run(self, *command, budget="256M", env="none", name="test", extra=()):
-        result = subprocess.run([sys.executable, CLI, "run", "--budget", budget, "--env", env,
-                                 "--name", name, *extra, "--", *command],
+        self.root.mkdir(parents=True, exist_ok=True)
+        cwd_arg = () if "--cwd" in extra else ("--cwd", str(self.root))
+        result = subprocess.run([sys.executable, "-S", CLI, "run", "--budget", budget, "--env", env,
+                                 "--name", name, *cwd_arg, *extra, "--", *command],
                                 capture_output=True, text=True, check=True)
         return self.root / "runs" / result.stdout.split()[0]
 
@@ -45,5 +47,5 @@ class Lab:
             state, status = runs.state(path)
             if state in states:
                 return state, status
-            time.sleep(0.1)
+            time.sleep(0.02)
         raise AssertionError(f"{path.name} still {runs.state(path)} after {timeout} s")

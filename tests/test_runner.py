@@ -20,7 +20,11 @@ M = 2**20
 GROW = ("import time\n"
         "blocks = []\n"
         "for _ in range(32):\n"
-        "    blocks.append(bytearray(32 * 2**20)); time.sleep(0.1)\n")
+        "    blocks.append(bytearray(32 * 2**20)); time.sleep(0.06)\n")
+
+WAIT_GATE = ("import os, sys, time\n"
+             "while not os.path.exists(sys.argv[1]):\n"
+             "    time.sleep(0.02)\n")
 
 
 def gone(pid):
@@ -31,11 +35,11 @@ def wait_for(predicate, timeout=10):
     deadline = time.monotonic() + timeout
     while not predicate():
         assert time.monotonic() < deadline, "timed out"
-        time.sleep(0.1)
+        time.sleep(0.02)
 
 
 def cli(*args):
-    return subprocess.run([sys.executable, CLI, *args], capture_output=True, text=True, timeout=120)
+    return subprocess.run([sys.executable, "-S", CLI, *args], capture_output=True, text=True, timeout=120)
 
 
 def test_run_prints_only_the_run_id_on_standard_output(lab):
@@ -95,28 +99,31 @@ def test_children_left_running_when_the_main_process_ends_are_killed(lab):
     assert gone(int((path / "log").read_text().split()[0]))
 
 
-def test_jobs_whose_budgets_do_not_fit_together_run_one_after_the_other(lab):
+def test_jobs_whose_budgets_do_not_fit_together_run_one_after_the_other(lab, tmp_path):
     lab.configure(reserve="95%")
     budget = int(config.load()["local"].allowance(macos.total_memory()) * 0.6)
-    sleep = (sys.executable, "-c", "import time; time.sleep(8)")  # margin for a loaded machine
-    first = lab.run(*sleep, budget=str(budget))
-    second = lab.run(*sleep, budget=str(budget))
+    gate = tmp_path / "go"
+    first = lab.run(sys.executable, "-c", WAIT_GATE, str(gate), budget=str(budget))
+    second = lab.run(sys.executable, "-c", "pass", budget=str(budget))
     lab.wait(first, states=("running",))
     wait_for(lambda: "hold" in (runs.read_json(second / "status.json").get("reason") or ""))
+    gate.write_text("1")
     _, one = lab.wait(first)
     _, two = lab.wait(second)
     assert two["started"] >= one["ended"]
 
 
-def test_a_queued_job_can_be_stopped_before_it_starts(lab):
+def test_a_queued_job_can_be_stopped_before_it_starts(lab, tmp_path):
     lab.configure(reserve="95%")
     budget = int(config.load()["local"].allowance(macos.total_memory()) * 0.6)
-    first = lab.run(sys.executable, "-c", "import time; time.sleep(8)", budget=str(budget))  # margin under load
+    gate = tmp_path / "go"
+    first = lab.run(sys.executable, "-c", WAIT_GATE, str(gate), budget=str(budget))
     second = lab.run(sys.executable, "-c", "print('never')", budget=str(budget))
     lab.wait(first, states=("running",))
     assert cli("stop", second.name).returncode == 0
     state, status = lab.wait(second)
     assert state == "stopped" and "job_pid" not in status
+    gate.write_text("1")
     lab.wait(first)
 
 
@@ -129,7 +136,7 @@ def test_stop_ends_a_job_with_sigterm(lab):
 
 
 def test_stop_kills_a_job_that_ignores_sigterm(lab):
-    lab.configure(stop_grace=1)
+    lab.configure(stop_grace=0.3)
     ignore = ("import signal, time\n"
               "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
               "print('ready', flush=True)\n"
@@ -185,9 +192,8 @@ def test_a_python_job_stops_when_its_supervisor_dies(lab):
     env_dir = lab.root / "envs" / "plain"
     venv.create(env_dir, symlinks=True)  # linked, as uv makes them: a copied interpreter can miss its libpython
     env.install_hook(env_dir)
-    path = lab.run("python", "-c", "import time; time.sleep(60)", env="plain")
-    lab.wait(path, states=("running",))
-    time.sleep(1)
+    path = lab.run("python", "-c", "import time; print('ready', flush=True); time.sleep(60)", env="plain")
+    wait_for(lambda: (path / "log").exists() and "ready" in (path / "log").read_text())
     status = runs.read_json(path / "status.json")
     os.kill(status["supervisor_pid"], signal.SIGKILL)
     lab.wait(path, states=("lost",), timeout=5)
@@ -513,10 +519,10 @@ def test_a_job_writing_when_disk_runs_short_is_stopped(lab, monkeypatch, tmp_pat
 
 # Saves one 32 MiB checkpoint, then goes on without writing: a training job between saves.
 SAVE = ("import os, sys, time\n"
-        "time.sleep(0.6)\n"
+        "time.sleep(0.5)\n"
         "with open(sys.argv[1], 'wb') as f:\n"
         "    f.write(os.urandom(32 * 2**20)); f.flush(); os.fsync(f.fileno())\n"
-        "time.sleep(3)\n")
+        "time.sleep(0.8)\n")
 
 
 @pytest.mark.parametrize("window, state", [(60, "exited"), (2, "killed")])
@@ -554,7 +560,7 @@ def test_a_restarted_job_is_judged_on_what_it_writes_after_the_restart(lab, tmp_
     wait_for(lambda: job.measure() is not None and job.written >= 32 * M)
     assert runs.read_json(path / "live.json")["window_rate"] >= 32 * M / 60
     job.terminate("test")
-    job.start(lock)  # the same command again: it waits 0.6 s before it writes
+    job.start(lock)  # the same command again: it waits 0.5 s before it writes
     job.measure()
     live = runs.read_json(path / "live.json")
     assert live["written"] >= 32 * M and live["window_rate"] == 0 and live["write_rate"] == 0
@@ -571,7 +577,7 @@ def test_ps_says_when_disk_is_short(lab):
 
 def test_an_idle_job_runs_on_when_disk_runs_short(lab, monkeypatch):
     host = config.load()["local"].to_json()
-    path = runs.new_run(lab.root, {"host": host, "name": "t", "command": ["sleep", "2"], "cwd": "/",
+    path = runs.new_run(lab.root, {"host": host, "name": "t", "command": ["sleep", "0.3"], "cwd": "/",
                                    "env": None, "budget": 256 * M})
     lock = os.open(path / "lock", os.O_WRONLY | os.O_CREAT)
     fcntl.flock(lock, fcntl.LOCK_EX)
@@ -590,9 +596,9 @@ def test_a_job_counts_what_its_processes_wrote_including_ended_ones(lab):
               "writer = ('import os, sys, time\\n'\n"
               "          'with open(sys.argv[1], \"wb\") as f:\\n'\n"
               "          '    f.write(os.urandom(24 * 2**20)); f.flush(); os.fsync(f.fileno())\\n'\n"
-              "          'time.sleep(1)\\n')\n"
+              "          'time.sleep(0.4)\\n')\n"
               "subprocess.run([sys.executable, '-c', writer, 'child.bin'], check=True)\n"
-              "time.sleep(1)\n")
+              "time.sleep(0.4)\n")
     path = lab.run(sys.executable, "-c", script, extra=("--cwd", str(lab.root)))
     state, status = lab.wait(path)
     assert state == "exited", (path / "log").read_text()
@@ -634,7 +640,7 @@ def started(lab, path):
 
 
 def test_a_resumable_job_stopped_for_memory_is_requeued_and_starts_again(lab):
-    lab.configure(settle=1)  # the requeued job waits settle × 2^0 before it starts again
+    lab.configure(settle=0.2)  # the requeued job waits settle × 2^0 before it starts again
     path = lab.run(sys.executable, "-c", TWICE, extra=("--resumable",))
     started(lab, path)
     runs.write_json(path / "guard-stop", {"reason": "memory short: test", "kind": "memory short"})
@@ -664,10 +670,10 @@ def small_allowance(lab, **memory):
 
 
 def test_a_job_that_does_not_fit_makes_a_resumable_job_yield_and_runs_first(lab):
-    small_allowance(lab, requeues=0)  # making room is not a memory-short stop: it never uses up requeues
+    small_allowance(lab, settle=0.2, requeues=0)  # making room is not a memory-short stop: it never uses up requeues
     training = lab.run(sys.executable, "-c", TWICE, budget="768M", name="training", extra=("--resumable",))
     started(lab, training)
-    small = lab.run(sys.executable, "-c", "import time; time.sleep(1)", budget="512M", name="small")
+    small = lab.run(sys.executable, "-c", "import time; time.sleep(0.2)", budget="512M", name="small")
     assert lab.wait(small)[0] == "exited"
     state, status = lab.wait(training)
     assert (state, (training / "out" / "starts").read_text()) == ("exited", "xx")
@@ -677,16 +683,18 @@ def test_a_job_that_does_not_fit_makes_a_resumable_job_yield_and_runs_first(lab)
     assert small_status["started"] < status["ended"]  # the small job ran while training waited
 
 
-def test_a_user_stop_ends_a_requeued_job(lab):
-    small_allowance(lab)
+def test_a_user_stop_ends_a_requeued_job(lab, tmp_path):
+    small_allowance(lab, settle=0.2)
     training = lab.run(sys.executable, "-c", TWICE, budget="768M", name="training", extra=("--resumable",))
     started(lab, training)
-    small = lab.run(sys.executable, "-c", "import time; time.sleep(5)", budget="512M", name="small")
+    gate = tmp_path / "go"
+    small = lab.run(sys.executable, "-c", WAIT_GATE, str(gate), budget="512M", name="small")
     lab.wait(small, states=("running",))
     wait_for(lambda: runs.read_json(training / "status.json")["state"] == "queued")
     assert cli("stop", training.name).returncode == 0
     state, status = lab.wait(training)
     assert (state, status["reason"]) == ("stopped", "stopped while requeued")
+    gate.write_text("1")
     assert lab.wait(small)[0] == "exited"
 
 
@@ -697,7 +705,7 @@ def test_a_resumable_job_over_its_budget_is_killed_for_good(lab):
 
 
 def test_a_restart_records_the_code_it_starts_from(lab, tmp_path):
-    lab.configure(settle=1)
+    lab.configure(settle=0.2)
     repo = tmp_path / "project"
     repo.mkdir()
     git = functools.partial(subprocess.run, cwd=repo, check=True, capture_output=True)
@@ -793,7 +801,7 @@ def test_a_clean_checkout_keeps_no_code_copy(lab, tmp_path):
 
 
 def test_wait_reports_each_run_as_it_ends_and_fails_if_any_did(lab):
-    good = lab.run(sys.executable, "-c", "import time; time.sleep(1)", name="good")
+    good = lab.run(sys.executable, "-c", "import time; time.sleep(0.2)", name="good")
     bad = lab.run(sys.executable, "-c", "import sys; sys.exit(3)", name="bad")
     result = cli("wait", good.name, bad.name)
     assert result.returncode == 1
@@ -805,7 +813,7 @@ def test_wait_reports_each_run_as_it_ends_and_fails_if_any_did(lab):
 
 
 def test_wait_counts_a_requeued_job_as_still_running(lab):
-    lab.configure(settle=1)
+    lab.configure(settle=0.2)
     path = lab.run(sys.executable, "-c", TWICE, extra=("--resumable",))
     started(lab, path)
     waiting = subprocess.Popen([sys.executable, CLI, "wait", "--json", path.name], stdout=subprocess.PIPE, text=True)
@@ -870,3 +878,31 @@ def test_ps_rows_keep_the_text_programs_already_read():
              "started": 100.0, "ended": 3700.0, "yields": 2, "serve": None, "outside_env": ["mlx_lm"]}
     assert commands._ps_row(ended) == ("20261020-120000-abcd  exited     12.0G       -    1.0G   1h00m  train / "
                                        "exit 0; yielded 2x; mlx_lm loaded from outside the environment")
+
+
+def test_cli_fast_paths_and_parse_size(lab):
+    top = cli("--help")
+    assert top.returncode == 0
+    for cmd in ("run", "serve", "ps", "wait", "logs", "stop", "prune", "scorer", "label", "guard"):
+        assert f"\n    {cmd} " in top.stdout
+    ps_help = cli("ps", "--help")
+    assert ps_help.returncode == 0 and "--json" in ps_help.stdout
+    bad = cli("ps", "--hos", "local")
+    assert bad.returncode == commands.USAGE and "unrecognized arguments" in bad.stderr
+    missing_host = cli("ps", "--host", "--json")
+    assert missing_host.returncode == commands.USAGE and "expected one argument" in missing_host.stderr
+
+    total = 100 * 2**30
+    assert config.parse_size("40G", total) == 40 * 2**30
+    assert config.parse_size("512MiB", total) == 512 * 2**20
+    assert config.parse_size("15%", total) == 15 * 2**30
+    assert config.parse_size("max(8G, 15%)", total) == 15 * 2**30
+    assert config.parse_size("min(4G, 25%)", total) == 4 * 2**30
+    assert config.parse_size("1.5G", total) == int(1.5 * 2**30)
+    assert config.parse_size("1024B", total) == 1024
+    for invalid in ("", ".", "1.", ".5G", "lots", "max(1G)", "max(1G,2G,3G)", "-5G", "²G"):
+        with pytest.raises(ValueError, match="Not a size"):
+            config.parse_size(invalid, total)
+    host = config.load()["local"]
+    with pytest.raises(AttributeError):
+        del host.name

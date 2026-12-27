@@ -101,6 +101,10 @@ def test_writes_are_counted_from_the_start_or_restart():
     writes = guard.Writes(60, 10, since=5 * G)  # a restart after 5 GiB
     assert writes.rates(0.0, 5 * G) == (0.0, 0.0)
     assert writes.rates(1.0, 5 * G + 600) == (60.0, 10.0)
+    # Duplicate timestamp at the front (seeded on first call) must use the latest value at `start`.
+    dup = guard.Writes(10, 5, since=0)
+    dup.rates(10.0, 100)
+    assert dup.rates(15.0, 200) == (20.0, 20.0)
 
 
 def test_the_rate_now_holds_when_the_window_is_shorter():
@@ -122,11 +126,11 @@ def replay(readings, free, window=1800):
 
 
 def test_one_checkpoint_save_does_not_make_a_job_the_disk_victim():
-    # 2026-10-02: a training run wrote only its log for 13 hours, then saved its adapter (two
-    # 96 MB files) while another project filled the disk to 123.8 GiB free. Readings every 0.5 s.
-    quiet = [(i * 0.5, i * 4) for i in range(13 * 3600 * 2)]
+    # 2026-10-02: a training run wrote only its log for hours (well past the 30-minute write window),
+    # then saved its adapter (two 96 MB files) while another project filled the disk to 123.8 GiB free.
+    quiet = [(i * 0.5, i * 4) for i in range(2 * 3600 * 2)]
     end = quiet[-1][1]
-    after = [(13 * 3600 + i * 0.5, end + 191_818_780) for i in range(1, 2 * 3600)]
+    after = [(2 * 3600 + i * 0.5, end + 191_818_780) for i in range(1, 2 * 3600)]
     assert {victim for _, victim in replay(quiet + after, 123.8 * G)} == {None}
     # The ten-second rate used until then took the save for the disk filling and stopped the job.
     assert "job" in {victim for _, victim in replay(quiet + after, 123.8 * G, window=10)}
@@ -191,13 +195,22 @@ def test_process_readings_follow_a_child():
                               "import subprocess, sys, time\n"
                               "b = bytearray(200 * 2**20)\n"
                               "subprocess.Popen(['sleep', '5'])\n"
-                              "time.sleep(5)"], start_new_session=True)
+                              "print('ready', flush=True)\n"
+                              "time.sleep(5)"], stdout=subprocess.PIPE, start_new_session=True)
     try:
-        time.sleep(1)
-        footprint, start, _ = macos.process(child.pid)
+        assert child.stdout.readline().strip() == b"ready"
+        deadline = time.monotonic() + 5
+        while True:
+            info = macos.process(child.pid)
+            kids = macos.children(child.pid)
+            if info and info.footprint > 200 * 2**20 and kids:
+                break
+            assert time.monotonic() < deadline
+            time.sleep(0.02)
+        footprint, start, _ = info
         assert footprint > 200 * 2**20
         assert macos.process(child.pid).start == start
-        [grandchild] = macos.children(child.pid)
+        [grandchild] = kids
         assert set(macos.group(child.pid)) == {child.pid, grandchild}
     finally:
         os.killpg(child.pid, signal.SIGKILL)
@@ -207,9 +220,10 @@ def test_process_readings_follow_a_child():
 
 def test_the_run_tag_is_read_from_a_process_environment():
     tagged = {**os.environ, "MODELLAB_RUN_ID": "r1"}
-    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(5)"], env=tagged)
+    child = subprocess.Popen([sys.executable, "-c", "import time; print('ready', flush=True); time.sleep(5)"],
+                             stdout=subprocess.PIPE, env=tagged)
     try:
-        time.sleep(0.5)
+        assert child.stdout.readline().strip() == b"ready"
         assert macos.environment_has(child.pid, "MODELLAB_RUN_ID=r1") is True
         assert macos.environment_has(child.pid, "MODELLAB_RUN_ID=r2") is False
         assert child.pid in macos.user_processes()

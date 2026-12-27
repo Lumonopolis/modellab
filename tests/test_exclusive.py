@@ -17,15 +17,20 @@ G = 2**30
 M = 2**20
 
 
+WAIT_GATE = ("import os, sys, time\n"
+             "while not os.path.exists(sys.argv[1]):\n"
+             "    time.sleep(0.02)\n")
+
+
 def wait_for(predicate, timeout=15):
     deadline = time.monotonic() + timeout
     while not predicate():
         assert time.monotonic() < deadline, "timed out"
-        time.sleep(0.1)
+        time.sleep(0.02)
 
 
 def cli(*args):
-    return subprocess.run([sys.executable, CLI, *args], capture_output=True, text=True, timeout=60)
+    return subprocess.run([sys.executable, "-S", CLI, *args], capture_output=True, text=True, timeout=60)
 
 
 # Unit tests: exclusive admission, make_room, GpuShare, IOKit plist parsing
@@ -169,16 +174,21 @@ def test_parse_gpu_clients_keys_by_registry_entry_and_handles_failures(monkeypat
 # Real supervisor integration tests
 
 
-def test_exclusive_job_waits_for_running_job_and_holds_off_new_jobs(lab):
-    first = lab.run(sys.executable, "-c", "import time; time.sleep(3)", name="first")
+def test_exclusive_job_waits_for_running_job_and_holds_off_new_jobs(lab, tmp_path):
+    gate1, gate2 = tmp_path / "g1", tmp_path / "g2"
+    first = lab.run(sys.executable, "-c", WAIT_GATE, str(gate1), name="first")
     lab.wait(first, states=("running",))
 
-    exclusive = lab.run(sys.executable, "-c", "import time; time.sleep(3)", name="bench", extra=("--exclusive",))
+    exclusive = lab.run(sys.executable, "-c", WAIT_GATE, str(gate2), name="bench", extra=("--exclusive",))
     wait_for(lambda: "exclusive run waiting for" in (runs.read_json(exclusive / "status.json").get("reason") or ""))
 
     third = lab.run(sys.executable, "-c", "print('after')", name="third")
+    gate1.write_text("1")
     _, s1 = lab.wait(first)
     lab.wait(exclusive, states=("running",))
+    wait_for(lambda: f"waiting for exclusive run {exclusive.name}" in
+             (runs.read_json(third / "status.json").get("reason") or ""))
+    gate2.write_text("1")
     _, se = lab.wait(exclusive)
     _, s3 = lab.wait(third)
 
@@ -202,12 +212,12 @@ TWICE = (
 
 
 def test_exclusive_job_makes_resumable_job_yield_even_when_memory_fits(lab):
-    lab.configure(settle=1, requeues=0)  # make-room yields never consume requeues
+    lab.configure(settle=0.2, requeues=0)  # make-room yields never consume requeues
     training = lab.run(sys.executable, "-c", TWICE, budget="256M", name="train", extra=("--resumable",))
     lab.wait(training, states=("running",))
     wait_for(lambda: (training / "out" / "starts").exists())
 
-    bench = lab.run(sys.executable, "-c", "import time; time.sleep(1)", budget="256M", name="bench",
+    bench = lab.run(sys.executable, "-c", "import time; time.sleep(0.2)", budget="256M", name="bench",
                     extra=("--exclusive",))
     assert lab.wait(bench)[0] == "exited"
     state, train_status = lab.wait(training)
@@ -243,14 +253,16 @@ def test_exclusive_crash_cleanup_immediately_releases_exclusive_mode(lab):
     assert not (waiting_status.get("shared_gpu") or {}).get("runs")
 
 
-def test_short_overlapping_run_is_recorded_on_both_runs_without_mutating_run_json(lab):
-    long_run = lab.run(sys.executable, "-c", "import time; time.sleep(4)", name="long")
+def test_short_overlapping_run_is_recorded_on_both_runs_without_mutating_run_json(lab, tmp_path):
+    gate = tmp_path / "go"
+    long_run = lab.run(sys.executable, "-c", WAIT_GATE, str(gate), name="long")
     lab.wait(long_run, states=("running",))
     long_spec_before = (long_run / "run.json").read_text()
 
     # Very short overlapping run that starts and exits while `long_run` is running.
     short_run = lab.run(sys.executable, "-c", "print('quick')", name="quick")
     assert lab.wait(short_run)[0] == "exited"
+    gate.write_text("1")
     assert lab.wait(long_run)[0] == "exited"
 
     # run.json remains write-once; shared_gpu is recorded in status.json and exposed via ps/wait --json.
@@ -272,14 +284,14 @@ def test_short_overlapping_run_is_recorded_on_both_runs_without_mutating_run_jso
 
 
 def test_exclusive_resumable_yields_to_non_resumable_and_never_evicts_while_queued(lab):
-    lab.configure(settle=1, requeues=0)
+    lab.configure(settle=0.2, requeues=0)
     excl_res = lab.run(sys.executable, "-c", TWICE, budget="256M", name="excl-train",
                        extra=("--exclusive", "--resumable"))
     lab.wait(excl_res, states=("running",))
     wait_for(lambda: (excl_res / "out" / "starts").exists())
 
     # A normal non-resumable job makes the running exclusive resumable job yield.
-    normal = lab.run(sys.executable, "-c", "import time; time.sleep(1)", budget="256M", name="eval")
+    normal = lab.run(sys.executable, "-c", "import time; time.sleep(0.2)", budget="256M", name="eval")
     assert lab.wait(normal)[0] == "exited"
     state, status = lab.wait(excl_res)
     assert (state, (excl_res / "out" / "starts").read_text()) == ("exited", "xx")
@@ -406,13 +418,13 @@ CHECKPOINT_ON_TERM = (
 
 
 def test_make_room_yield_sends_sigterm_allows_checkpoint_and_requeues(lab):
-    lab.configure(settle=1, yield_grace=10, requeues=0)
+    lab.configure(settle=0.2, yield_grace=10, requeues=0)
     training = lab.run(sys.executable, "-c", CHECKPOINT_ON_TERM, budget="256M", name="ckpt-train",
                        extra=("--resumable",))
     lab.wait(training, states=("running",))
     wait_for(lambda: (training / "out" / "starts").exists())
 
-    bench = lab.run(sys.executable, "-c", "import time; time.sleep(0.5)", budget="256M", name="bench",
+    bench = lab.run(sys.executable, "-c", "import time; time.sleep(0.2)", budget="256M", name="bench",
                     extra=("--exclusive",))
     assert lab.wait(bench)[0] == "exited"
     state, train_status = lab.wait(training)
@@ -424,7 +436,7 @@ def test_make_room_yield_sends_sigterm_allows_checkpoint_and_requeues(lab):
 
 
 def test_make_room_yield_escalates_to_sigkill_after_yield_grace(lab):
-    lab.configure(settle=1, yield_grace=1, requeues=0)
+    lab.configure(settle=0.2, yield_grace=0.3, requeues=0)
     ignore_first = (
         "import os, pathlib, signal, time\n"
         "starts = pathlib.Path(os.environ['MODELLAB_RUN_DIR'], 'out', 'starts')\n"
@@ -439,7 +451,7 @@ def test_make_room_yield_escalates_to_sigkill_after_yield_grace(lab):
     lab.wait(training, states=("running",))
     wait_for(lambda: (training / "out" / "starts").exists())
 
-    bench = lab.run(sys.executable, "-c", "import time; time.sleep(0.5)", budget="256M", name="bench",
+    bench = lab.run(sys.executable, "-c", "import time; time.sleep(0.2)", budget="256M", name="bench",
                     extra=("--exclusive",))
     assert lab.wait(bench)[0] == "exited"
     state, train_status = lab.wait(training)
@@ -496,7 +508,7 @@ def test_make_room_yield_escalates_immediately_on_memory_emergency(lab, monkeypa
 
 
 def test_user_stop_during_make_room_yield_grace_stops_for_good(lab):
-    lab.configure(settle=1, yield_grace=15, stop_grace=1)
+    lab.configure(settle=0.2, yield_grace=15, stop_grace=0.3)
     trap_slow = (
         "import os, pathlib, signal, time\n"
         "out = pathlib.Path(os.environ['MODELLAB_RUN_DIR'], 'out')\n"
