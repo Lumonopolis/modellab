@@ -2207,6 +2207,98 @@ def test_scorer_check_pass7_convergence_regressions(tmp_path):
     _, shp_sum = scorer_check.evaluate(str_h_prob, kind="auto", seed=1)
     assert shp_sum["passed"] is True and shp_sum["kind"] == "ordinal"
 
+    # 16. Post-c5db645 audit regressions (all Codex + Claude findings):
+    #     (a) includes() constant classifier with differing vocab ("positive"/"negative" vs 1/0) aborts in --use auto
+    #     (b) model_graded_qa constant grader whose Score.answer matches yes/no human labels aborts in --use auto
+    #     (c) multi-epoch ordinal judge averages epochs (not majority-vote) when ordinal is inferred from numeric item labels
+    #     (d) custom rubric strings "correct"/"incorrect" with value=0.0 fallback parse directly to 1.0/0.0 under --use score
+    #     (e) single 'N' no-answer grade does not break C/I/N -> Y/N mapping under --use score
+    #     (f) 1-5 rubric judge with small numeric Score.answer uses Score.value (constant fails, perfect passes)
+    #     (g) boolean True/False grader maps cleanly to correct/incorrect under both --use auto and --use score
+    #     (h) --swap detects [[A]]/[[B]], A>B/B>A, ResponseA/ResponseB; 0/1 aborts in auto and works in --swap-mode position
+    inc_pn_h = {f"i{i}": i % 2 for i in range(20)}
+    inc_pn_log = {
+        "path": "incpn.eval", "scorers": ["includes"],
+        "rows": [{"id": f"i{i}", "epoch": 1, "error": None, "targets": ["positive" if i % 2 else "negative"],
+                  "scores": {"includes": {"value": float(i % 2), "raw": "C" if i % 2 else "I",
+                                          "values": None, "answer": "positive review" if (i // 2) % 2 == 0 else "positive sentiment", "explanation": None}}} for i in range(20)],
+    }
+    with pytest.raises(SystemExit, match="Ambiguous .eval log"):
+        scorer_check.load_eval_scores(inc_pn_log, use="auto", hinted_kind=None, human_labels=inc_pn_h)
+
+    mg_const_h = {f"i{i}": "yes" if i % 2 == 0 else "no" for i in range(20)}
+    mg_const_log = {
+        "path": "mgc.eval", "scorers": ["model_graded_qa"],
+        "rows": [{"id": f"i{i}", "epoch": 1, "error": None, "targets": ["yes"],
+                  "scores": {"model_graded_qa": {"value": 1.0, "raw": "C", "values": None, "answer": mg_const_h[f"i{i}"], "explanation": None}}} for i in range(20)],
+    }
+    with pytest.raises(SystemExit, match="Ambiguous .eval log"):
+        scorer_check.load_eval_scores(mg_const_log, use="auto", hinted_kind="categorical", human_labels=mg_const_h)
+
+    me_ord_h = {f"i{i}": (i % 3) + 1 for i in range(18)}
+    me_ord_log = {
+        "path": "meo.eval", "scorers": ["judge"],
+        "rows": [{"id": k, "epoch": ep, "error": None, "targets": ["ref"],
+                  "scores": {"judge": {"value": 1.0 if ep < v else 0.0, "raw": "C" if ep < v else "I", "values": None, "answer": None, "explanation": None}}}
+                 for k, v in me_ord_h.items() for ep in range(1, 6)],
+    }
+    meo_sc, _, _ = scorer_check.load_eval_scores(me_ord_log, use="score", hinted_kind=None, human_labels=me_ord_h)
+    _, meo_sum = scorer_check.evaluate([{"id": k, "human": me_ord_h[k], "scorer": meo_sc[k][0]} for k in me_ord_h], kind="auto", seed=1)
+    assert meo_sum["passed"] is True and meo_sum["metrics"]["spearman"] == pytest.approx(1.0)
+
+    rub_str_h = {f"i{i}": i % 2 for i in range(20)}
+    rub_str_log = {
+        "path": "rs.eval", "scorers": ["judge"],
+        "rows": [{"id": f"i{i}", "epoch": 1, "error": None, "targets": ["ref"],
+                  "scores": {"judge": {"value": 0.0, "raw": "correct" if i % 2 else "incorrect", "values": None, "answer": None, "explanation": None}}} for i in range(20)],
+    }
+    rs_sc, _, _ = scorer_check.load_eval_scores(rub_str_log, use="score", hinted_kind="categorical", human_labels=rub_str_h)
+    _, rs_sum = scorer_check.evaluate([{"id": k, "human": rub_str_h[k], "scorer": rs_sc[k][0]} for k in rub_str_h], kind="categorical", seed=1)
+    assert rs_sum["passed"] is True and rs_sum["metrics"]["agreement"] == pytest.approx(1.0)
+
+    yn_n_h = {f"i{i}": "Y" if i % 2 else "N" for i in range(20)}
+    yn_n_log = {
+        "path": "ynn.eval", "scorers": ["mg"],
+        "rows": [{"id": f"i{i}", "epoch": 1, "error": None, "targets": ["ref"],
+                  "scores": {"mg": {"value": float(i % 2), "raw": "N" if i == 0 else ("C" if i % 2 else "I"), "values": None, "answer": "some", "explanation": None}}} for i in range(20)],
+    }
+    ynn_sc, _, _ = scorer_check.load_eval_scores(yn_n_log, use="score", hinted_kind="categorical", human_labels=yn_n_h)
+    _, ynn_sum = scorer_check.evaluate([{"id": k, "human": yn_n_h[k], "scorer": ynn_sc[k][0]} for k in yn_n_h], kind="categorical", seed=1)
+    assert ynn_sum["passed"] is True and ynn_sum["metrics"]["agreement"] == pytest.approx(1.0)
+
+    rub5_h = {f"i{i}": (i % 5) + 1 for i in range(40)}
+    rub5_const = {
+        "path": "r5c.eval", "scorers": ["r"],
+        "rows": [{"id": f"i{i}", "epoch": 1, "error": None, "targets": [f"rubric {i}"],
+                  "scores": {"r": {"value": 3.0, "raw": 3, "values": None, "answer": str(min(9, (i % 5) + 1 + (i % 3))), "explanation": None}}} for i in range(40)],
+    }
+    r5c_sc, _, _ = scorer_check.load_eval_scores(rub5_const, use="auto", hinted_kind=None, human_labels=rub5_h)
+    _, r5c_sum = scorer_check.evaluate([{"id": k, "human": rub5_h[k], "scorer": r5c_sc[k][0]} for k in rub5_h], kind="auto", seed=1)
+    assert r5c_sum["passed"] is False
+
+    bool_ci_h = {f"i{i}": "correct" if i % 2 == 0 else "incorrect" for i in range(20)}
+    bool_ci_log = {
+        "path": "bci.eval", "scorers": ["j"],
+        "rows": [{"id": f"i{i}", "epoch": 1, "error": None, "targets": [f"Ref {i}"],
+                  "scores": {"j": {"value": 1.0 if i % 2 == 0 else 0.0, "raw": (i % 2 == 0), "values": None, "answer": f"essay {i}", "explanation": None}}} for i in range(20)],
+    }
+    for u_m in ("auto", "score"):
+        bci_sc, _, _ = scorer_check.load_eval_scores(bool_ci_log, use=u_m, hinted_kind="categorical", human_labels=bool_ci_h)
+        _, bci_sum = scorer_check.evaluate([{"id": k, "human": bool_ci_h[k], "scorer": bci_sc[k][0]} for k in bool_ci_h], kind="categorical", seed=1)
+        assert bci_sum["passed"] is True and bci_sum["metrics"]["agreement"] == pytest.approx(1.0)
+
+    for p0, p1 in (("[[A]]", "[[B]]"), ("A>B", "B>A"), ("ResponseA", "ResponseB")):
+        sw_m = [{"id": f"i{i}", "human": p0 if i % 2 == 0 else p1, "scorer": p0 if i % 2 == 0 else p1} for i in range(20)]
+        sw_s = {f"i{i}": (p1 if i % 2 == 0 else p0, None) for i in range(20)}
+        _, sw_res = scorer_check.evaluate(sw_m, swap_scores=sw_s, swap_mode="auto", seed=1)
+        assert sw_res["passed"] is True and sw_res["swap"]["mode"] == "position" and sw_res["swap"]["flip_rate"] == 0.0
+    zo_m = [{"id": f"i{i}", "human": i % 2, "scorer": i % 2} for i in range(40)]
+    zo_s = {f"i{i}": (1 - (i % 2), None) for i in range(40)}
+    with pytest.raises(SystemExit, match="Ambiguous --swap labels"):
+        scorer_check.evaluate(zo_m, swap_scores=zo_s, swap_mode="auto", seed=1)
+    _, zo_pos = scorer_check.evaluate(zo_m, swap_scores=zo_s, swap_mode="position", seed=1)
+    assert zo_pos["passed"] is True and zo_pos["swap"]["flip_rate"] == 0.0
+
 
 
 

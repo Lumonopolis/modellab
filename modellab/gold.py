@@ -440,14 +440,25 @@ def _dumps_jsonl(obj):
     )
 
 
+def _loads_strict(line):
+    def _no_dups(pairs):
+        out = {}
+        for k, v in pairs:
+            if k in out:
+                raise ValueError(f"duplicate JSON key {k!r}")
+            out[k] = v
+        return out
+    return json.loads(line, object_pairs_hook=_no_dups)
+
+
 def read_items(path):
     items, seen = [], set()
     for number, line in enumerate(Path(path).read_text(encoding="utf-8").split("\n"), 1):
         if not line.strip():
             continue
         try:
-            item = json.loads(line)
-        except json.JSONDecodeError as error:
+            item = _loads_strict(line)
+        except ValueError as error:
             raise Invalid(f"{path}:{number}: {error}")
         if not isinstance(item, dict) or not isinstance(item.get("id"), str) or not ID.fullmatch(item["id"]):
             raise Invalid(f"{path}:{number}: an item needs an id of letters, digits, '_', '.' or '-'")
@@ -468,8 +479,8 @@ def read_labels(path):
         if not line.strip():
             continue
         try:
-            records.append(json.loads(line))
-        except json.JSONDecodeError as error:
+            records.append(_loads_strict(line))
+        except ValueError as error:
             raise Invalid(f"{path}:{number}: {error}")
     return records
 
@@ -575,25 +586,34 @@ def freeze(folder):
     pane_fields = {pane["field"] for pane in task["panes"]} | {
         pane["against"] for pane in task["panes"] if pane["show"] == "diff"
     }
+    chat_fields = {pane["field"] for pane in task["panes"] if pane["show"] == "chat"}
     media_dict_keys = {"file", "media", "alt", "caption", "label", "title", "type", "mime", "mime_type", "role", "width", "height"}
-    skip_arg_keys = {"arguments", "args", "function_call", "tool_calls"}
+    skip_arg_keys = {"arguments", "args", "function_call", "tool_calls", "tool_use"}
 
-    def _freeze_value(value, item_id, *, in_pane, top_level=False):
+    def _freeze_value(value, item_id, *, in_pane, in_chat=False, depth=0):
         if isinstance(value, dict):
+            # Never mutate Anthropic/OpenAI tool-call argument payloads (e.g. {"type": "tool_use", "input": {"file": ...}}).
+            if str(value.get("type") or "").lower() == "tool_use":
+                return value
+            is_chat_msg = in_chat and depth <= 1
             if "file" in value and isinstance(value["file"], str) and (
-                (in_pane and top_level) or set(value) <= media_dict_keys
+                (in_pane and depth == 0) or is_chat_msg or set(value) <= media_dict_keys
             ):
                 src = media_path(folder, value)
                 if src is None or not src.is_file():
                     raise Invalid(f"item {item_id}: missing media file {value['file']!r}")
                 stored = _store(folder, src)
-                return {**{k: v for k, v in value.items() if k != "file"}, "media": stored}
+                frozen_d = {**{k: v for k, v in value.items() if k != "file"}, "media": stored}
+                return {
+                    k: (v if k in skip_arg_keys or k == "media" else _freeze_value(v, item_id, in_pane=in_pane, in_chat=in_chat, depth=depth + 1))
+                    for k, v in frozen_d.items()
+                }
             return {
-                k: (v if k in skip_arg_keys else _freeze_value(v, item_id, in_pane=in_pane))
+                k: (v if k in skip_arg_keys else _freeze_value(v, item_id, in_pane=in_pane, in_chat=in_chat, depth=depth + 1))
                 for k, v in value.items()
             }
         if isinstance(value, list):
-            return [_freeze_value(v, item_id, in_pane=in_pane) for v in value]
+            return [_freeze_value(v, item_id, in_pane=in_pane, in_chat=in_chat, depth=depth + 1) for v in value]
         return value
 
     def _collect_media(value, out):
@@ -610,7 +630,7 @@ def freeze(folder):
     for item in items:
         for field, value in list(item.items()):
             if field != "id":
-                item[field] = _freeze_value(value, item["id"], in_pane=(field in pane_fields), top_level=True)
+                item[field] = _freeze_value(value, item["id"], in_pane=(field in pane_fields), in_chat=(field in chat_fields), depth=0)
     serialized = "".join(_dumps_jsonl(item) + "\n" for item in items)
     _write(folder / "items.jsonl", serialized)
     names = ["task.toml", "items.jsonl"] + [name for name in ("labels.jsonl",) if (folder / name).exists()]

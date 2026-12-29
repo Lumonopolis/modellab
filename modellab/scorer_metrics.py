@@ -13,6 +13,11 @@ POSITION_PAIRS = (
     ("1", "2"),
     ("left", "right"),
     ("first", "second"),
+    ("[[a]]", "[[b]]"),
+    ("a>b", "b>a"),
+    ("a > b", "b > a"),
+    ("a<b", "b<a"),
+    ("a < b", "b < a"),
 )
 TIE_LABELS = frozenset({"tie", "draw", "equal", "neither", "both"})
 
@@ -395,7 +400,7 @@ def two_sided_sign_test_p(pos_count, neg_count):
 
 
 def _split_position_prefix(label):
-    """Split 'model a' / 'response_1' / 'Model Response_A' at the rightmost separator into (prefix_with_sep, suffix)."""
+    """Split 'model a' / 'response_1' / 'Model Response_A' / 'responsea' into (prefix, suffix)."""
     best_pos, best_sep = -1, None
     for sep in (" ", "_", "-"):
         pos = label.rfind(sep)
@@ -403,15 +408,18 @@ def _split_position_prefix(label):
             best_pos, best_sep = pos, sep
     if best_sep is not None and best_pos > 0:
         return label[:best_pos + 1], label[best_pos + 1:]
+    if len(label) >= 3 and label[-1] in ("a", "b", "1", "2") and label[:-1].isalpha():
+        return label[:-1], label[-1]
     return None, label
 
 
-def detect_position_pair(labels):
+def detect_position_pair(labels, *, allow_zero_one=False):
     """Identify a canonical pairwise position pair (bare e.g. ('a','b') or prefixed e.g. ('model a','model b'))."""
     non_ties = {label for label in labels if label not in TIE_LABELS}
     if not non_ties:
         return None
-    for pair in POSITION_PAIRS:
+    pairs = POSITION_PAIRS + ((("0", "1"),) if allow_zero_one else ())
+    for pair in pairs:
         if non_ties <= set(pair):
             return pair
     split = [_split_position_prefix(tok) for tok in non_ties]
@@ -419,7 +427,7 @@ def detect_position_pair(labels):
     if len(prefixes) == 1 and None not in prefixes:
         prefix = next(iter(prefixes))
         suffixes = {s for _, s in split}
-        for p0, p1 in POSITION_PAIRS:
+        for p0, p1 in pairs:
             if suffixes <= {p0, p1}:
                 return (prefix + p0, prefix + p1)
     return None

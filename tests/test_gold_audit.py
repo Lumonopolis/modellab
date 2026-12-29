@@ -950,6 +950,42 @@ def test_gold_audit_pass7_convergence_regressions(tmp_path):
     assert gold_audit.audit(fz_dir / "versions" / ver_fz)["passed"] is True
     assert gold_audit.audit(fz_dir)["passed"] is True
 
+    # 10. Post-c5db645 freeze regressions (Codex + Claude):
+    #     (a) freeze rejects duplicate JSON keys without overwriting items.jsonl;
+    #     (b) freeze freezes direct chat message attachments {"role":"user","content":"...","file":"a.jpg"};
+    #     (c) freeze leaves Anthropic {"type":"tool_use","name":"read_file","input":{"file":"..."}} untouched!
+    dup_dir = tmp_path / "dup-k"
+    dup_dir.mkdir()
+    (dup_dir / "task.toml").write_text('[[pane]]\nfield = "text"\nshow = "text"\n')
+    raw_dup = '{"id":"a","text":"Example","label":"bad","label":"good"}\n'
+    (dup_dir / "items.jsonl").write_text(raw_dup)
+    with pytest.raises(gold.Invalid, match="duplicate JSON key"):
+        gold.freeze(dup_dir)
+    assert (dup_dir / "items.jsonl").read_text() == raw_dup
+
+    chat_fz = tmp_path / "chat-fz"
+    chat_fz.mkdir()
+    (chat_fz / "a.jpg").write_bytes(b"\xff\xd8\xff\xe0" + b"c" * 32)
+    (chat_fz / "app.py").write_text("print('hi')\n")
+    (chat_fz / "task.toml").write_text('[[pane]]\nfield = "messages"\nshow = "chat"\n')
+    (chat_fz / "items.jsonl").write_text(
+        json.dumps({
+            "id": "c1",
+            "messages": [
+                {"role": "user", "content": "Describe this image", "file": "a.jpg"},
+                {"role": "assistant", "content": [{"type": "tool_use", "name": "read_file", "input": {"file": "app.py"}}]},
+            ],
+        }) + "\n"
+    )
+    ver_cf = gold.freeze(chat_fz)
+    cf_items = gold.read_items(chat_fz / "versions" / ver_cf / "items.jsonl")
+    assert "media" in cf_items[0]["messages"][0] and cf_items[0]["messages"][0]["content"] == "Describe this image"
+    assert cf_items[0]["messages"][1]["content"][0]["input"] == {"file": "app.py"}
+    cf_man = json.loads((chat_fz / "versions" / ver_cf / "manifest.json").read_text())
+    assert len(cf_man["media"]) == 1
+    assert gold_audit.audit(chat_fz / "versions" / ver_cf)["passed"] is True
+    assert gold_audit.audit(chat_fz)["passed"] is True
+
 
 
 
