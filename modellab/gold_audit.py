@@ -86,6 +86,12 @@ def _norm_split(val):
 
 
 def _norm_for_hash(obj):
+    if isinstance(obj, bool):
+        return obj
+    if isinstance(obj, float):
+        if obj == 0.0:
+            return 0
+        return int(obj) if obj.is_integer() else obj
     if isinstance(obj, str):
         return unicodedata.normalize("NFC", obj)
     if isinstance(obj, dict):
@@ -203,13 +209,15 @@ def _walk_media(val, field, iid, folder, media_root, root, frozen, strict, pane_
             extras = {k: _walk_media(v, field, iid, folder, media_root, root, frozen, False, pane_show, cache,
                                      mkeys, mshas, seen_media, fails, warns, unchecked, top_level=False)
                       for k, v in val.items() if k not in ("media", "file")}
+            if "__media_sha256__" in extras:
+                return {"__media_sha256__": digest, "__extras__": extras}
             return {"__media_sha256__": digest, **extras}
         return val
     if isinstance(val, list):
         if strict and not val:
             fails.append(_issue("corrupt_media", f"item {iid} ({field}): empty media list", id=iid, field=field))
         return [_walk_media(v, field, iid, folder, media_root, root, frozen, strict, pane_show, cache,
-                            mkeys, mshas, seen_media, fails, warns, unchecked, top_level=False) for v in val]
+                            mkeys, mshas, seen_media, fails, warns, unchecked, top_level=top_level) for v in val]
     if isinstance(val, dict):
         if strict:
             fails.append(_issue("corrupt_media", f"item {iid} ({field}): media dict missing 'file' or 'media' key", id=iid, field=field))
@@ -297,11 +305,21 @@ def _verify_manifest(files, media_root, cache, fails):
         if actual != expected:
             fails.append(_issue("corrupt_manifest", f"frozen file {name} hash mismatch (expected {str(expected)[:12]}, got {actual[:12]})"))
     manifest_resolved = (files / "manifest.json").resolve()
+    media_root_resolved = media_root.resolve()
+    listed_media_resolved = {
+        (media_root_resolved / mname).resolve()
+        for mname in media_list
+        if gold.MEDIA.fullmatch(mname)
+    }
     for actual_path in sorted(files.rglob("*")):
-        if actual_path.is_file() and actual_path.resolve() != manifest_resolved:
-            if actual_path.resolve() not in listed_resolved:
-                rel = actual_path.relative_to(files)
-                fails.append(_issue("corrupt_manifest", f"unlisted file in frozen version: {rel}"))
+        if actual_path.name == ".DS_Store":
+            continue
+        if actual_path.is_file():
+            resolved_p = actual_path.resolve()
+            if resolved_p == manifest_resolved or resolved_p in listed_resolved or resolved_p in listed_media_resolved:
+                continue
+            rel = actual_path.relative_to(files)
+            fails.append(_issue("corrupt_manifest", f"unlisted file in frozen version: {rel}"))
     for mname in media_list:
         if not gold.MEDIA.fullmatch(mname):
             fails.append(_issue("corrupt_manifest", f"invalid media entry in manifest: {mname!r}"))
@@ -319,9 +337,11 @@ def _load_set(spec, cache, *, split_field=None, key_fields=None, allow_auto_spli
     except (gold.Invalid, ValueError) as error:
         return {"files": None, "task": None, "frozen": False, "split_field": None, "hash_fields": [], "pane_fields": [],
                 "records": [], "media_keys": set(), "failures": [_issue("invalid_set", str(error))], "warnings": [], "unchecked": []}
-    is_version_dir = files == folder and files.parent.name == "versions"
-    frozen = (files != folder) or (files / "manifest.json").is_file() or is_version_dir
-    base_folder = files.parent.parent if is_version_dir else folder
+    files_res = files.resolve()
+    folder_res = folder.resolve()
+    is_version_dir = files_res == folder_res and files_res.parent.name == "versions"
+    frozen = (files_res != folder_res) or (files / "manifest.json").is_file() or is_version_dir
+    base_folder = files_res.parent.parent if is_version_dir else folder_res
     media_root = base_folder / "media"
     manifest_media = _verify_manifest(files, media_root, cache, fails) if frozen else None
     task = None

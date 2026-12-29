@@ -272,8 +272,10 @@ def cmd_scorer_check(args):
     try:
         from . import gold_audit
         folder, files = gold.open_set(args.set)
-        is_version_dir = files == folder and files.parent.name == "versions"
-        is_frozen = (files != folder) or (files / "manifest.json").is_file() or is_version_dir
+        files_res = files.resolve()
+        folder_res = folder.resolve()
+        is_version_dir = files_res == folder_res and files_res.parent.name == "versions"
+        is_frozen = (files_res != folder_res) or (files / "manifest.json").is_file() or is_version_dir
         if is_frozen:
             loaded = gold_audit._load_set(args.set, {})
             integrity_kinds = {

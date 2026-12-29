@@ -306,14 +306,18 @@ def calibration_metrics(targets, probs, *, n_bins=10):
         if scale <= 0.0:
             baseline_brier = 0.0
             brier_skill = None
-        elif baseline_brier > 0.0:
-            raw_skill = 1.0 - brier / baseline_brier
-            brier_skill = raw_skill if math.isfinite(raw_skill) else None
         else:
-            # Tiny non-constant targets whose squared deviations underflow float64 still have a well-defined skill ratio.
+            # Scale deviations by max deviation so subnormal or tiny-variance targets preserve exact Brier skill without overflow.
             scaled_base = math.fsum(((v - mean_dy) / scale) ** 2 for v in dy) / n
-            scaled_brier = math.fsum(((p - y) / scale) ** 2 for y, p in zip(targets, probs)) / n
-            raw_skill = (1.0 - scaled_brier / scaled_base) if scaled_base > 0.0 else float("nan")
+            max_err = max(abs(p - y) for y, p in zip(targets, probs))
+            try:
+                if max_err > 0.0 and (max_err / scale) > 1e150:
+                    raw_skill = float("nan")
+                else:
+                    scaled_brier = math.fsum(((p - y) / scale) ** 2 for y, p in zip(targets, probs)) / n
+                    raw_skill = (1.0 - scaled_brier / scaled_base) if scaled_base > 0.0 else float("nan")
+            except OverflowError:
+                raw_skill = float("nan")
             brier_skill = raw_skill if math.isfinite(raw_skill) else None
     overconfidence = math.fsum(p - y for y, p in zip(targets, probs)) / n
 

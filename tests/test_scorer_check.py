@@ -1510,6 +1510,46 @@ def test_scorer_check_pass4_convergence_regressions(tmp_path):
     assert len(scorer_check._validated_labels(lp)) == 2
 
 
+def test_scorer_check_pass5_convergence_regressions():
+    sm = scorer_check.scorer_metrics
+
+    # 1. Case-sensitive human labels ("A" vs "a") and omitted colliding human label ("A!") rejected cleanly
+    with pytest.raises(SystemExit, match="collide"):
+        scorer_check.evaluate(_matched([("A", "A"), ("a", "A"), ("B", "B")] * 5), seed=1)
+    all_h = {f"i{k}": ("A" if k < 10 else ("B" if k < 20 else "A!")) for k in range(21)}
+    m20 = [{"id": f"i{k}", "human": all_h[f"i{k}"], "scorer": all_h[f"i{k}"], "reason": None} for k in range(20)]
+    with pytest.raises(SystemExit, match="collide"):
+        scorer_check.evaluate(m20, all_human_labels=all_h, attempted_count=21, seed=1)
+
+    # 2. Idempotent _normal_category (e.g. '"A".') and huge 5000-digit decimal string (no int-str-digits crash!)
+    assert scorer_check._normal_category('"A".') == scorer_check._normal_category(scorer_check._normal_category('"A".')) == "a"
+    long_num = "1" * 5000 + ".0"
+    assert scorer_check._normal_category(long_num) == "1" * 5000
+
+    # 3. Subnormal Brier skill exact (-1.0) and extreme overflow-safe skill (None, no OverflowError)
+    sub_cal = sm.calibration_metrics([0, 3.5e-162], [0, 0])
+    assert sub_cal["brier_skill"] == pytest.approx(-1.0)
+    ov_cal = sm.calibration_metrics([0, 1e-200], [0, 1])
+    assert ov_cal["brier_skill"] is None
+
+    # 4. Mixed int/float exact integer mean, mixed epoch types sort cleanly, coverage pct never prints 90.0% < 90%
+    assert scorer_check._exact_mean([2**53, float(2**53 + 2)]) == 2**53 + 1
+    mix_ep = {
+        "path": "mix.eval", "scorers": ["s"],
+        "rows": [
+            {"id": "x", "epoch": 1, "error": None, "scores": {"s": {"value": 1, "values": None}}},
+            {"id": "x", "epoch": "2", "error": None, "scores": {"s": {"value": 1, "values": None}}},
+        ],
+    }
+    ep_out, _, _ = scorer_check.load_eval_scores(mix_ep, use="score")
+    assert ep_out["x"][0] == 1
+
+    m899 = _matched([("a", "a")] * 450 + [("b", "b")] * 449)
+    _, cov_sum = scorer_check.evaluate(m899, attempted_count=999, seed=1)
+    assert cov_sum["passed"] is False and "89.99%" in cov_sum["reason"] and "90.0%" not in cov_sum["reason"]
+
+
+
 
 
 

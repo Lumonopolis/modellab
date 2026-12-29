@@ -110,14 +110,22 @@ def _fmt_ece_pair(actual, limit):
     return _fmt_threshold_pair(actual, limit, min_digits=3)
 
 
+def _fmt_pct_below(actual_rate, limit_rate):
+    pct, lim = actual_rate * 100.0, limit_rate * 100.0
+    for digits in (1, 2, 3, 4, 6):
+        a_s = f"{pct:.{digits}f}%"
+        if a_s != f"{lim:.{digits}f}%":
+            return a_s
+    return f"{pct:.8f}%"
+
+
 def _exact_mean(values):
     if len(values) == 1:
         return values[0]
-    if all(type(v) is int for v in values):
-        total = sum(values)
-        if total % len(values) == 0:
-            return total // len(values)
-    return float(sum((Fraction(v) for v in values), Fraction(0)) / len(values))
+    mean_f = sum((Fraction(v) for v in values), Fraction(0)) / len(values)
+    if mean_f.denominator == 1:
+        return mean_f.numerator
+    return float(mean_f)
 
 
 def _integer_like(value):
@@ -129,7 +137,16 @@ def _integer_like(value):
 _INT_DECIMAL_RE = re.compile(r"^[+-]?\d+\.0+$")
 
 
-def _base_category(value):
+def _strip_int_decimal(text):
+    if not _INT_DECIMAL_RE.fullmatch(text):
+        return text
+    head = text.split(".", 1)[0]
+    sign = "-" if head.startswith("-") else ""
+    digits = head.lstrip("+-").lstrip("0") or "0"
+    return "0" if digits == "0" else (sign + digits)
+
+
+def _raw_category_key(value):
     if isinstance(value, (dict, list)) or value is None:
         raise SystemExit(f"Categorical label {value!r} must be a scalar (string, number, or boolean)")
     if isinstance(value, float) and not math.isfinite(value):
@@ -137,22 +154,35 @@ def _base_category(value):
     if isinstance(value, float) and value.is_integer():
         return str(int(value))
     text = unicodedata.normalize("NFC", str(value)).strip()
-    if _INT_DECIMAL_RE.fullmatch(text):
-        return str(int(text.split(".", 1)[0]))
-    return text.lower()
+    return _strip_int_decimal(text)
 
 
 def _normal_category(value):
-    base = _base_category(value)
-    if not base:
+    cur = _raw_category_key(value).lower()
+    if not cur:
         return ""
-    stripped = base
-    while len(stripped) >= 2 and stripped[0] == stripped[-1] and stripped[0] in ("'", '"'):
-        stripped = stripped[1:-1].strip()
-    normed = stripped.rstrip(".!?,;:").strip()
-    if _INT_DECIMAL_RE.fullmatch(normed):
-        return str(int(normed.split(".", 1)[0]))
-    return normed if normed else stripped
+    while True:
+        nxt = cur
+        if len(nxt) >= 2 and nxt[0] == nxt[-1] and nxt[0] in ("'", '"'):
+            nxt = nxt[1:-1].strip()
+        stripped = nxt.rstrip(".!?,;:").strip()
+        nxt = stripped if stripped else nxt
+        nxt = _strip_int_decimal(nxt)
+        if nxt == cur:
+            return cur
+        cur = nxt
+
+
+def _check_human_label_collisions(raw_values):
+    raw_by_norm = collections.defaultdict(set)
+    for val in raw_values:
+        raw_by_norm[_normal_category(val)].add(_raw_category_key(val))
+    if collisions := {k: sorted(v) for k, v in raw_by_norm.items() if len(v) > 1}:
+        detail = ", ".join(f"{v} -> {k!r}" for k, v in sorted(collisions.items()))
+        raise SystemExit(
+            f"Distinct human labels collide under categorical normalization ({detail}); "
+            "clean or disambiguate labels before running scorer check"
+        )
 
 
 def _median(values):
@@ -600,7 +630,7 @@ def load_eval_scores(log, *, scorer=None, use="auto", hinted_kind=None):
 
     found = {}
     for item_id, runs in grouped.items():
-        runs.sort(key=lambda r: r[0])
+        runs.sort(key=lambda r: (0 if isinstance(r[0], int) else 1, r[0]))
         explanation = next((r[4] for r in runs if r[4]), None)
         if use == "score" or (use == "auto" and hinted_kind == "ordinal"):
             nums = []
@@ -738,6 +768,8 @@ def evaluate(matched, *, kind="auto", hinted_kind=None, seed=1,
             raise SystemExit("--prob-field applies to categorical scorers; in ordinal mode calibration is computed directly when scores lie in [0, 1]")
         items, summary = _evaluate_ordinal(matched, seed, max_ece=max_ece)
     else:
+        if all_human_labels is not None:
+            _check_human_label_collisions(list(all_human_labels.values()) + [m["human"] for m in matched])
         expected_human_counts = (
             collections.Counter(_normal_category(v) for v in all_human_labels.values())
             if all_human_labels is not None else None
@@ -770,7 +802,7 @@ def evaluate(matched, *, kind="auto", hinted_kind=None, seed=1,
             extra_failures.append(
                 f"human label consensus incomplete: {human_tie_count}/{consensus_pool} "
                 f"({(1.0 - consensus_rate) * 100:.1f}%) labeled items tied across labellers "
-                f"(need at least {int(MIN_COVERAGE * 100)}% consensus)"
+                f"(consensus {_fmt_pct_below(consensus_rate, MIN_COVERAGE)}, need at least {int(MIN_COVERAGE * 100)}%)"
             )
         else:
             unchecked.append(f"human labels: {human_tie_count} item(s) excluded due to multi-labeller tie")
@@ -784,7 +816,7 @@ def evaluate(matched, *, kind="auto", hinted_kind=None, seed=1,
         if coverage < MIN_COVERAGE:
             scope = "attempted human-labeled items" if allow_subset else "human-labeled items"
             extra_failures.append(
-                f"primary scorer coverage incomplete: {len(matched)}/{attempted_count} ({coverage * 100:.1f}%) "
+                f"primary scorer coverage incomplete: {len(matched)}/{attempted_count} ({_fmt_pct_below(coverage, MIN_COVERAGE)}) "
                 f"{scope} produced usable scores (need at least {int(MIN_COVERAGE * 100)}%)"
             )
     if allow_subset and total_human_count is not None and len(matched) < total_human_count:
@@ -801,7 +833,7 @@ def evaluate(matched, *, kind="auto", hinted_kind=None, seed=1,
             summary["epoch_coverage"] = round(ep_rate, 4)
             if ep_rate < MIN_COVERAGE:
                 extra_failures.append(
-                    f"epoch coverage incomplete: {usable_ep}/{total_ep} ({ep_rate * 100:.1f}%) "
+                    f"epoch coverage incomplete: {usable_ep}/{total_ep} ({_fmt_pct_below(ep_rate, MIN_COVERAGE)}) "
                     f"epochs on matched human-labeled items produced usable scores (need at least {int(MIN_COVERAGE * 100)}%)"
                 )
     if swap_epoch_coverage is not None:
@@ -811,7 +843,7 @@ def evaluate(matched, *, kind="auto", hinted_kind=None, seed=1,
             summary["swap_epoch_coverage"] = round(sw_ep_rate, 4)
             if sw_ep_rate < MIN_COVERAGE:
                 extra_failures.append(
-                    f"swap epoch coverage incomplete: {usable_sw}/{total_sw} ({sw_ep_rate * 100:.1f}%) "
+                    f"swap epoch coverage incomplete: {usable_sw}/{total_sw} ({_fmt_pct_below(sw_ep_rate, MIN_COVERAGE)}) "
                     f"epochs on swapped items produced usable scores (need at least {int(MIN_COVERAGE * 100)}%)"
                 )
 
@@ -859,15 +891,7 @@ def evaluate(matched, *, kind="auto", hinted_kind=None, seed=1,
 def _evaluate_categorical(matched, seed, *, min_class_recall=None, max_ece=None, prob_requested=False,
                           expected_human_counts=None, allow_subset=False):
     n = len(matched)
-    base_to_norm = collections.defaultdict(set)
-    for m in matched:
-        base_to_norm[_normal_category(m["human"])].add(_base_category(m["human"]))
-    if collisions := {k: sorted(v) for k, v in base_to_norm.items() if len(v) > 1}:
-        detail = ", ".join(f"{v} -> {k!r}" for k, v in sorted(collisions.items()))
-        raise SystemExit(
-            f"Distinct human labels collide under categorical normalization ({detail}); "
-            "clean or disambiguate labels before running scorer check"
-        )
+    _check_human_label_collisions([m["human"] for m in matched])
     humans = [_normal_category(m["human"]) for m in matched]
     scorers = [_normal_category(m["scorer"]) for m in matched]
     agreement = sum(h == s for h, s in zip(humans, scorers)) / n
@@ -945,7 +969,7 @@ def _evaluate_categorical(matched, seed, *, min_class_recall=None, max_ece=None,
             if matched_sup / exp_sup < MIN_COVERAGE:
                 class_cov_failures.append(
                     f"per-class coverage incomplete for {cls!r}: {matched_sup}/{exp_sup} "
-                    f"({matched_sup / exp_sup * 100:.1f}%) human-labeled items scored (need at least {int(MIN_COVERAGE * 100)}%)"
+                    f"({_fmt_pct_below(matched_sup / exp_sup, MIN_COVERAGE)}) human-labeled items scored (need at least {int(MIN_COVERAGE * 100)}%)"
                 )
             eff_recall = stats["tp"] / exp_sup
             if min_class_recall is None:
@@ -1317,7 +1341,7 @@ def _evaluate_slices(matched, items_by_id, slice_fields, resolved_kind, seed, *,
 
             cov_fail = (not allow_subset) and expected_n > 0 and slice_cov < MIN_COVERAGE
             cov_note = (
-                f"coverage incomplete: {len(sub)}/{expected_n} ({slice_cov * 100:.1f}%) "
+                f"coverage incomplete: {len(sub)}/{expected_n} ({_fmt_pct_below(slice_cov, MIN_COVERAGE)}) "
                 f"human-labeled items scored (need at least {int(MIN_COVERAGE * 100)}%)"
                 if cov_fail else None
             )
@@ -1568,7 +1592,7 @@ def _evaluate_swap(matched, swap_scores, seed, *, swap_mode="auto", max_flip_rat
     swap_coverage = n / len(matched)
     if swap_coverage < MIN_COVERAGE:
         failures.append(
-            f"order-swap coverage incomplete: {n}/{len(matched)} ({swap_coverage * 100:.1f}%) matched items paired "
+            f"order-swap coverage incomplete: {n}/{len(matched)} ({_fmt_pct_below(swap_coverage, MIN_COVERAGE)}) matched items paired "
             f"(need at least {int(MIN_COVERAGE * 100)}%)"
         )
     if n < MIN_CATEGORICAL_N:

@@ -641,5 +641,52 @@ def test_gold_audit_pass4_convergence_regressions(tmp_path):
     assert gold_audit.audit(lbl_con)["passed"] is True
 
 
+def test_gold_audit_pass5_convergence_regressions(tmp_path, monkeypatch):
+    # 1. User __media_sha256__ metadata cannot overwrite computed digest; 1 == 1.0 & 0.0 == -0.0 numeric leakage caught
+    um = tmp_path / "user-meta-sha"
+    (um / "src").mkdir(parents=True)
+    (um / "src" / "a.png").write_bytes(b"aaa")
+    (um / "src" / "b.png").write_bytes(b"bbb")
+    _make_set(um, [
+        {"id": "a", "split": "train", "image": {"file": "src/a.png", "__media_sha256__": "same"}, "text": "x"},
+        {"id": "b", "split": "test", "image": {"file": "src/b.png", "__media_sha256__": "same"}, "text": "x"},
+    ])
+    assert gold_audit.audit(um)["passed"] is True
+
+    num_eq = tmp_path / "num-eq"
+    _make_set(num_eq, [
+        {"id": "a", "split": "train", "text": "x", "n": 1},
+        {"id": "b", "split": "test", "text": "y", "n": 1.0},
+    ], task='[[pane]]\nfield = "text"\nshow = "text"\n')
+    assert gold_audit.audit(num_eq, key_fields=["n"])["passed"] is False
+
+    # 2. Missing bare {"file": ...} inside a list in fields pane fails closed
+    flist = tmp_path / "fields-list"
+    (flist / "src").mkdir(parents=True)
+    (flist / "src" / "ok.png").write_bytes(b"img")
+    _make_set(flist, [
+        {"id": "a", "image": {"file": "src/ok.png"}, "meta": [{"file": "src/gone.png"}]},
+    ], task='[[pane]]\nfield = "image"\nshow = "image"\n[[pane]]\nfield = "meta"\nshow = "fields"\n')
+    assert gold_audit.audit(flist)["passed"] is False
+
+    # 3. Relative frozen version path ("."), standalone copied frozen set with media/, and Finder .DS_Store all pass cleanly
+    fz = tmp_path / "fz-rel"
+    (fz / "src").mkdir(parents=True)
+    (fz / "src" / "a.png").write_bytes(b"img-bytes")
+    _make_set(fz, [{"id": "a", "image": {"file": "src/a.png"}, "text": "ok"}])
+    ver = gold.freeze(fz)
+    vdir = fz / "versions" / ver
+    (vdir / ".DS_Store").write_bytes(b"finder")
+    monkeypatch.chdir(vdir)
+    assert gold_audit.audit(".")["passed"] is True
+
+    import shutil
+    exported = tmp_path / "exported"
+    shutil.copytree(vdir, exported)
+    shutil.copytree(fz / "media", exported / "media")
+    assert gold_audit.audit(exported)["passed"] is True
+
+
+
 
 
