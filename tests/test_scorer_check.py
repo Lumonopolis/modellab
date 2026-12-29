@@ -2714,5 +2714,13 @@ def test_scorer_check_pass7_convergence_regressions(tmp_path):
     assert len(oov_sc) == 40 and not oov_ev
     _, oov_sum = scorer_check.evaluate([{"id": k, "human": oov_h[k], "scorer": oov_sc[k][0]} for k in oov_h], kind="categorical", attempted_count=40, all_human_labels=oov_h, epoch_coverage=(40, 40), seed=1)
     assert oov_sum["passed"] is True and oov_sum["metrics"]["agreement"] == pytest.approx(0.85)
+    mix_n_log = {
+        "path": "mix_n.eval", "scorers": ["judge"],
+        "rows": [{"id": str(i), "epoch": 1, "error": None,
+                  "scores": {"judge": {"values": None, "raw": ("N" if i % 2 == 0 and i < 10 else str(i % 2)), "value": float(i % 2), "answer": None, "explanation": None}}} for i in range(40)],
+    }
+    mn_sc, _, _ = scorer_check.load_eval_scores(mix_n_log, use="score", hinted_kind="categorical", human_labels=oov_h)
+    _, mn_sum = scorer_check.evaluate([{"id": k, "human": oov_h[k], "scorer": mn_sc[k][0]} for k in oov_h], kind="categorical", seed=1)
+    assert mn_sum["passed"] is True and mn_sum["metrics"]["agreement"] == pytest.approx(1.0)
 
 
