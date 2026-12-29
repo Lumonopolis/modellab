@@ -986,6 +986,34 @@ def test_gold_audit_pass7_convergence_regressions(tmp_path):
     assert gold_audit.audit(chat_fz / "versions" / ver_cf)["passed"] is True
     assert gold_audit.audit(chat_fz)["passed"] is True
 
+    # 11. Post-3832b19 freeze & plugin regressions (Codex + Claude):
+    #     (a) typed media blocks with extra keys (filename, detail) are frozen and audited strictly;
+    #     (b) non-MEDIA suffixes like .jpg_large normalize to .bin instead of breaking manifest;
+    #     (c) gold.check on a frozen version with a Python plugin never creates __pycache__!
+    tm_dir = tmp_path / "tm-fz"
+    tm_dir.mkdir()
+    (tm_dir / "scan.png").write_bytes(b"\x89PNGscan" + b"0" * 32)
+    (tm_dir / "photo.jpg_large").write_bytes(b"\xff\xd8\xff\xe0" + b"1" * 32)
+    (tm_dir / "task.toml").write_text('[[pane]]\nfield = "chat"\nshow = "chat"\n[[pane]]\nfield = "img"\nshow = "image"\n')
+    (tm_dir / "items.jsonl").write_text(
+        json.dumps({
+            "id": "a",
+            "chat": [{"role": "user", "content": [{"type": "image", "file": "scan.png", "filename": "scan.png", "detail": "high"}]}],
+            "img": {"file": "photo.jpg_large"},
+        }) + "\n"
+    )
+    ver_tm = gold.freeze(tm_dir)
+    (tm_dir / "scan.png").unlink()
+    (tm_dir / "photo.jpg_large").unlink()
+    assert gold.check(f"{tm_dir}@{ver_tm}") == []
+    assert gold_audit.audit(tm_dir / "versions" / ver_tm)["passed"] is True
+    tm_man = json.loads((tm_dir / "versions" / ver_tm / "manifest.json").read_text())
+    assert len(tm_man["media"]) == 2
+
+    assert gold.check(f"{plug_dir}@{ver_pl}") == []
+    assert not (plug_dir / "versions" / ver_pl / "__pycache__").exists()
+    assert gold_audit.audit(plug_dir / "versions" / ver_pl)["passed"] is True
+
 
 
 

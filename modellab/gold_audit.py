@@ -160,7 +160,8 @@ def _inspect_media(path, cache, expected_sha=None):
 
 _TOOL_ARG_KEYS = frozenset({"tool_calls", "function_call", "tool_use", "arguments"})
 _SET_META_FILES = frozenset({"task.toml", "items.jsonl", "labels.jsonl", "manifest.json"})
-_MEDIA_DICT_KEYS = frozenset({"file", "media", "alt", "caption", "label", "title", "type", "mime", "mime_type", "role", "width", "height"})
+_MEDIA_DICT_KEYS = frozenset({"file", "media", "alt", "caption", "label", "title", "type", "mime", "mime_type", "role", "width", "height", "detail", "filename"})
+_TYPED_MEDIA_TYPES = frozenset({"image", "audio", "video", "media", "file", "document"})
 _MEDIA_EXTS = frozenset({
     ".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".tif", ".tiff", ".svg",
     ".mp3", ".wav", ".flac", ".ogg", ".m4a", ".mp4", ".mov", ".webm", ".mkv", ".pdf",
@@ -183,10 +184,11 @@ def _walk_media(val, field, iid, folder, media_root, root, frozen, strict, pane_
                                    mkeys, mshas, seen_media, fails, warns, unchecked, top_level=False, depth=depth + 1,
                                    in_tool_arg=in_tool_arg or (k in _TOOL_ARG_KEYS))
                     for k, v in val.items()}
-        # Top-level declared pane dicts (matching gold.media_path), direct chat message dicts, and top-level bare {"file"|"media": str} refs are checked strictly.
+        # Top-level declared pane dicts (matching gold.media_path), direct chat message dicts, typed media blocks (e.g. {"type": "image", "file": ...}), and top-level bare refs are checked strictly.
         bare_ref = set(val) <= {"file", "media"} and isinstance(val.get("file", val.get("media")), str)
         top_pane_media = top_level and depth == 0 and pane_show is not None and isinstance(val.get("file", val.get("media")), str)
-        eff_strict = strict or (pane_show == "chat" and depth <= 1) or top_pane_media or (top_level and (pane_show not in (None, "fields", "chat") or (pane_show != "chat" and bare_ref)))
+        typed_media = (not in_tool_arg) and str(val.get("type") or "").strip().lower() in _TYPED_MEDIA_TYPES and isinstance(val.get("file", val.get("media")), str)
+        eff_strict = strict or (pane_show == "chat" and depth <= 1) or top_pane_media or typed_media or (top_level and (pane_show not in (None, "fields", "chat") or (pane_show != "chat" and bare_ref)))
         if in_tool_arg and not eff_strict:
             raw_arg = val.get("file") if isinstance(val.get("file"), str) else None
             if raw_arg and "\x00" not in raw_arg:

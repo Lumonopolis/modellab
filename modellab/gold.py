@@ -375,9 +375,15 @@ def _plugin(path):
     """A plugin kind's check part: a module with check(question, value) -> problem or None."""
     if path not in _PLUGINS:
         import importlib.util
+        import sys
         spec = importlib.util.spec_from_file_location(f"modellab_plugin_{len(_PLUGINS)}", path)
         module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
+        prev_dw = sys.dont_write_bytecode
+        sys.dont_write_bytecode = True
+        try:
+            spec.loader.exec_module(module)
+        finally:
+            sys.dont_write_bytecode = prev_dw
         _PLUGINS[path] = module
     return _PLUGINS[path]
 
@@ -587,7 +593,8 @@ def freeze(folder):
         pane["against"] for pane in task["panes"] if pane["show"] == "diff"
     }
     chat_fields = {pane["field"] for pane in task["panes"] if pane["show"] == "chat"}
-    media_dict_keys = {"file", "media", "alt", "caption", "label", "title", "type", "mime", "mime_type", "role", "width", "height"}
+    media_dict_keys = {"file", "media", "alt", "caption", "label", "title", "type", "mime", "mime_type", "role", "width", "height", "detail", "filename"}
+    typed_media_types = {"image", "audio", "video", "media", "file", "document"}
     skip_arg_keys = {"arguments", "args", "function_call", "tool_calls", "tool_use"}
 
     def _freeze_value(value, item_id, *, in_pane, in_chat=False, depth=0):
@@ -596,8 +603,9 @@ def freeze(folder):
             if str(value.get("type") or "").lower() == "tool_use":
                 return value
             is_chat_msg = in_chat and depth <= 1
+            is_typed_media = str(value.get("type") or "").strip().lower() in typed_media_types
             if "file" in value and isinstance(value["file"], str) and (
-                (in_pane and depth == 0) or is_chat_msg or set(value) <= media_dict_keys
+                (in_pane and depth == 0) or is_chat_msg or is_typed_media or set(value) <= media_dict_keys
             ):
                 src = media_path(folder, value)
                 if src is None or not src.is_file():
@@ -657,7 +665,10 @@ def freeze(folder):
 
 def _store(folder, source):
     digest = _sha(source)
-    name = f"{digest}{source.suffix.lower()}" if source.suffix else f"{digest}.bin"
+    ext = source.suffix.lower()
+    name = f"{digest}{ext}" if re.fullmatch(r"\.[a-z0-9]{1,8}", ext) else f"{digest}.bin"
+    if not MEDIA.fullmatch(name):
+        raise Invalid(f"cannot generate valid media name for {source}")
     target = folder / "media" / name
     if not target.exists():
         import subprocess

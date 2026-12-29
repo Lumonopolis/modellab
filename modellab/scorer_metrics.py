@@ -15,11 +15,21 @@ POSITION_PAIRS = (
     ("first", "second"),
     ("[[a]]", "[[b]]"),
     ("a>b", "b>a"),
+    ("a>>b", "b>>a"),
     ("a > b", "b > a"),
+    ("a >> b", "b >> a"),
     ("a<b", "b<a"),
+    ("a<<b", "b<<a"),
     ("a < b", "b < a"),
+    ("a << b", "b << a"),
 )
-TIE_LABELS = frozenset({"tie", "draw", "equal", "neither", "both"})
+MULTI_TIER_FAMILIES = (
+    (("a>b", "b>a"), ("a>>b", "b>>a")),
+    (("a > b", "b > a"), ("a >> b", "b >> a")),
+    (("a<b", "b<a"), ("a<<b", "b<<a")),
+    (("a < b", "b < a"), ("a << b", "b << a")),
+)
+TIE_LABELS = frozenset({"tie", "draw", "equal", "neither", "both", "a=b", "a = b"})
 
 
 def _check_equal_lengths(xs, ys, name):
@@ -413,11 +423,32 @@ def _split_position_prefix(label):
     return None, label
 
 
+def detect_position_pairs(labels, *, allow_zero_one=False):
+    """Identify one or more canonical mirror position pairs (including multi-tier families like A>>B/A>B/B>A/B>>A)."""
+    non_ties = {label for label in labels if label not in TIE_LABELS}
+    if not non_ties:
+        return []
+    for fam in MULTI_TIER_FAMILIES:
+        fam_toks = {t for p in fam for t in p}
+        if non_ties <= fam_toks:
+            present = [p for p in fam if non_ties & set(p)]
+            if present:
+                return present
+    single = detect_position_pair(labels, allow_zero_one=allow_zero_one)
+    return [single] if single is not None else []
+
+
 def detect_position_pair(labels, *, allow_zero_one=False):
     """Identify a canonical pairwise position pair (bare e.g. ('a','b') or prefixed e.g. ('model a','model b'))."""
     non_ties = {label for label in labels if label not in TIE_LABELS}
     if not non_ties:
         return None
+    for fam in MULTI_TIER_FAMILIES:
+        fam_toks = {t for p in fam for t in p}
+        if non_ties <= fam_toks:
+            for p in fam:
+                if non_ties & set(p):
+                    return p
     pairs = POSITION_PAIRS + ((("0", "1"),) if allow_zero_one else ())
     for pair in pairs:
         if non_ties <= set(pair):

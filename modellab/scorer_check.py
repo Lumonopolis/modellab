@@ -798,7 +798,7 @@ def load_eval_scores(log, *, scorer=None, use="auto", hinted_kind=None, human_vo
         or (target_is_bin_vocab and human_is_bin_vocab)
         or target_dep >= 0.25
     )
-    is_model_graded = name.strip().lower() in ("model_graded_qa", "model_graded_fact")
+    is_model_graded = bool(re.fullmatch(r"model_graded_(?:qa|fact)\d*", name.strip().lower()))
     is_grade_or_bin = is_letter_grade_only or is_bin_score_only
 
     grade_map = {}
@@ -815,7 +815,7 @@ def load_eval_scores(log, *, scorer=None, use="auto", hinted_kind=None, human_vo
             )
             raw_match_rate = (raw_hits / len(all_raws)) if all_raws else 0.0
             ci_map = _ci_grade_map(norm_hv) if is_grade_or_bin else {}
-            if is_model_graded and is_grade_or_bin and ans_match_rate >= 0.25 and (raw_match_rate >= 0.25 or ci_map) and not human_is_explicit_grade:
+            if is_model_graded and is_grade_or_bin and ans_match_rate >= 0.50 and (raw_match_rate >= 0.25 or ci_map):
                 raise SystemExit(
                     f"Ambiguous .eval log for {chosen!r} under --use auto: {name!r} stores the model completion in answer "
                     "and the grader verdict in score, and both match the human label vocabulary; "
@@ -839,6 +839,12 @@ def load_eval_scores(log, *, scorer=None, use="auto", hinted_kind=None, human_vo
                 if not is_correctness_raw:
                     if raw_match_rate >= 0.25 and raw_match_rate > ans_match_rate:
                         prefer_grade = True
+                    elif all_nums and human_is_non_numeric and all_ans:
+                        raise SystemExit(
+                            f"Ambiguous .eval log for {chosen!r} under --use auto: scores are numeric while human labels "
+                            f"are categorical ({sorted(norm_hv)[:4]}) and parsed answers do not match human labels; "
+                            "threshold scores into class labels, use numeric human labels, or pass --use score / --use answer"
+                        )
                 elif all_ans:
                     # Non-grade human labels (0/1, true/false, yes/no, pass/fail, good/bad): refuse to guess
                     # when answers match targets or targets depend on/encode human labels (even across differing vocabularies).
@@ -849,8 +855,8 @@ def load_eval_scores(log, *, scorer=None, use="auto", hinted_kind=None, human_vo
                             "pass --use score (to validate the grader) or --use answer (to validate predictions)"
                         )
                     safe_prose_grader = (
-                        len(ans_vocab) > 1
-                        and (target_dep < 0.25 if len(th_pairs) >= 4 else not target_matches_human_vocab)
+                        (is_model_graded and not target_matches_human_vocab)
+                        or (len(ans_vocab) > 1 and (target_dep < 0.25 if len(th_pairs) >= 4 else not target_matches_human_vocab))
                     )
                     if safe_prose_grader:
                         if raw_match_rate >= 0.25 and raw_match_rate > ans_match_rate:
@@ -862,9 +868,9 @@ def load_eval_scores(log, *, scorer=None, use="auto", hinted_kind=None, human_vo
                         elif ci_map:
                             prefer_grade = True
                             grade_map = ci_map
-                    if not prefer_grade and len(ans_vocab) > 1 and is_grade_or_bin:
+                    if not prefer_grade and ((len(ans_vocab) > 1 and is_grade_or_bin) or (all_nums and not has_letter_grades and human_is_non_numeric)):
                         raise SystemExit(
-                            f"Ambiguous .eval log for {chosen!r} under --use auto: scores are correctness grades "
+                            f"Ambiguous .eval log for {chosen!r} under --use auto: scores are numeric/correctness grades "
                             "while parsed answers do not match human labels; "
                             "pass --use score (to validate the grader) or --use answer (to validate predictions)"
                         )
@@ -1874,7 +1880,7 @@ def _evaluate_slices(matched, items_by_id, slice_fields, resolved_kind, seed, *,
                         sub_reasons.extend(sub_sum["class_coverage_failures"])
                     if sub_sum.get("collapsed_classes"):
                         sub_reasons.append(f"per-class recall collapse: {', '.join(sub_sum['collapsed_classes'])}")
-                    if not single_class:
+                    if not single_class and non_modal >= 3:
                         chance_bal = 1.0 / len(sub_sum["human_counts"])
                         if sub_sum["metrics"]["cohen_kappa"] <= 0.0 or sub_sum["metrics"]["balanced_accuracy"] <= chance_bal:
                             sub_reasons.append(
@@ -1882,7 +1888,7 @@ def _evaluate_slices(matched, items_by_id, slice_fields, resolved_kind, seed, *,
                                 f"balanced_accuracy={sub_sum['metrics']['balanced_accuracy']:.3f})"
                             )
                 else:
-                    if not single_class and sub_sum["metrics"]["spearman"] <= 0.0:
+                    if not single_class and non_modal >= 3 and sub_sum["metrics"]["spearman"] <= 0.0:
                         sub_reasons.append(
                             f"non-positive rank correlation on skewed slice (Spearman={sub_sum['metrics']['spearman']:.3f})"
                         )
@@ -1982,38 +1988,42 @@ def _evaluate_swap(matched, swap_scores, seed, *, swap_mode="auto", max_flip_rat
 
     all_scorer_labels = [fwd for _, _, fwd, _ in paired] + [swp for _, _, _, swp in paired]
     all_human_labels = [h for _, h, _, _ in paired]
-    human_pair = scorer_metrics.detect_position_pair(all_human_labels)
-    scorer_pair = scorer_metrics.detect_position_pair(all_scorer_labels)
+    human_pairs = scorer_metrics.detect_position_pairs(all_human_labels)
+    scorer_pairs = scorer_metrics.detect_position_pairs(all_scorer_labels)
+    human_pair = human_pairs[0] if human_pairs else None
+    scorer_pair = scorer_pairs[0] if scorer_pairs else None
     overlap_pair = scorer_metrics.overlapping_position_pair(all_scorer_labels)
 
     unexpected_tokens = []
     human_allowed = set(all_human_labels)
+    mirror_pairs = []
     if swap_mode == "position":
-        pair = (
-            scorer_pair
-            or human_pair
-            or overlap_pair
-            or scorer_metrics.detect_position_pair(all_scorer_labels, allow_zero_one=True)
-            or scorer_metrics.detect_position_pair(all_human_labels, allow_zero_one=True)
+        mirror_pairs = (
+            scorer_pairs
+            or human_pairs
+            or ([overlap_pair] if overlap_pair is not None else [])
+            or scorer_metrics.detect_position_pairs(all_scorer_labels, allow_zero_one=True)
+            or scorer_metrics.detect_position_pairs(all_human_labels, allow_zero_one=True)
         )
+        pair = mirror_pairs[0] if mirror_pairs else None
         if pair is None:
             raise SystemExit(f"--swap-mode position expects position labels such as A/B, 1/2, 0/1, left/right, or first/second "
                              f"(found: {sorted(set(all_scorer_labels))[:8]})")
         resolved_mode = "position"
-        allowed = set(pair) | scorer_metrics.TIE_LABELS | human_allowed
+        allowed = {t for p in mirror_pairs for t in p} | scorer_metrics.TIE_LABELS | human_allowed
         unexpected_tokens = sorted({tok for tok in all_scorer_labels if tok not in allowed})
     elif swap_mode == "canonical":
         resolved_mode, pair = "canonical", None
     else:
-        if scorer_pair is not None:
-            resolved_mode, pair = "position", scorer_pair
-        elif human_pair is not None:
-            resolved_mode, pair = "position", human_pair
-            allowed = set(pair) | scorer_metrics.TIE_LABELS | human_allowed
+        if scorer_pairs:
+            resolved_mode, mirror_pairs, pair = "position", scorer_pairs, scorer_pairs[0]
+        elif human_pairs:
+            resolved_mode, mirror_pairs, pair = "position", human_pairs, human_pairs[0]
+            allowed = {t for p in mirror_pairs for t in p} | scorer_metrics.TIE_LABELS | human_allowed
             unexpected_tokens = sorted({tok for tok in all_scorer_labels if tok not in allowed})
         elif overlap_pair is not None:
-            resolved_mode, pair = "position", overlap_pair
-            allowed = set(pair) | scorer_metrics.TIE_LABELS | human_allowed
+            resolved_mode, mirror_pairs, pair = "position", [overlap_pair], overlap_pair
+            allowed = {t for p in mirror_pairs for t in p} | scorer_metrics.TIE_LABELS | human_allowed
             unexpected_tokens = sorted({tok for tok in all_scorer_labels if tok not in allowed})
         else:
             zo_pair = scorer_metrics.detect_position_pair(all_scorer_labels, allow_zero_one=True) or scorer_metrics.detect_position_pair(all_human_labels, allow_zero_one=True)
@@ -2028,7 +2038,17 @@ def _evaluate_swap(matched, swap_scores, seed, *, swap_mode="auto", max_flip_rat
     humans = all_human_labels
     fwds = _align_bool_binary(humans, [f for _, _, f, _ in paired])
     swps_raw = _align_bool_binary(humans, [s for _, _, _, s in paired])
-    swps_canon = [scorer_metrics.unswap_label(s, pair) for s in swps_raw]
+    # Align mirror pairs into the same bool/0-1 vocabulary as fwds/swps_raw before unswapping and computing position bias.
+    if mirror_pairs:
+        mirror_pairs = [tuple(_align_bool_binary(humans, list(p))) for p in mirror_pairs]
+        pair = mirror_pairs[0]
+    def _unswap_multi(lbl):
+        for mp in mirror_pairs:
+            res = scorer_metrics.unswap_label(lbl, mp)
+            if res != lbl:
+                return res
+        return lbl
+    swps_canon = [_unswap_multi(s) for s in swps_raw] if mirror_pairs else list(swps_raw)
 
     flips = [1.0 if f != sc else 0.0 for f, sc in zip(fwds, swps_canon)]
     fwd_hits = [1.0 if f == h else 0.0 for h, f in zip(humans, fwds)]
@@ -2046,18 +2066,19 @@ def _evaluate_swap(matched, swap_scores, seed, *, swap_mode="auto", max_flip_rat
     pos_bias_p = None
     first_pick_rate = None
     second_pick_rate = None
-    if pair is not None:
-        first_tok, second_tok = pair
+    if mirror_pairs:
+        first_toks = {p[0] for p in mirror_pairs}
+        second_toks = {p[1] for p in mirror_pairs}
         bias_items = [
-            0.5 * ((f == first_tok) + (s == first_tok)) - 0.5 * ((f == second_tok) + (s == second_tok))
+            0.5 * ((f in first_toks) + (s in first_toks)) - 0.5 * ((f in second_toks) + (s in second_toks))
             for f, s in zip(fwds, swps_raw)
         ]
         pos_bias = sum(bias_items) / n
         pos_count = sum(b > 0 for b in bias_items)
         neg_count = sum(b < 0 for b in bias_items)
         pos_bias_p = scorer_metrics.two_sided_sign_test_p(pos_count, neg_count)
-        first_pick_rate = sum((f == first_tok) + (s == first_tok) for f, s in zip(fwds, swps_raw)) / (2 * n)
-        second_pick_rate = sum((f == second_tok) + (s == second_tok) for f, s in zip(fwds, swps_raw)) / (2 * n)
+        first_pick_rate = sum((f in first_toks) + (s in first_toks) for f, s in zip(fwds, swps_raw)) / (2 * n)
+        second_pick_rate = sum((f in second_toks) + (s in second_toks) for f, s in zip(fwds, swps_raw)) / (2 * n)
 
     rng = random.Random(_derived_seed(seed, "swap"))
     flip_draws, shift_draws, cons_draws, bias_draws = [], [], [], []

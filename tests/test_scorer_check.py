@@ -2299,6 +2299,76 @@ def test_scorer_check_pass7_convergence_regressions(tmp_path):
     _, zo_pos = scorer_check.evaluate(zo_m, swap_scores=zo_s, swap_mode="position", seed=1)
     assert zo_pos["passed"] is True and zo_pos["swap"]["flip_rate"] == 0.0
 
+    # 17. Post-3832b19 audit regressions (all Codex + Claude findings):
+    #     (a) model_graded_qa constant grader with human=correct/incorrect & answer=correct/incorrect aborts in --use auto
+    #     (b) model_graded_qa1 numbered scorer name triggers same ambiguity guard as model_graded_qa
+    #     (c) model_graded_fact with repeated prose completion "It is Paris." against pass/fail PASSES in --use auto
+    #     (d) numeric 0.9/0.2 or 5/2 scores against categorical pass/fail with prose answers abort in --use auto
+    #     (e) boolean pairwise gold with 0/1 forward/swapped under --swap-mode position aligns pair to false/true
+    #     (f) Arena-Hard A>>B / A>B / A=B / B>A / B>>A unswaps all tiers cleanly with flip_rate=0
+    #     (g) skewed slice with 1 minority item missed stays underpowered (not hard failure)
+    mg_ci_const_h = {f"i{i}": "correct" if i % 2 == 0 else "incorrect" for i in range(20)}
+    mg_ci_const = {
+        "path": "mgcic.eval", "scorers": ["model_graded_qa"],
+        "rows": [{"id": f"i{i}", "epoch": 1, "error": None, "targets": ["yes"],
+                  "scores": {"model_graded_qa": {"value": 1.0, "raw": "C", "values": None, "answer": mg_ci_const_h[f"i{i}"], "explanation": None}}} for i in range(20)],
+    }
+    with pytest.raises(SystemExit, match="Ambiguous .eval log"):
+        scorer_check.load_eval_scores(mg_ci_const, use="auto", hinted_kind="categorical", human_labels=mg_ci_const_h)
+
+    mg1_h = {f"i{i}": "yes" if i % 2 == 0 else "no" for i in range(60)}
+    mg1_log = {
+        "path": "mg1.eval", "scorers": ["model_graded_qa1"],
+        "rows": [{"id": f"i{i}", "epoch": 1, "error": None, "targets": ["yes"],
+                  "scores": {"model_graded_qa1": {"value": 1.0 if i % 2 == 0 else 0.0, "raw": "C" if i % 2 == 0 else "I",
+                                                  "values": None, "answer": "yes" if i % 3 else "no", "explanation": None}}} for i in range(60)],
+    }
+    with pytest.raises(SystemExit, match="Ambiguous .eval log"):
+        scorer_check.load_eval_scores(mg1_log, use="auto", hinted_kind="categorical", human_labels=mg1_h)
+
+    mgf_rep_h = {f"i{i}": "pass" if i % 2 == 0 else "fail" for i in range(20)}
+    mgf_rep_log = {
+        "path": "mgfr.eval", "scorers": ["model_graded_fact"],
+        "rows": [{"id": f"i{i}", "epoch": 1, "error": None, "targets": ["Paris" if i % 2 == 0 else "London"],
+                  "scores": {"model_graded_fact": {"value": 1.0 if i % 2 == 0 else 0.0, "raw": "C" if i % 2 == 0 else "I",
+                                                   "values": None, "answer": "It is Paris.", "explanation": None}}} for i in range(20)],
+    }
+    mgfr_sc, _, _ = scorer_check.load_eval_scores(mgf_rep_log, use="auto", hinted_kind="categorical", human_labels=mgf_rep_h)
+    _, mgfr_sum = scorer_check.evaluate([{"id": k, "human": mgf_rep_h[k], "scorer": mgfr_sc[k][0]} for k in mgf_rep_h], kind="categorical", seed=1)
+    assert mgfr_sum["passed"] is True and mgfr_sum["metrics"]["agreement"] == pytest.approx(1.0)
+
+    num_pf_h = {f"i{i}": "pass" if i % 2 == 0 else "fail" for i in range(40)}
+    for hi, lo in ((0.9, 0.2), (5, 2)):
+        num_pf_log = {
+            "path": "npf.eval", "scorers": ["j"],
+            "rows": [{"id": f"i{i}", "epoch": 1, "error": None, "targets": [f"Ref {i}"],
+                      "scores": {"j": {"value": float(hi if i % 2 == 0 else lo), "raw": hi if i % 2 == 0 else lo,
+                                       "values": None, "answer": f"The essay number {i} says", "explanation": None}}} for i in range(40)],
+        }
+        with pytest.raises(SystemExit, match="Ambiguous .eval log"):
+            scorer_check.load_eval_scores(num_pf_log, use="auto", hinted_kind="categorical", human_labels=num_pf_h)
+
+    bp_m = [{"id": f"i{i}", "human": bool(i % 2), "scorer": i % 2} for i in range(20)]
+    bp_bad = {f"i{i}": (i % 2, None) for i in range(20)}
+    _, bp_bad_sum = scorer_check.evaluate(bp_m, swap_scores=bp_bad, swap_mode="position", seed=1)
+    assert bp_bad_sum["passed"] is False and bp_bad_sum["swap"]["flip_rate"] == pytest.approx(1.0)
+    bp_good = {f"i{i}": (1 - (i % 2), None) for i in range(20)}
+    _, bp_good_sum = scorer_check.evaluate(bp_m, swap_scores=bp_good, swap_mode="position", seed=1)
+    assert bp_good_sum["passed"] is True and bp_good_sum["swap"]["flip_rate"] == pytest.approx(0.0)
+
+    ah_lbls = ["A>>B", "A>B", "A=B", "B>A", "B>>A"] * 10
+    ah_mirror = {"A>>B": "B>>A", "A>B": "B>A", "A=B": "A=B", "B>A": "A>B", "B>>A": "A>>B"}
+    ah_m = [{"id": f"i{i}", "human": lbl, "scorer": lbl} for i, lbl in enumerate(ah_lbls)]
+    ah_sw = {f"i{i}": (ah_mirror[lbl], None) for i, lbl in enumerate(ah_lbls)}
+    _, ah_sum = scorer_check.evaluate(ah_m, swap_scores=ah_sw, swap_mode="auto", seed=1)
+    assert ah_sum["passed"] is True and ah_sum["swap"]["flip_rate"] == pytest.approx(0.0)
+
+    one_min_m = ([{"id": f"p{i}", "human": "good" if i < 30 else "bad", "scorer": "good" if i < 30 else "bad", "reason": None} for i in range(60)]
+                 + [{"id": f"s{i}", "human": "good" if i < 19 else "bad", "scorer": "good", "reason": None} for i in range(20)])
+    one_min_it = {**{f"p{i}": {"g": "main"} for i in range(60)}, **{f"s{i}": {"g": "skew1"} for i in range(20)}}
+    _, om_sum = scorer_check.evaluate(one_min_m, slices_spec=["g"], items_by_id=one_min_it, seed=1)
+    assert om_sum["passed"] is True and om_sum["slices"]["g"]["skew1"]["status"] == "underpowered"
+
 
 
 
