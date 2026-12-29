@@ -25,6 +25,11 @@ VISUAL = {"image", "video"}
 KINDS = {"choice", "multi", "scale", "number", "text", "rank", "span", "region"}
 ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
 MEDIA = re.compile(r"[0-9a-f]{64}\.[a-z0-9]{1,8}")
+MEDIA_EXTS = frozenset({
+    ".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".tif", ".tiff", ".heic", ".avif", ".svg",
+    ".mp4", ".mov", ".webm", ".mkv", ".avi",
+    ".mp3", ".wav", ".m4a", ".flac", ".ogg", ".opus", ".aac", ".pdf",
+})
 _TOP = {"title", "instructions", "layout", "pane", "question", "queue", "plugins"}
 _PANE = {"field", "show", "label", "hidden", "key", "target", "against"}
 _QUESTION = {"id", "kind", "prompt", "help", "required", "when", "unless", "default", "pane", "panes",
@@ -318,7 +323,7 @@ def check_answers(task, answers, item=None):
             problems.append(f"{qid}: answer per pane, as {{pane: answer}}")
             continue
         for pane in targets:
-            one = value.get(pane) if several and value else value
+            one = value.get(pane) if several and value is not None else value
             where = qid + (f" for {pane}" if pane else "")
             if not asked(question, kept, pane):
                 if one is not None:
@@ -629,7 +634,6 @@ def freeze(folder):
     media_dict_keys = {"file", "media", "alt", "caption", "label", "title", "type", "mime", "mime_type", "role", "width", "height", "detail", "filename"}
     typed_media_types = {"image", "audio", "video", "media", "file", "document"}
     skip_arg_keys = {"arguments", "args", "function_call", "tool_calls", "tool_use"}
-    media_exts = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".tif", ".tiff", ".heic", ".avif", ".mp4", ".mov", ".webm", ".mkv", ".avi", ".mp3", ".wav", ".m4a", ".flac", ".ogg", ".opus", ".aac"}
 
     def _freeze_value(value, item_id, *, in_pane, in_chat=False, depth=0):
         if isinstance(value, dict):
@@ -654,7 +658,7 @@ def freeze(folder):
                     (in_pane and depth == 0) or is_chat_msg or is_typed_media
                     or (depth == 0 and set(value) <= {"file", "media"})
                 )
-                if not declared and (src is None or not src.is_file()) and (src is None or src.suffix.lower() not in media_exts):
+                if not declared and (src is None or not src.is_file()) and (src is None or src.suffix.lower() not in MEDIA_EXTS):
                     return value
                 if src is None or not src.is_file():
                     raise Invalid(f"item {item_id}: missing media file {value['file']!r}")

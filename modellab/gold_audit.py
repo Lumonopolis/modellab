@@ -162,10 +162,7 @@ _TOOL_ARG_KEYS = frozenset({"tool_calls", "function_call", "functionCall", "tool
 _SET_META_FILES = frozenset({"task.toml", "items.jsonl", "labels.jsonl", "manifest.json"})
 _MEDIA_DICT_KEYS = frozenset({"file", "media", "alt", "caption", "label", "title", "type", "mime", "mime_type", "role", "width", "height", "detail", "filename"})
 _TYPED_MEDIA_TYPES = frozenset({"image", "audio", "video", "media", "file", "document"})
-_MEDIA_EXTS = frozenset({
-    ".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".tif", ".tiff", ".svg",
-    ".mp3", ".wav", ".flac", ".ogg", ".m4a", ".mp4", ".mov", ".webm", ".mkv", ".pdf",
-})
+_MEDIA_EXTS = gold.MEDIA_EXTS
 
 
 def _walk_media(val, field, iid, folder, media_root, root, frozen, strict, pane_show, cache,
@@ -173,8 +170,8 @@ def _walk_media(val, field, iid, folder, media_root, root, frozen, strict, pane_
     if isinstance(val, dict) and str(val.get("type") or "").lower() == "tool_use":
         in_tool_arg = True
     if isinstance(val, dict) and ("media" in val or "file" in val):
-        # Chat messages may carry "media": null (no attachment); nested tool args at depth >= 2 stay non-strict.
-        if pane_show == "chat" and ("media" in val and val["media"] is None and "file" not in val):
+        # Chat messages may carry "media": null or "media": [...] (attachment list); nested tool args at depth >= 2 stay non-strict.
+        if pane_show == "chat" and ("media" in val and (val["media"] is None or isinstance(val["media"], list)) and "file" not in val):
             return {k: _walk_media(v, field, iid, folder, media_root, root, frozen, False, pane_show, cache,
                                    mkeys, mshas, seen_media, fails, warns, unchecked, top_level=False, depth=depth + 1,
                                    in_tool_arg=in_tool_arg or (k in _TOOL_ARG_KEYS))

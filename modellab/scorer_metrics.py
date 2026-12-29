@@ -35,7 +35,7 @@ MULTI_TIER_FAMILIES = (
     (("b<a", "a<b"), ("b<<a", "a<<b")),
     (("b < a", "a < b"), ("b << a", "a << b")),
 )
-TIE_LABELS = frozenset({"tie", "draw", "equal", "neither", "both", "a=b", "a = b", "tie (bothbad)", "tie (both bad)"})
+TIE_LABELS = frozenset({"tie", "draw", "equal", "neither", "both", "both bad", "bothbad", "both_bad", "both good", "a=b", "a = b", "tie (bothbad)", "tie (both bad)", "tie (both_bad)"})
 
 
 def _check_equal_lengths(xs, ys, name):
@@ -468,6 +468,20 @@ def detect_position_pair(labels, *, allow_zero_one=False):
             if suffixes <= {p0, p1}:
                 return (prefix + p0, prefix + p1)
     return None
+
+
+def overlapping_position_pairs(labels):
+    """Return all canonical position pairs (including multi-tier families) present alongside extra tokens."""
+    non_ties = {label for label in labels if label not in TIE_LABELS}
+    if not non_ties:
+        return []
+    for fam in MULTI_TIER_FAMILIES:
+        fam_toks = {t for p in fam for t in p}
+        present = [p for p in fam if set(p) <= non_ties]
+        if present and not (non_ties <= fam_toks):
+            return [p for p in fam if non_ties & set(p)]
+    single = overlapping_position_pair(labels)
+    return [single] if single is not None else []
 
 
 def overlapping_position_pair(labels):

@@ -1189,6 +1189,38 @@ def test_gold_audit_pass7_convergence_regressions(tmp_path):
     (u2028_ok / "items.jsonl").write_text('{"id": "u0", "text": "a\u2028b"}\n', encoding="utf-8")
     assert gold_audit.audit(u2028_ok)["passed"] is True
 
+    # 17. Post-98acc9d gold/gold_audit regressions (Codex + Claude):
+    #     (a) Missing nested PDF attachment rejected by freeze (shared MEDIA_EXTS parity with audit);
+    #     (b) Chat message with list-valued "media": [{"file": "a.png"}] freezes & passes gold_audit;
+    #     (c) Optional per-pane question with empty dict {"q": {}} passes gold.check!
+    pdf_dir = tmp_path / "miss-pdf"
+    pdf_dir.mkdir()
+    (pdf_dir / "task.toml").write_text('[[pane]]\nfield = "c"\nshow = "chat"\n')
+    (pdf_dir / "items.jsonl").write_text('{"id": "1", "c": [{"role": "user", "content": "q", "attachments": [{"file": "docs/x.pdf"}]}]}\n')
+    with pytest.raises(gold.Invalid, match="missing media file"):
+        gold.freeze(pdf_dir)
+
+    chat_ml = tmp_path / "chat-mlist"
+    chat_ml.mkdir()
+    (chat_ml / "a.png").write_bytes(b"\x89PNG" + b"3" * 16)
+    (chat_ml / "task.toml").write_text('[[pane]]\nfield = "chat"\nshow = "chat"\n')
+    (chat_ml / "items.jsonl").write_text('{"id": "1", "chat": [{"role": "user", "text": "q", "media": [{"file": "a.png"}]}, {"role": "assistant", "text": "ok", "media": []}]}\n')
+    assert gold_audit.audit(chat_ml)["passed"] is True
+    ver_cml = gold.freeze(chat_ml)
+    assert gold_audit.audit(chat_ml / "versions" / ver_cml)["passed"] is True
+
+    opt_pane = tmp_path / "opt-pane"
+    opt_pane.mkdir()
+    (opt_pane / "task.toml").write_text(
+        '[[pane]]\nfield = "a"\nshow = "text"\n[[pane]]\nfield = "b"\nshow = "text"\n'
+        '[[question]]\nid = "q"\nkind = "text"\npanes = ["a", "b"]\nrequired = false\n'
+    )
+    (opt_pane / "items.jsonl").write_text('{"id": "1", "a": "x", "b": "y"}\n')
+    (opt_pane / "labels.jsonl").write_text('{"item": "1", "labeller": "u", "revision": 1, "answers": {"q": {}}}\n')
+    assert gold.check(opt_pane) == []
+    assert gold_audit.audit(opt_pane)["passed"] is True
+
+
 
 
 

@@ -2632,6 +2632,30 @@ def test_scorer_check_pass7_convergence_regressions(tmp_path):
     loaded_u, _, _ = scorer_check.load_jsonl_scores(u2028_sc)
     assert loaded_u["i0"][0] == "yes"
 
+    # 23. Post-98acc9d audit regressions (Codex + Claude):
+    #     (a) Multi-tier swap with "both bad" tie (and arbitrary extra token) mirrors BOTH tiers cleanly (0% flip)
+    #     (b) Stringified "0"/"1" human labels + 2-epoch fractional probability answers under --use answer average as ordinal (40/40 coverage)
+    bb_lbls = ["A>>B", "A>B", "both bad", "B>A", "B>>A"] * 20
+    bb_mir = {"A>>B": "B>>A", "A>B": "B>A", "both bad": "both bad", "B>A": "A>B", "B>>A": "A>>B"}
+    bb_m = [{"id": f"i{i}", "human": lbl, "scorer": lbl} for i, lbl in enumerate(bb_lbls)]
+    bb_sw = {f"i{i}": (bb_mir[lbl], None) for i, lbl in enumerate(bb_lbls)}
+    _, bb_sum = scorer_check.evaluate(bb_m, swap_scores=bb_sw, swap_mode="auto", seed=1)
+    assert bb_sum["passed"] is True and bb_sum["swap"]["flip_rate"] == 0.0
+
+    sp_h = {f"i{i}": "1" if i % 2 else "0" for i in range(40)}
+    sp_log = {
+        "path": "sp.eval", "scorers": ["p"],
+        "rows": [{"id": f"i{i}", "epoch": ep, "error": None, "targets": [],
+                  "scores": {"p": {"value": None, "raw": None, "values": None,
+                                   "answer": str((0.8 if ep == 1 else 0.9) if i % 2 else (0.1 if ep == 1 else 0.2)),
+                                   "explanation": None}}} for i in range(40) for ep in (1, 2)],
+    }
+    sp_sc, _, sp_ev = scorer_check.load_eval_scores(sp_log, use="answer", hinted_kind=None, human_labels=sp_h)
+    assert len(sp_sc) == 40 and not sp_ev
+    _, sp_sum = scorer_check.evaluate([{"id": k, "human": sp_h[k], "scorer": sp_sc[k][0]} for k in sp_h], kind="auto", seed=1)
+    assert sp_sum["passed"] is True and sp_sum["kind"] == "ordinal"
+
+
 
 
 
