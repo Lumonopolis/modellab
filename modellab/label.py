@@ -232,7 +232,7 @@ class LabelServer(ThreadingHTTPServer):
                                              "revision": revision}
             record = {**record, "revision": revision + 1,
                       "at": datetime.datetime.now().astimezone().isoformat(timespec="seconds")}
-            handle.write(json.dumps(record, ensure_ascii=False) + "\n")
+            handle.write(gold._dumps_jsonl(record) + "\n")
             handle.flush()
         return HTTPStatus.OK, {"revision": record["revision"]}
 

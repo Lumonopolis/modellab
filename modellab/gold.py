@@ -12,12 +12,10 @@ version never depends on files outside the set. Standard library only: this runs
 """
 
 import hashlib
-import importlib.util
 import json
 import math
 import os
 import re
-import subprocess
 import time
 import tomllib
 from pathlib import Path
@@ -27,6 +25,11 @@ VISUAL = {"image", "video"}
 KINDS = {"choice", "multi", "scale", "number", "text", "rank", "span", "region"}
 ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
 MEDIA = re.compile(r"[0-9a-f]{64}\.[a-z0-9]{1,8}")
+MEDIA_EXTS = frozenset({
+    ".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".tif", ".tiff", ".heic", ".avif", ".svg",
+    ".mp4", ".mov", ".webm", ".mkv", ".avi",
+    ".mp3", ".wav", ".m4a", ".flac", ".ogg", ".opus", ".aac", ".pdf",
+})
 _TOP = {"title", "instructions", "layout", "pane", "question", "queue", "plugins"}
 _PANE = {"field", "show", "label", "hidden", "key", "target", "against"}
 _QUESTION = {"id", "kind", "prompt", "help", "required", "when", "unless", "default", "pane", "panes",
@@ -268,6 +271,8 @@ def _need(table, key, kind, where):
 
 
 def _inside(folder, relative, where):
+    if Path(relative).is_absolute():
+        raise Invalid(f"{where}: {relative!r} must be a relative path inside the set")
     path = (folder / relative).resolve()
     if not path.is_relative_to(folder.resolve()) or not path.is_file():
         raise Invalid(f"{where}: {relative!r} must be a file inside the set")
@@ -318,7 +323,7 @@ def check_answers(task, answers, item=None):
             problems.append(f"{qid}: answer per pane, as {{pane: answer}}")
             continue
         for pane in targets:
-            one = value.get(pane) if several and value else value
+            one = value.get(pane) if several and value is not None else value
             where = qid + (f" for {pane}" if pane else "")
             if not asked(question, kept, pane):
                 if one is not None:
@@ -376,9 +381,16 @@ _PLUGINS = {}
 def _plugin(path):
     """A plugin kind's check part: a module with check(question, value) -> problem or None."""
     if path not in _PLUGINS:
+        import importlib.util
+        import sys
         spec = importlib.util.spec_from_file_location(f"modellab_plugin_{len(_PLUGINS)}", path)
         module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
+        prev_dw = sys.dont_write_bytecode
+        sys.dont_write_bytecode = True
+        try:
+            spec.loader.exec_module(module)
+        finally:
+            sys.dont_write_bytecode = prev_dw
         _PLUGINS[path] = module
     return _PLUGINS[path]
 
@@ -432,14 +444,36 @@ def _marks(question, marks, display, text):
 
 # Items and labels
 
+def _dumps_jsonl(obj):
+    return (
+        json.dumps(obj, ensure_ascii=False, allow_nan=False)
+        .replace("\u2028", "\\u2028")
+        .replace("\u2029", "\\u2029")
+        .replace("\u0085", "\\u0085")
+    )
+
+
+def _loads_strict(line):
+    def _no_dups(pairs):
+        out = {}
+        for k, v in pairs:
+            if k in out:
+                raise ValueError(f"duplicate JSON key {k!r}")
+            out[k] = v
+        return out
+    def _no_const(const):
+        raise ValueError(f"non-standard JSON constant {const!r}")
+    return json.loads(line, object_pairs_hook=_no_dups, parse_constant=_no_const)
+
+
 def read_items(path):
     items, seen = [], set()
-    for number, line in enumerate(Path(path).read_text().splitlines(), 1):
+    for number, line in enumerate(Path(path).read_text(encoding="utf-8").split("\n"), 1):
         if not line.strip():
             continue
         try:
-            item = json.loads(line)
-        except json.JSONDecodeError as error:
+            item = _loads_strict(line)
+        except ValueError as error:
             raise Invalid(f"{path}:{number}: {error}")
         if not isinstance(item, dict) or not isinstance(item.get("id"), str) or not ID.fullmatch(item["id"]):
             raise Invalid(f"{path}:{number}: an item needs an id of letters, digits, '_', '.' or '-'")
@@ -456,10 +490,12 @@ def read_labels(path):
     if not path.exists():
         return []
     records = []
-    for number, line in enumerate(path.read_text().splitlines(), 1):
+    for number, line in enumerate(path.read_text(encoding="utf-8").split("\n"), 1):
+        if not line.strip():
+            continue
         try:
-            records.append(json.loads(line))
-        except json.JSONDecodeError as error:
+            records.append(_loads_strict(line))
+        except ValueError as error:
             raise Invalid(f"{path}:{number}: {error}")
     return records
 
@@ -478,11 +514,15 @@ def media_path(folder, value):
     """The file a media field names, or None when the field is not media."""
     if not isinstance(value, dict):
         return None
+    if "media" in value and "file" in value:
+        raise Invalid("media dict cannot contain both 'file' and 'media'")
     if "media" in value:
-        if not MEDIA.fullmatch(str(value["media"])):
+        if not isinstance(value["media"], str) or not MEDIA.fullmatch(value["media"]):
             raise Invalid(f"media name {value['media']!r} is not <sha256>.<ext>")
         return Path(folder) / "media" / value["media"]
     if "file" in value:
+        if not isinstance(value["file"], str) or not value["file"].strip():
+            raise Invalid(f"media file path must be a non-empty string, got {value['file']!r}")
         path = Path(value["file"])
         return path if path.is_absolute() else Path(folder) / path
     return None
@@ -518,25 +558,52 @@ def check(spec, outputs=()):
             for field in [pane["field"]] + ([pane["against"]] if pane["show"] == "diff" else []):
                 if field not in item:
                     problems.append(f"item {item['id']}: no field {field!r} for its pane")
-                elif (path := media_path(folder, item[field])) is not None and not path.is_file():
-                    problems.append(f"item {item['id']}: {field} names a missing file {path}")
-    by_id = {item["id"]: item for item in items}
+                elif item[field] is None and pane["show"] in ("text", "markdown", "diff"):
+                    problems.append(f"item {item['id']}: pane field {field!r} is null")
+                else:
+                    try:
+                        path = media_path(folder, item[field])
+                    except Invalid as error:
+                        problems.append(f"item {item['id']}: {field}: {error}")
+                        continue
+                    if pane["show"] in ("image", "video", "audio") and path is None:
+                        problems.append(f"item {item['id']}: {field} ({pane['show']} pane) must be a {{file}} or {{media}} reference")
+                    elif path is not None and not path.is_file():
+                        problems.append(f"item {item['id']}: {field} names a missing file {path}")
+                    elif path is not None and path.stat().st_size == 0:
+                        problems.append(f"item {item['id']}: {field} names an empty (0-byte) file {path}")
+    by_id = {item["id"]: item for item in joined}
+    valid_records = []
+    seen_revs = {}
     for number, record in enumerate(records, 1):
         if not _record_shape(record):
             problems.append(f"labels line {number}: a record has item, labeller, revision (from 1), "
                             "and answers or skip")
         elif record.get("item") not in by_id:
             problems.append(f"labels: answer for unknown item {record.get('item')!r}")
-        elif not record.get("skip"):
+        else:
+            rev_key = (record["item"], record["labeller"], record["revision"])
+            sig = (bool(record.get("skip")), record.get("answers"))
+            if rev_key in seen_revs and seen_revs[rev_key] != sig:
+                problems.append(f"labels line {number}: conflicting duplicate revision {rev_key}")
+                continue
+            seen_revs[rev_key] = sig
+            valid_records.append(record)
+    for record in latest(valid_records).values():
+        if not record.get("skip"):
             problems += [f"labels: {record['item']} by {record['labeller']} r{record['revision']}: {problem}"
                          for problem in check_answers(task, record.get("answers", {}), by_id[record["item"]])]
     return problems
 
 
 def _record_shape(record):
+    skip = record.get("skip") if isinstance(record, dict) else None
+    rev = record.get("revision") if isinstance(record, dict) else None
     return (isinstance(record, dict) and isinstance(record.get("item"), str)
-            and isinstance(record.get("labeller"), str) and isinstance(record.get("revision"), int)
-            and record["revision"] >= 1 and (record.get("skip") is True or isinstance(record.get("answers"), dict)))
+            and isinstance(record.get("labeller"), str)
+            and isinstance(rev, int) and not isinstance(rev, bool) and rev >= 1
+            and (skip is None or isinstance(skip, bool))
+            and (skip is True or isinstance(record.get("answers"), dict)))
 
 
 def join(items, outputs, bases):
@@ -561,38 +628,152 @@ def freeze(folder):
     folder = Path(folder)
     if problems := check(folder):
         raise Invalid("; ".join(problems[:5]) + (f" (and {len(problems) - 5} more)" if len(problems) > 5 else ""))
+    task = load_task(folder)
+    pane_fields = {pane["field"] for pane in task["panes"]} | {
+        pane["against"] for pane in task["panes"] if pane["show"] == "diff"
+    }
+    chat_fields = {pane["field"] for pane in task["panes"] if pane["show"] == "chat"}
+    media_dict_keys = {"file", "media", "alt", "caption", "label", "title", "type", "mime", "mime_type", "role", "width", "height", "detail", "filename"}
+    typed_media_types = {"image", "audio", "video", "media", "file", "document"}
+    skip_arg_keys = {"arguments", "args", "function_call", "tool_calls", "tool_use"}
+
+    def _freeze_value(value, item_id, *, in_pane, in_chat=False, in_chat_media=False, depth=0):
+        if isinstance(value, dict):
+            # Never mutate Anthropic/OpenAI tool-call argument payloads (e.g. {"type": "tool_use", "input": {"file": ...}}).
+            if str(value.get("type") or "").lower() == "tool_use":
+                return value
+            is_chat_msg = in_chat and depth <= 1
+            is_typed_media = str(value.get("type") or "").strip().lower() in typed_media_types and not isinstance(value.get("file"), dict)
+            if "file" in value and "media" in value and (
+                (in_pane and depth == 0) or is_chat_msg or in_chat_media or is_typed_media or set(value) <= media_dict_keys
+            ):
+                raise Invalid(f"item {item_id}: media dict cannot contain both 'file' and 'media'")
+            if (in_chat_media or is_typed_media) and "file" in value and not isinstance(value["file"], str):
+                raise Invalid(f"item {item_id}: invalid media file path {value['file']!r}")
+            if (in_chat_media or is_typed_media) and "media" in value and not isinstance(value["media"], str):
+                raise Invalid(f"item {item_id}: invalid media name {value['media']!r}")
+            if "media" in value and value["media"] is not None and not isinstance(value["media"], list) and (
+                (in_pane and depth == 0) or is_chat_msg or in_chat_media or is_typed_media
+            ):
+                media_path(folder, value)
+            if "file" in value and isinstance(value["file"], str) and (
+                (in_pane and depth == 0) or is_chat_msg or in_chat_media or is_typed_media or set(value) <= media_dict_keys
+            ):
+                src = media_path(folder, value)
+                declared = (
+                    (in_pane and depth == 0) or is_chat_msg or in_chat_media or is_typed_media
+                    or (depth == 0 and set(value) <= {"file", "media"})
+                )
+                if not declared and (src is None or not src.is_file()) and (src is None or src.suffix.lower() not in MEDIA_EXTS):
+                    return value
+                if src is None or not src.is_file():
+                    raise Invalid(f"item {item_id}: missing media file {value['file']!r}")
+                stored = _store(folder, src)
+                frozen_d = {**{k: v for k, v in value.items() if k != "file"}, "media": stored}
+                return {
+                    k: (v if k in skip_arg_keys or k == "media" else _freeze_value(v, item_id, in_pane=in_pane, in_chat=in_chat, in_chat_media=(in_chat and k == "media" and isinstance(v, list)), depth=depth + 1))
+                    for k, v in frozen_d.items()
+                }
+            return {
+                k: (v if k in skip_arg_keys else _freeze_value(v, item_id, in_pane=in_pane, in_chat=in_chat, in_chat_media=(in_chat and k == "media" and isinstance(v, list)), depth=depth + 1))
+                for k, v in value.items()
+            }
+        if isinstance(value, list):
+            return [_freeze_value(v, item_id, in_pane=in_pane, in_chat=in_chat, in_chat_media=in_chat_media, depth=depth + 1) for v in value]
+        return value
+
+    def _collect_media(value, out):
+        if isinstance(value, dict):
+            if isinstance(value.get("media"), str) and MEDIA.fullmatch(value["media"]):
+                out.add(value["media"])
+            for v in value.values():
+                _collect_media(v, out)
+        elif isinstance(value, list):
+            for v in value:
+                _collect_media(v, out)
+
     items = read_items(folder / "items.jsonl")
     for item in items:
         for field, value in list(item.items()):
-            if isinstance(value, dict) and "file" in value:
-                item[field] = {"media": _store(folder, media_path(folder, value))}
-    _write(folder / "items.jsonl", "".join(json.dumps(item, ensure_ascii=False) + "\n" for item in items))
-    task = load_task(folder)
+            if field != "id":
+                item[field] = _freeze_value(value, item["id"], in_pane=(field in pane_fields), in_chat=(field in chat_fields), depth=0)
+    serialized = "".join(_dumps_jsonl(item) + "\n" for item in items)
+    _write(folder / "items.jsonl", serialized)
     names = ["task.toml", "items.jsonl"] + [name for name in ("labels.jsonl",) if (folder / name).exists()]
     extra = [task["instructions"]] if task["instructions"] else []
     for files in task["plugins"].get("kinds", {}).values():
         extra += list(files.values())
     extra += list(task["plugins"].get("displays", {}).values())
-    media = sorted({value["media"] for item in items for value in item.values()
-                    if isinstance(value, dict) and "media" in value})
-    content = {"format": 1, "files": {name: _sha(folder / name) for name in names + extra}, "media": media}
-    version = hashlib.sha256(json.dumps(content, sort_keys=True).encode()).hexdigest()[:16]
-    target = folder / "versions" / version
-    if not target.exists():
-        staging = folder / "versions" / f".{version}.{os.getpid()}"
+    media_set = set()
+    for item in items:
+        _collect_media(item, media_set)
+    media = sorted(media_set)
+    for mname in media:
+        mpath = folder / "media" / mname
+        if not mpath.is_file() or mpath.stat().st_size == 0 or _sha(mpath) != mname.split(".", 1)[0]:
+            raise Invalid(f"corrupt or missing media file {mname!r} in media/")
+    import shutil
+    staging = folder / "versions" / f".freeze-{os.getpid()}-{time.time_ns()}"
+    try:
+        # Stage files first and hash the staged bytes so concurrent appends to labels.jsonl cannot desync manifest and files.
         for name in names + extra:
             (staging / name).parent.mkdir(parents=True, exist_ok=True)
-            (staging / name).write_bytes((folder / name).read_bytes())
-        _write(staging / "manifest.json", json.dumps({**content, "id": version, "frozen": time.time()}, indent=1))
-        os.replace(staging, target)
+            if name == "labels.jsonl":
+                ltext = (folder / name).read_text(encoding="utf-8")
+                ltext = ltext.replace("\u2028", "\\u2028").replace("\u2029", "\\u2029").replace("\u0085", "\\u0085")
+                (staging / name).write_text(ltext, encoding="utf-8")
+            else:
+                (staging / name).write_bytes((folder / name).read_bytes())
+        content = {"format": 1, "files": {name: _sha(staging / name) for name in names + extra}, "media": media}
+        version = hashlib.sha256(json.dumps(content, sort_keys=True).encode()).hexdigest()[:16]
+        target = folder / "versions" / version
+        if target.exists():
+            # Verify the existing frozen version is still intact and has no unlisted files before returning its id.
+            mfile = target / "manifest.json"
+            if not mfile.is_file():
+                raise Invalid(f"existing frozen version {version} is missing manifest.json")
+            try:
+                existing_m = _loads_strict(mfile.read_text(encoding="utf-8"))
+            except (ValueError, OSError) as error:
+                raise Invalid(f"existing frozen version {version} has corrupt manifest.json: {error}")
+            if existing_m.get("files") != content["files"] or existing_m.get("media") != content["media"]:
+                raise Invalid(f"existing frozen version {version} manifest does not match expected content")
+            for fname, expected_sha in content["files"].items():
+                fpath = target / fname
+                if not fpath.is_file() or _sha(fpath) != expected_sha:
+                    raise Invalid(f"existing frozen version {version} has corrupt or missing {fname!r}")
+            expected_rel = {Path(name).as_posix() for name in content["files"]} | {"manifest.json"}
+            unlisted = sorted(
+                p.relative_to(target).as_posix()
+                for p in target.rglob("*")
+                if p.is_file() and p.name != ".DS_Store" and p.relative_to(target).as_posix() not in expected_rel
+            )
+            if unlisted:
+                raise Invalid(f"existing frozen version {version} contains unlisted file(s): {', '.join(unlisted[:5])}")
+        else:
+            _write(staging / "manifest.json", json.dumps({**content, "id": version, "frozen": time.time()}, indent=1))
+            os.replace(staging, target)
+            staging = None
+    finally:
+        if staging is not None and staging.exists():
+            shutil.rmtree(staging, ignore_errors=True)
     return version
 
 
 def _store(folder, source):
+    if source.stat().st_size == 0:
+        raise Invalid(f"media file {source} is empty (0 bytes)")
     digest = _sha(source)
-    name = f"{digest}{source.suffix.lower()}" if source.suffix else f"{digest}.bin"
+    ext = source.suffix.lower()
+    name = f"{digest}{ext}" if re.fullmatch(r"\.[a-z0-9]{1,8}", ext) else f"{digest}.bin"
+    if not MEDIA.fullmatch(name):
+        raise Invalid(f"cannot generate valid media name for {source}")
     target = folder / "media" / name
-    if not target.exists():
+    if target.exists():
+        if target.stat().st_size == 0 or _sha(target) != digest:
+            raise Invalid(f"existing media file {name!r} is corrupt (hash mismatch)")
+    else:
+        import subprocess
         target.parent.mkdir(exist_ok=True)
         temporary = target.with_name(f".{name}.{os.getpid()}")
         # An APFS clone takes no space and does not change when the original does.

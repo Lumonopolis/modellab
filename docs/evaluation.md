@@ -77,10 +77,13 @@ training data, check how well it agrees with people on a gold set:
 
 ```sh
 modellab scorer check scores.jsonl --set <gold set> --human <question-or-field> \
-  [--field NAME] [--reason-field NAME] [--kind auto|categorical|ordinal] \
-  [--labeller NAME] [--sample 24] [--seed 1] [--to folder] [--json]
+  [--field NAME] [--reason-field NAME] [--prob-field NAME] [--kind auto|categorical|ordinal] \
+  [--labeller NAME] [--slice-by FIELD ...] [--swap swapped.jsonl] \
+  [--swap-mode auto|position|canonical] [--max-flip-rate 0.20] \
+  [--min-class-recall R] [--max-ece E] [--sample 24] [--seed 1] [--to folder] [--json]
 modellab scorer check logs/<log>.eval --set <gold set> --human <question-or-field> \
-  [--scorer NAME] [--use auto|score|answer] [--kind auto|categorical|ordinal]
+  [--scorer NAME] [--use auto|score|answer] [--kind auto|categorical|ordinal] \
+  [--slice-by FIELD ...] [--swap logs/<swapped>.eval]
 ```
 
 Inputs:
@@ -93,34 +96,72 @@ Inputs:
   ties fail-closed — and the mean for ordinal questions, or a single `--labeller`; use
   `question_id:pane` for per-pane questions) or a field in `items.jsonl`. Prefix with `labels:`
   or `item:` if both share a name.
+- `--prob-field` (JSONL categorical mode) reads predicted confidence in the scorer's chosen label
+  in `[0, 1]` to compute ECE, MCE, Brier score, and Brier skill score against correctness,
+  requiring valid probabilities on at least `90%` of matched items. In ordinal mode, when all human
+  and scorer values lie in `[0, 1]`, calibration metrics are computed automatically.
+- `--allow-subset` opts in to checking a subset of human-labeled items (computing coverage over
+  attempted items instead of all human-labeled items, and recording the omitted count in
+  `unchecked`). By default, omitting `> 10%` of human-labeled items from the scorer source fails
+  closed.
+- `--slice-by FIELD` (repeatable) partitions matched items by a metadata field in `items.jsonl`
+  and runs the full agreement check per cohort, failing closed when any testable subgroup collapses
+  even if the aggregate CI passes.
+- `--swap SOURCE` checks a blind pairwise A/B judge against a second run with candidate order
+  swapped. In `position` mode (auto-detected for `A/B`, `1/2`, `left/right`, `first/second` plus
+  optional ties) it un-swaps predictions into forward coordinates and computes order-flip rate,
+  signed position bias (paired 95% bootstrap CI), order-consistent agreement, and swapped-order
+  agreement; order-flipped items are surfaced in `disagreements/`.
 
 Writes a folder (atomically):
 
-- `disagreements/`: rendered via `modellab look` when any item disagrees, sorted worst first by
-  `scorer_disagreement`, with `[human=... | scorer=...]` captioned on the image sheets and
-  `human_label`, `scorer_value`, `scorer_disagreement`, and `scorer_reason` in `sheets.md`.
+- `disagreements/`: rendered via `modellab look` when any item disagrees (or flips under `--swap`),
+  sorted worst first by `scorer_disagreement`, with `[human=... | scorer=...]` (and `swap=...` when
+  `--swap` is given) captioned on the image sheets and `human_label`, `scorer_value`,
+  `scorer_disagreement`, and `scorer_reason` in `sheets.md`.
 - `sample/`: a random sample of compared items, rendered the same way.
 - `verdict.json`: machine-readable pass/fail verdict (`passed`, `better_than_trivial`, `kind`,
-  `n`, `disagreements`, `metrics`, `confusion`, `sheets`, `events`) so downstream scripts refuse
-  to select training data when `passed` is `false`.
-- `report.md`: verdict, sheets first, then numbers.
+  `n`, `disagreements`, `coverage`, `unchecked`, `failure_reasons`, `metrics`, `per_class`,
+  `collapsed_classes`, `confusion`, `slices`, `swap`, `sheets`, `events`) so downstream scripts
+  refuse to select training data when `passed` is `false` and see every skipped check explicitly.
+- `report.md`: verdict, coverage, sheets first, then numbers, per-class recall table, calibration,
+  swap bias, subgroup slices, and an explicit `Unchecked` section whenever any check was skipped.
 - `outputs.jsonl`: the joined comparison fields for further `modellab look` passes.
 
 Agreement checks fail closed (exit code `1`, `passed: false`, report still written with
 `disagreements/` so you can see why):
 
-- **Categorical** (binary or multiclass): exact agreement, balanced accuracy, Cohen's kappa,
-  confusion counts, and the paired 95% bootstrap interval of `(scorer - best constant labeler)`
-  over every tied best constant class. Passes only with at least 8 items, at least two human
-  classes, the paired 95% interval against every best constant class strictly above zero, and
-  Cohen's kappa's 95% interval strictly above zero.
-- **Ordinal / graded**: Spearman rank correlation (with 95% bootstrap interval against a
-  constant scorer's `0.0`), tie-adjusted Kendall tau-b, and MAE alongside constant-median MAE
-  (MAE is comparable only when scorer and human share a scale). Per-item `scorer_disagreement`
-  is the scale-invariant normalized rank gap, so reward models and critics on arbitrary
-  logit/probability scales work directly against `1..5` human grades. Passes only with at least
-  6 items having non-constant human and scorer values where Spearman's 95% interval lower bound
-  and Kendall tau-b both lie strictly above zero.
+- **Categorical** (binary or multiclass): exact agreement, balanced accuracy, macro F1, unweighted
+  Cohen's kappa, exact nominal Krippendorff's alpha, per-class recall/precision/F1, confusion
+  counts, and the paired 95% bootstrap interval of `(scorer - best constant labeler)` over every
+  tied best constant class. Fails closed if fewer than 8 items, fewer than two human classes,
+  primary coverage over all human-labeled items (or attempted items under `--allow-subset`) or
+  multi-epoch survival falls below `90%`, Cohen's kappa 95% CI does not lie strictly above `0` or
+  balanced accuracy 95% CI does not lie strictly above chance `1/K` (blocking all constant scorers
+  and rejecting random scorers at 95% confidence without falsely rejecting high-recall judges on
+  skewed datasets), or any human class with at least 5 items collapses to zero recall (or below
+  `--min-class-recall`).
+- **Ordinal / graded**: Spearman rank correlation (with 95% bootstrap interval against a constant
+  scorer's `0.0`), tie-adjusted Kendall tau-b, quadratic weighted Cohen's kappa, exact ordinal and
+  interval Krippendorff's alpha, MAE alongside constant-median MAE, and automatic ECE/Brier
+  calibration when values lie in `[0, 1]` (gated when `--max-ece` is passed). Per-item
+  `scorer_disagreement` is the scale-invariant normalized rank gap, so reward models and critics on
+  arbitrary logit/probability scales work directly against `1..5` human grades. Fails closed if
+  fewer than 6 items, primary coverage falls below `90%`, constant human or scorer values, or
+  Spearman's 95% interval lower bound or Kendall tau-b does not lie strictly above zero.
+- **Subgroup slices (`--slice-by`)**: fails closed if no slice passes full class-diverse testing,
+  or if any testable cohort (`n >= 8` categorical or `n >= 6` ordinal) fails agreement, collapses a
+  class, violates `--max-ece`, or drops to chance/collapse on a single-class or skewed (`< 6`
+  non-majority items) underpowered slice. Untested slices (`insufficient`, `underpowered`,
+  `single_class`) report `passed: null` and are listed in `unchecked`.
+- **Pairwise order-swap (`--swap`)**: rejects comparing a file to itself; auto-detects bare
+  (`A/B`, `1/2`, `left/right`, `first/second`) and prefixed (`Model A`/`Model B`,
+  `Response 1`/`Response 2`) position labels plus ties (canonical mode records `position_bias` as
+  `unchecked`). Fails closed if paired items `< 8`, swap coverage falls below `90%` of matched
+  items, unexpected non-position tokens appear on `>= 5%` of paired items, signed position bias
+  reaches `>= 0.05` and fails both its paired 95% bootstrap CI and exact two-sided sign test
+  (`p < 0.05`), flip rate exceeds `--max-flip-rate` (default `0.20`), or the swapped-order run
+  itself fails better-than-trivial agreement.
 
 ## Known to work
 

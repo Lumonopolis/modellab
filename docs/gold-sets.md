@@ -145,6 +145,42 @@ auto_save = {verdict = ["keep"], quality = [5]}  # save and move on without Ente
 - The page stays one screen: panes, questions, keys. Configuration adds to
   the file, not to the screen.
 
+## `modellab gold audit`
+
+Before spending GPU time training or evaluating on a gold set, run a fast pure-stdlib preflight
+audit:
+
+```sh
+modellab gold audit <gold set> [--against <other set> ...] [--split-field FIELD] \
+  [--label-field FIELD] [--key-fields F1,F2] [--shared-media-fields F1,F2] [--json]
+```
+
+Fails closed (exit code `1`) on provable structural, leakage, or media-integrity defects, collecting
+every failure in one pass while avoiding false positives on legitimate calibration duplicates,
+shared reference media, or vendor container quirks:
+
+- **Malformed records & duplicate ids:** catches malformed JSONL lines and duplicate item ids
+  (hard failure). Exact duplicate content within the same split is reported as an advisory warning
+  so sets with intra-rater calibration repeats are not falsely rejected.
+- **Split & cross-set leakage:** hashes declared `task.toml` pane fields (or explicit
+  `--key-fields`, required on every item and disallowing `id`), NFC-normalizing strings and
+  recursively resolving media references to content SHA-256s so changing arbitrary metadata
+  (timestamps, source tags, notes) never masks a leaked row. When items carry a split column
+  (`split` auto-detected, or `--split-field FIELD`) or when `--against <other set>` (repeatable,
+  including frozen `@<id>` versions) is passed, catches shared item ids, identical content hashes,
+  and identical media SHA-256 bytes across splits or sets. Use `--shared-media-fields` to exempt
+  only shared-to-shared reference panes (shared-to-target leaks still fail). Any skipped comparison
+  (such as mismatched multi-pane schemas across `--against`) is reported explicitly in `unchecked`.
+- **Zero-false-positive media integrity:** checks only provable facts — regular file exists, is
+  readable and non-empty (`> 0` bytes), and on frozen versions verifies `manifest.json` id, file
+  hashes, media hashes, and unlisted-file / path-escape integrity (and rejects unfrozen
+  `{"file": ...}` refs). Format decoding is explicitly not run, so valid vendor files are never
+  rejected by brittle header heuristics.
+- **Label-skew summary:** prints per-question (and optional `--label-field`) class counts,
+  distinct-item coverage, normalized Shannon entropy, and majority/minority imbalance ratio,
+  flagging absent configured classes, single-class labels, or severe (`>= 90%` majority or `>= 10x`
+  ratio) skew as warnings.
+
 ## `modellab look`
 
 ```sh

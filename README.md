@@ -10,7 +10,7 @@ Built for ML engineers and coding agents running local experiments on a Mac that
 - **Exclusive GPU benchmarks & `shared_gpu` tracking (`--exclusive`):** Run timed benchmarks alone among ModelLab jobs while never gating outside work. When another ModelLab job or a material outside GPU consumer (`>= 1.5 s` and `>= 2%` duty cycle via IOKit `accumulatedGPUTime`) overlaps a run, `status.json`, `ps --json`, and `wait --json` record `shared_gpu` (keeping `run.json` write-once).
 - **Graceful resumable jobs (`--resumable`):** Long training runs step aside for higher-priority or exclusive jobs with a bounded `SIGTERM` checkpoint-save grace window (`yield_grace = 30 s`, immediately escalating to `SIGKILL` on emergency memory pressure), requeue automatically, and resume vision-language training bit-for-bit (adapter, optimizer state, data position, RNG).
 - **Fast, scriptable agent control (`ps`, `wait`, `prune`):** Pure stdlib CLI with fast lazy startup. Detached jobs, `modellab wait` with reliable exit codes and `--json`, `modellab ps --json` for live state and peak memory, and fail-closed `modellab prune --older-than 14d [--dry-run]`.
-- **Keep work on the data (`gold`, `label`, `look`, `report`, `scorer check`):** Content-addressed gold sets (`set@<id>`), keyboard-first localhost labelling UI (with opt-in `--prefix` / `--allow-host` for reverse proxies and tunnels), `modellab look` PNG contact sheets sized for vision models (including `--blind` judging), Inspect AI evaluation reports with constant-answer baselines, and `modellab scorer check` to verify model judges or critics against human labels with paired bootstrap CIs and `disagreements/` sheets.
+- **Keep work on the data (`gold`, `label`, `look`, `report`, `scorer check`):** Content-addressed gold sets (`set@<id>`) with fast preflight `modellab gold audit` (split/cross-set leakage, duplicate rows, corrupt media, label skew), keyboard-first localhost labelling UI (with opt-in `--prefix` / `--allow-host` for reverse proxies and tunnels), `modellab look` PNG contact sheets sized for vision models (including `--blind` judging), Inspect AI evaluation reports with constant-answer baselines, and `modellab scorer check` to verify model judges or critics against human labels (paired bootstrap CIs, Krippendorff's alpha, quadratic weighted kappa, per-class recall collapse, ECE/Brier calibration, `--slice-by` subgroup checks, `--swap` pairwise position-bias checks, and `disagreements/` sheets).
 - **Exact provenance & remote Macs:** Pinned Hugging Face commits with SHA-256 verification (`models.lock`), locked `uv` environments (`MLX 0.32.5`, `MLX-LM 0.32.2`, `MLX-VLM 0.7.12`, `Inspect AI 0.3.292`), per-run loaded-library checks (`libraries.jsonl`) and uncommitted code snapshots, plus SSH/offline sync to a second Apple Silicon Mac.
 
 > [!IMPORTANT]
@@ -69,13 +69,14 @@ modellab guard --install                                      # launchd machine 
 
 # Gold sets, labelling & evaluation
 modellab gold check path/to/set                               # validate task.toml, items.jsonl, media
+modellab gold audit path/to/set --against path/to/train       # leakage, duplicates, corrupt media, skew
 modellab gold freeze path/to/set                              # immutable version: path/to/set@<id>
 modellab label path/to/set                                    # localhost labelling UI (--prefix, --allow-host)
 modellab look path/to/set --outputs run/out/outputs.jsonl     # PNG sheets: items, outputs, targets
 modellab look path/to/set --blind                             # blind judge view: no targets, shuffled panes
 modellab colour render.jpg target.jpg                         # perceptual colour difference (CIEDE2000)
 modellab report logs/x.eval --set path/to/set                 # Inspect AI log: items first, baseline check
-modellab scorer check scores.jsonl --set path/to/set --human label   # judge-vs-human CI + disagreements/
+modellab scorer check scores.jsonl --set path/to/set --human label --slice-by cohort --swap swapped.jsonl
 
 # Remote Apple Silicon Mac (configured as host "lab2" in config.toml)
 modellab host init lab2                                       # probe host and deploy ModelLab code
