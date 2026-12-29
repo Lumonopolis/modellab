@@ -1776,6 +1776,61 @@ def test_scorer_check_pass7_convergence_regressions(tmp_path):
     _, bc_sum = scorer_check.evaluate(bool_cont, seed=1)
     assert bc_sum["passed"] is True and bc_sum["kind"] == "ordinal"
 
+    # 10. Post-f23f811 regressions:
+    #     (a) ordinal numeric 0/1 match correctness with constant answer ("1"/"5") fails closed under --use auto
+    #     (b) categorical numeric/bool/custom-label judge with prose answers passes --use auto when target != human
+    #     (c) ordinal log with 59 numeric answers + 1 "N/A" works cleanly in both --use auto and --use answer
+    #     (d) 0/10 attempted subgroup under --allow-subset fails coverage instead of reporting "missing"
+    #     (e) integer class IDs > 10 classes still emit auto-ordinal unchecked note
+    ord_bin_const = {
+        "path": "ord_bin_const.eval", "scorers": ["exact"],
+        "rows": [{"id": f"i{i}", "epoch": 1, "error": None, "targets": [str((i % 5) + 1)],
+                  "scores": {"exact": {"value": 1.0 if (i % 5) + 1 == 5 else 0.0, "raw": 1.0 if (i % 5) + 1 == 5 else 0.0,
+                                       "values": None, "answer": "5", "explanation": None}}} for i in range(50)],
+    }
+    ob_sc, _, _ = scorer_check.load_eval_scores(ord_bin_const, use="auto", hinted_kind="ordinal", human_vocab={1, 2, 3, 4, 5})
+    _, ob_sum = scorer_check.evaluate([{"id": f"i{i}", "human": (i % 5) + 1, "scorer": ob_sc[f"i{i}"][0]} for i in range(50)], kind="ordinal", seed=1)
+    assert ob_sum["passed"] is False
+
+    for raw_pair, hv in (([1.0, 0.0], {1, 0}), ([True, False], {1, 0}), (["safe", "unsafe"], {"safe", "unsafe"})):
+        prose_judge = {
+            "path": "pj.eval", "scorers": ["judge"],
+            "rows": [{"id": f"i{i}", "epoch": 1, "error": None, "targets": [f"Ref {i}"],
+                      "scores": {"judge": {"value": 1.0 if i % 2 == 0 else 0.0, "raw": raw_pair[i % 2],
+                                           "values": None, "answer": f"Detailed model reply number {i}", "explanation": None}}} for i in range(40)],
+        }
+        pj_sc, _, _ = scorer_check.load_eval_scores(prose_judge, use="auto", hinted_kind="categorical", human_vocab=hv)
+        _, pj_sum = scorer_check.evaluate([{"id": f"i{i}", "human": (1 if i % 2 == 0 else 0) if hv == {1, 0} else raw_pair[i % 2],
+                                            "scorer": pj_sc[f"i{i}"][0]} for i in range(40)], kind="categorical", seed=1)
+        assert pj_sum["passed"] is True
+
+    ord_na_log = {
+        "path": "ord_na.eval", "scorers": ["match"],
+        "rows": [{"id": f"i{i}", "epoch": 1, "error": None, "targets": [str((i % 5) + 1)],
+                  "scores": {"match": {"value": 0.0 if i == 0 else 1.0, "raw": "I" if i == 0 else "C",
+                                       "values": None, "answer": "N/A" if i == 0 else str((i % 5) + 1), "explanation": None}}} for i in range(60)],
+    }
+    for u_mode in ("auto", "answer"):
+        na_ord_sc, _, na_ord_ev = scorer_check.load_eval_scores(ord_na_log, use=u_mode, hinted_kind="ordinal", human_vocab={1, 2, 3, 4, 5})
+        assert len(na_ord_sc) == 59 and len(na_ord_ev) == 1
+        _, na_ord_sum = scorer_check.evaluate([{"id": k, "human": (int(k[1:]) % 5) + 1, "scorer": v[0]} for k, v in na_ord_sc.items()], kind="ordinal", seed=1)
+        assert na_ord_sum["passed"] is True
+
+    zero_att_h = {f"i{i}": i % 2 for i in range(60)}
+    zero_att_it = {f"i{i}": {"grp": "hard" if i >= 50 else "easy"} for i in range(60)}
+    zero_att_m = [{"id": f"i{i}", "human": i % 2, "scorer": i % 2, "reason": None} for i in range(50)]
+    _, za_sum = scorer_check.evaluate(
+        zero_att_m, kind="categorical", allow_subset=True, total_human_count=60,
+        attempted_count=60, attempted_ids=set(zero_att_h),
+        all_human_labels=zero_att_h, items_by_id=zero_att_it, slices_spec=["grp"], seed=1,
+    )
+    assert za_sum["passed"] is False and za_sum["slices"]["grp"]["hard"]["status"] == "fail"
+
+    cls20 = [{"id": f"i{i}", "human": i % 20, "scorer": i % 20} for i in range(60)]
+    _, cls20_sum = scorer_check.evaluate(cls20, kind="auto", seed=1)
+    assert any("auto-inferred as ordinal" in u for u in cls20_sum["unchecked"])
+
+
 
 
 

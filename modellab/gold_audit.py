@@ -693,23 +693,42 @@ def audit(spec, *, against=(), split_field=None, label_field=None, key_fields=()
         same_schema = set(p_hfields) == set(o_hfields)
         single_renamed = (not norm_keys and not same_schema and len(p_hfields) == 1 and len(o_hfields) == 1)
         common_fields = [k for k in p_hfields if k in set(o_hfields) and k not in shared_media] if (not norm_keys and not same_schema) else []
-        if not norm_keys and not same_schema and p_hfields and o_hfields:
-            mode_note = "comparing sole pane value" if single_renamed else (f"comparing shared fields {common_fields}" if common_fields else "skipping text content hash (pass --key-fields to align)")
-            warns.append(_issue("against_schema_mismatch", f"--against {oname} pane fields {o_hfields} differ from {p_hfields}; {mode_note}", against=oname))
-            if not single_renamed:
-                unchecked.append(f"against({oname}): schema mismatch ({p_hfields} vs {o_hfields}); {mode_note}")
         single_map = collections.defaultdict(list)
         if single_renamed:
             for r in records:
                 if p_hfields[0] in r["norm"] and not _is_blank_val(r["norm"][p_hfields[0]]):
                     single_map[_hash_json([r["norm"][p_hfields[0]]])].append(r["id"])
         common_map = collections.defaultdict(list)
+        skipped_constant_common = []
         if common_fields:
+            p_common_n = 0
             for r in records:
                 sub_p = {k: r["norm"][k] for k in common_fields if k in r["norm"]}
                 if sub_p and not all(_is_blank_val(v) for v in sub_p.values()):
                     if (ch := _hash_json(sub_p)):
                         common_map[ch].append(r["id"])
+                        p_common_n += 1
+            o_common_hashes, o_common_n = set(), 0
+            for rec in other["records"]:
+                sub_o = {k: rec["norm"][k] for k in common_fields if k in rec["norm"]}
+                if sub_o and not all(_is_blank_val(v) for v in sub_o.values()):
+                    if (ch := _hash_json(sub_o)):
+                        o_common_hashes.add(ch)
+                        o_common_n += 1
+            if (p_common_n >= 2 and len(common_map) <= 1) or (o_common_n >= 2 and len(o_common_hashes) <= 1):
+                skipped_constant_common = list(common_fields)
+                common_fields = []
+                common_map.clear()
+        if not norm_keys and not same_schema and p_hfields and o_hfields:
+            mode_note = (
+                "comparing sole pane value" if single_renamed else
+                (f"comparing shared fields {common_fields}" if common_fields else
+                 (f"skipping constant shared fields {skipped_constant_common} (pass --key-fields to align)" if skipped_constant_common
+                  else "skipping text content hash (pass --key-fields to align)"))
+            )
+            warns.append(_issue("against_schema_mismatch", f"--against {oname} pane fields {o_hfields} differ from {p_hfields}; {mode_note}", against=oname))
+            if not single_renamed:
+                unchecked.append(f"against({oname}): schema mismatch ({p_hfields} vs {o_hfields}); {mode_note}")
         cross, rep_media = set(), set()
         for rec in other["records"]:
             h, pids, label = None, [], "content hash"

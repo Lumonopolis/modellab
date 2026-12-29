@@ -672,15 +672,28 @@ def load_eval_scores(log, *, scorer=None, use="auto", hinted_kind=None, human_vo
     target_is_human = target_match_rate > 0.50
     grade_map = {}
     prefer_grade = False
-    # Only use Inspect C/I/P/N grades in --use auto when Inspect's own targets are NOT the human labels
+    # Only use Inspect score/grade values in --use auto when Inspect's own targets are NOT the human labels
     # (so match()/includes() against human targets can never certify a constant judge!).
-    if use == "auto" and has_letter_grades and raw_vocab:
+    if use == "auto" and hinted_kind != "ordinal" and raw_vocab:
         if norm_hv is not None:
             ans_match_rate = (sum(a in norm_hv for a in all_ans) / len(all_ans)) if all_ans else 0.0
             if ans_match_rate < 0.25 and not target_is_human:
-                if raw_vocab & norm_hv:
+                bool_compat = {"true", "false"}
+                bin_compat = {"0", "1"}
+                raw_hits = sum(
+                    1 for rv in all_raws
+                    if rv in norm_hv
+                    or (rv in bool_compat and norm_hv <= bin_compat)
+                    or (rv in bin_compat and norm_hv <= bool_compat)
+                )
+                raw_match_rate = (raw_hits / len(all_raws)) if all_raws else 0.0
+                if raw_match_rate >= 0.25 and raw_match_rate > ans_match_rate:
                     prefer_grade = True
-                elif raw_vocab <= {"c", "i", "p", "n"}:
+                    if raw_vocab <= bool_compat and norm_hv <= bin_compat:
+                        grade_map = {"true": 1, "false": 0}
+                    elif raw_vocab <= bin_compat and norm_hv <= bool_compat:
+                        grade_map = {"1": "true", "0": "false"}
+                elif has_letter_grades and raw_vocab <= {"c", "i", "p", "n"}:
                     if norm_hv <= {"correct", "incorrect", "partial", "noanswer"}:
                         prefer_grade = True
                         grade_map = {"c": "correct", "i": "incorrect", "p": "partial", "n": "noanswer"}
@@ -690,7 +703,7 @@ def load_eval_scores(log, *, scorer=None, use="auto", hinted_kind=None, human_vo
                     elif norm_hv <= {"1", "0", "0.5"}:
                         prefer_grade = True
                         grade_map = {"c": 1, "i": 0, "p": 0.5, "n": 0}
-        elif ans_vocab and all(r in _VALID_INSPECT_STR_GRADES for r in raw_vocab):
+        elif has_letter_grades and ans_vocab and all(r in _VALID_INSPECT_STR_GRADES for r in raw_vocab):
             t_in_raw = (sum(t in raw_vocab for t in all_targets) / len(all_targets)) if all_targets else 0.0
             prose_ans = sum(1 for a in all_ans if " " in a or len(a) > 15)
             if t_in_raw <= 0.50 and prose_ans > len(all_ans) / 2:
@@ -714,17 +727,34 @@ def load_eval_scores(log, *, scorer=None, use="auto", hinted_kind=None, human_vo
                 return None
         return None
 
-    # In ordinal --use auto, if raw values are C/I/P letter grades (e.g. match() on a 1-5 scale), NEVER silently grade C/I accuracy as the scale rating!
-    ordinal_use_answer = False
-    if use == "auto" and hinted_kind == "ordinal" and has_letter_grades:
+    # In ordinal mode, --use answer parses numeric answers (counting unparseable ones as missing_scorer);
+    # --use auto never silently grades C/I or binary 0/1 match correctness as an ordinal scale rating.
+    ordinal_use_answer = (use == "answer" and hinted_kind == "ordinal")
+    if use == "auto" and hinted_kind == "ordinal":
         parsed_ans = [_parse_num_ans(r[3]) for runs in grouped.values() for r in runs if r[3] not in (None, "")]
-        if parsed_ans and all(v is not None for v in parsed_ans):
-            ordinal_use_answer = True
-        elif target_is_human or (all_targets and not parsed_ans):
-            raise SystemExit(
-                f"{chosen!r} records letter grades (C/I) rather than numeric ratings for an ordinal check; "
-                "pass --use answer for parsed numeric predictions or --use score to explicitly grade C/I scores"
-            )
+        parsed_ok = sum(1 for v in parsed_ans if v is not None)
+        binary_nums = bool(all_nums) and all(v in (0.0, 1.0) for v in all_nums)
+        ans_differs_from_num = any(
+            (pa := _parse_num_ans(r[3])) is not None and r[1] is not None and pa != r[1]
+            for runs in grouped.values() for r in runs
+        )
+        human_is_binary = bool(norm_hv) and norm_hv <= {"0", "1"}
+        if has_letter_grades:
+            if parsed_ans and parsed_ok >= 0.50 * len(parsed_ans):
+                ordinal_use_answer = True
+            elif target_is_human or (all_targets and not parsed_ok):
+                raise SystemExit(
+                    f"{chosen!r} records letter grades (C/I) rather than numeric ratings for an ordinal check; "
+                    "pass --use answer for parsed numeric predictions or --use score to explicitly grade C/I scores"
+                )
+        elif binary_nums and (target_is_human or ans_differs_from_num):
+            if parsed_ans and parsed_ok >= 0.50 * len(parsed_ans):
+                ordinal_use_answer = True
+            elif target_is_human and norm_hv is not None and not human_is_binary:
+                raise SystemExit(
+                    f"{chosen!r} records binary 0/1 correctness scores against human targets rather than numeric ratings "
+                    "for an ordinal check; pass --use answer for parsed numeric predictions or --use score to explicitly grade 0/1 scores"
+                )
 
     log_uses_answer = bool(all_ans) and not prefer_grade
     found = {}
@@ -916,8 +946,7 @@ def evaluate(matched, *, kind="auto", hinted_kind=None, seed=1,
     unchecked = list(summary.get("unchecked", []))
 
     if (kind == "auto" and hinted_kind is None and resolved_kind == "ordinal"
-            and all(_integer_like(m["human"]) for m in matched)
-            and len({int(m["human"]) for m in matched}) <= 10):
+            and all(_integer_like(m["human"]) for m in matched)):
         unchecked.append(
             "mode auto-inferred as ordinal from integer labels; per-class recall collapse was not checked "
             "(pass --kind categorical if these are unordered class IDs)"
@@ -1460,17 +1489,33 @@ def _evaluate_slices(matched, items_by_id, slice_fields, resolved_kind, seed, *,
             sub = groups.get(val, [])
             expected_n = expected_counts[val]
             slice_cov = (len(sub) / expected_n) if expected_n else 1.0
+            if not allow_subset:
+                slice_attempted = expected_n
+            elif attempted_ids is not None:
+                slice_attempted = len(set(expected_ids_by_val[val]) & attempted_ids)
+            elif attempted_count is not None and total_human_count is not None and attempted_count >= total_human_count:
+                slice_attempted = expected_n
+            else:
+                slice_attempted = len(sub)
+            att_cov = (len(sub) / slice_attempted) if slice_attempted else 1.0
+            cov_fail = slice_attempted > 0 and att_cov < MIN_COVERAGE
+            cov_label = "attempted items" if (allow_subset and attempted_ids is not None) else "human-labeled items"
+            cov_note = (
+                f"coverage incomplete: {len(sub)}/{slice_attempted} ({_fmt_pct_below(att_cov, MIN_COVERAGE)}) "
+                f"{cov_label} scored (need at least {int(MIN_COVERAGE * 100)}%)"
+                if cov_fail else None
+            )
             if not sub:
-                if allow_subset:
-                    status, passed_v = "missing", None
-                    note = f"0/{expected_n} human-labeled items scored (subset mode)"
-                    unchecked.append(f"subgroup slice {field}={val}: unchecked ({note})")
-                else:
+                if cov_fail:
                     sized_slices += 1
                     full_tested_slices += 1
                     status, passed_v = "fail", False
-                    note = f"coverage incomplete: 0/{expected_n} (0.0%) human-labeled items scored (need at least {int(MIN_COVERAGE * 100)}%)"
+                    note = cov_note
                     failures.append(f"subgroup slice {field}={val} failed: {note}")
+                else:
+                    status, passed_v = "missing", None
+                    note = f"0/{expected_n} human-labeled items scored (subset mode)"
+                    unchecked.append(f"subgroup slice {field}={val}: unchecked ({note})")
                 field_report[val] = {
                     "n": 0, "expected_n": expected_n, "coverage": 0.0, "disagreements": 0,
                     "status": status, "passed": passed_v, "reason": note, "metrics": {},
@@ -1500,21 +1545,6 @@ def _evaluate_slices(matched, items_by_id, slice_fields, resolved_kind, seed, *,
 
             for inner_u in sub_sum.get("unchecked", ()):
                 unchecked.append(f"subgroup slice {field}={val}: {inner_u}")
-
-            if attempted_ids is not None:
-                slice_attempted = len(set(expected_ids_by_val[val]) & attempted_ids)
-            elif (not allow_subset) or (attempted_count is not None and total_human_count is not None and attempted_count >= total_human_count):
-                slice_attempted = expected_n
-            else:
-                slice_attempted = len(sub)
-            att_cov = (len(sub) / slice_attempted) if slice_attempted else 1.0
-            cov_fail = slice_attempted > 0 and att_cov < MIN_COVERAGE
-            cov_label = "attempted items" if (allow_subset and attempted_ids is not None) else "human-labeled items"
-            cov_note = (
-                f"coverage incomplete: {len(sub)}/{slice_attempted} ({_fmt_pct_below(att_cov, MIN_COVERAGE)}) "
-                f"{cov_label} scored (need at least {int(MIN_COVERAGE * 100)}%)"
-                if cov_fail else None
-            )
 
             if cov_fail:
                 sized_slices += 1

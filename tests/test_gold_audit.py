@@ -813,6 +813,23 @@ def test_gold_audit_pass7_convergence_regressions(tmp_path):
     assert gold_audit.audit(alp_a, against=[alp_b])["passed"] is True
     assert gold_audit.audit(alp_a, against=[alp_b], key_fields=["images"])["passed"] is True
 
+    # 6. --against schema mismatch ignores constant template shared fields (e.g. identical instruction across all items)
+    tpl_a, tpl_b = tmp_path / "tpl-a", tmp_path / "tpl-b"
+    tpl_a.mkdir(); tpl_b.mkdir()
+    (tpl_a / "task.toml").write_text('[[pane]]\nfield = "instruction"\nshow = "text"\n[[pane]]\nfield = "article"\nshow = "text"\n')
+    (tpl_b / "task.toml").write_text('[[pane]]\nfield = "instruction"\nshow = "text"\n[[pane]]\nfield = "text"\nshow = "text"\n')
+    (tpl_a / "items.jsonl").write_text(
+        '{"id": "a0", "instruction": "Summarize the article.", "article": "First doc"}\n'
+        '{"id": "a1", "instruction": "Summarize the article.", "article": "Second doc"}\n'
+    )
+    (tpl_b / "items.jsonl").write_text(
+        '{"id": "b0", "instruction": "Summarize the article.", "text": "Third doc"}\n'
+        '{"id": "b1", "instruction": "Summarize the article.", "text": "Fourth doc"}\n'
+    )
+    r_tpl = gold_audit.audit(tpl_a, against=[tpl_b])
+    assert r_tpl["passed"] is True and any("constant shared fields" in u for u in r_tpl["unchecked"])
+
+
 
 
 
