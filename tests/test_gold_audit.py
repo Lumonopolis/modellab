@@ -1220,6 +1220,29 @@ def test_gold_audit_pass7_convergence_regressions(tmp_path):
     assert gold.check(opt_pane) == []
     assert gold_audit.audit(opt_pane)["passed"] is True
 
+    # 18. Post-336e0a1 gold/gold_audit regressions (Codex):
+    #     (a) Chat media list entry with extra metadata {"file":"x.pdf","size":123} is frozen into manifest & audited strictly;
+    #     (b) Re-freezing unchanged set with instructions = "./guide.md" succeeds cleanly!
+    chat_sz = tmp_path / "chat-sz"
+    chat_sz.mkdir()
+    (chat_sz / "x.pdf").write_bytes(b"%PDF-1.4\nbody")
+    (chat_sz / "guide.md").write_text("# guide\n")
+    (chat_sz / "task.toml").write_text('instructions = "./guide.md"\n[[pane]]\nfield = "chat"\nshow = "chat"\n')
+    (chat_sz / "items.jsonl").write_text('{"id": "x", "chat": [{"role": "user", "content": "Read", "media": [{"file": "x.pdf", "size": 123}]}]}\n')
+    v1 = gold.freeze(chat_sz)
+    assert gold.freeze(chat_sz) == v1
+    man_sz = json.loads((chat_sz / "versions" / v1 / "manifest.json").read_text())
+    assert len(man_sz["media"]) == 1
+    assert gold_audit.audit(chat_sz / "versions" / v1)["passed"] is True
+    (chat_sz / "x.pdf").unlink()
+    assert gold_audit.audit(chat_sz)["passed"] is True
+    chat_sz_miss = tmp_path / "chat-sz-miss"
+    chat_sz_miss.mkdir()
+    (chat_sz_miss / "task.toml").write_text('[[pane]]\nfield = "chat"\nshow = "chat"\n')
+    (chat_sz_miss / "items.jsonl").write_text('{"id": "x", "chat": [{"role": "user", "content": "Read", "media": [{"file": "gone.pdf", "size": 123}]}]}\n')
+    assert gold_audit.audit(chat_sz_miss)["passed"] is False
+
+
 
 
 

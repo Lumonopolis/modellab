@@ -635,7 +635,7 @@ def freeze(folder):
     typed_media_types = {"image", "audio", "video", "media", "file", "document"}
     skip_arg_keys = {"arguments", "args", "function_call", "tool_calls", "tool_use"}
 
-    def _freeze_value(value, item_id, *, in_pane, in_chat=False, depth=0):
+    def _freeze_value(value, item_id, *, in_pane, in_chat=False, in_chat_media=False, depth=0):
         if isinstance(value, dict):
             # Never mutate Anthropic/OpenAI tool-call argument payloads (e.g. {"type": "tool_use", "input": {"file": ...}}).
             if str(value.get("type") or "").lower() == "tool_use":
@@ -643,19 +643,19 @@ def freeze(folder):
             is_chat_msg = in_chat and depth <= 1
             is_typed_media = str(value.get("type") or "").strip().lower() in typed_media_types
             if "file" in value and "media" in value and (
-                (in_pane and depth == 0) or is_chat_msg or is_typed_media or set(value) <= media_dict_keys
+                (in_pane and depth == 0) or is_chat_msg or in_chat_media or is_typed_media or set(value) <= media_dict_keys
             ):
                 raise Invalid(f"item {item_id}: media dict cannot contain both 'file' and 'media'")
             if "media" in value and value["media"] is not None and not isinstance(value["media"], list) and (
-                (in_pane and depth == 0) or is_chat_msg or is_typed_media
+                (in_pane and depth == 0) or is_chat_msg or in_chat_media or is_typed_media
             ):
                 media_path(folder, value)
             if "file" in value and isinstance(value["file"], str) and (
-                (in_pane and depth == 0) or is_chat_msg or is_typed_media or set(value) <= media_dict_keys
+                (in_pane and depth == 0) or is_chat_msg or in_chat_media or is_typed_media or set(value) <= media_dict_keys
             ):
                 src = media_path(folder, value)
                 declared = (
-                    (in_pane and depth == 0) or is_chat_msg or is_typed_media
+                    (in_pane and depth == 0) or is_chat_msg or in_chat_media or is_typed_media
                     or (depth == 0 and set(value) <= {"file", "media"})
                 )
                 if not declared and (src is None or not src.is_file()) and (src is None or src.suffix.lower() not in MEDIA_EXTS):
@@ -665,15 +665,15 @@ def freeze(folder):
                 stored = _store(folder, src)
                 frozen_d = {**{k: v for k, v in value.items() if k != "file"}, "media": stored}
                 return {
-                    k: (v if k in skip_arg_keys or k == "media" else _freeze_value(v, item_id, in_pane=in_pane, in_chat=in_chat, depth=depth + 1))
+                    k: (v if k in skip_arg_keys or k == "media" else _freeze_value(v, item_id, in_pane=in_pane, in_chat=in_chat, in_chat_media=(in_chat and k == "media" and isinstance(v, list)), depth=depth + 1))
                     for k, v in frozen_d.items()
                 }
             return {
-                k: (v if k in skip_arg_keys else _freeze_value(v, item_id, in_pane=in_pane, in_chat=in_chat, depth=depth + 1))
+                k: (v if k in skip_arg_keys else _freeze_value(v, item_id, in_pane=in_pane, in_chat=in_chat, in_chat_media=(in_chat and k == "media" and isinstance(v, list)), depth=depth + 1))
                 for k, v in value.items()
             }
         if isinstance(value, list):
-            return [_freeze_value(v, item_id, in_pane=in_pane, in_chat=in_chat, depth=depth + 1) for v in value]
+            return [_freeze_value(v, item_id, in_pane=in_pane, in_chat=in_chat, in_chat_media=in_chat_media, depth=depth + 1) for v in value]
         return value
 
     def _collect_media(value, out):
@@ -736,7 +736,7 @@ def freeze(folder):
                 fpath = target / fname
                 if not fpath.is_file() or _sha(fpath) != expected_sha:
                     raise Invalid(f"existing frozen version {version} has corrupt or missing {fname!r}")
-            expected_rel = set(content["files"]) | {"manifest.json"}
+            expected_rel = {Path(name).as_posix() for name in content["files"]} | {"manifest.json"}
             unlisted = sorted(
                 p.relative_to(target).as_posix()
                 for p in target.rglob("*")

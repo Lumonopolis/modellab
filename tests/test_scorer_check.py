@@ -2655,6 +2655,29 @@ def test_scorer_check_pass7_convergence_regressions(tmp_path):
     _, sp_sum = scorer_check.evaluate([{"id": k, "human": sp_h[k], "scorer": sp_sc[k][0]} for k in sp_h], kind="auto", seed=1)
     assert sp_sum["passed"] is True and sp_sum["kind"] == "ordinal"
 
+    # 24. Post-336e0a1 audit regressions (Codex):
+    #     (a) Stringified "0"/"1" human labels + 2-epoch fractional reward scores in --use auto average as ordinal (40/40)
+    #     (b) Multi-tier scorer extending A>B/B>A humans with A>>B/B>>A and 1 invalid swap token mirrors both tiers (1 unexpected, 1% flip, PASS!)
+    rew_h = {f"i{i}": "1" if i % 2 else "0" for i in range(40)}
+    rew_log = {
+        "path": "rew.eval", "scorers": ["r"],
+        "rows": [{"id": f"i{i}", "epoch": ep, "error": None, "targets": [],
+                  "scores": {"r": {"value": (0.8 if ep == 1 else 0.9) if i % 2 else (0.1 if ep == 1 else 0.2),
+                                   "raw": (0.8 if ep == 1 else 0.9) if i % 2 else (0.1 if ep == 1 else 0.2),
+                                   "values": None, "answer": None, "explanation": None}}} for i in range(40) for ep in (1, 2)],
+    }
+    rew_sc, _, rew_ev = scorer_check.load_eval_scores(rew_log, use="auto", hinted_kind=None, human_labels=rew_h)
+    assert len(rew_sc) == 40 and not rew_ev and rew_sc["i1"][0] == pytest.approx(0.85)
+
+    ext_h = ["A>B" if i % 2 == 0 else "B>A" for i in range(100)]
+    ext_f = [("A>>B" if i % 2 == 0 else "B>>A") if i < 10 else h for i, h in enumerate(ext_h)]
+    ext_mir = {"A>B": "B>A", "B>A": "A>B", "A>>B": "B>>A", "B>>A": "A>>B"}
+    ext_m = [{"id": f"i{i}", "human": h, "scorer": f} for i, (h, f) in enumerate(zip(ext_h, ext_f))]
+    ext_sw = {f"i{i}": ("invalid" if i == 50 else ext_mir[f], None) for i, f in enumerate(ext_f)}
+    _, ext_sum = scorer_check.evaluate(ext_m, swap_scores=ext_sw, swap_mode="auto", seed=1)
+    assert ext_sum["passed"] is True and ext_sum["swap"]["unexpected_items"] == 1 and ext_sum["swap"]["flip_rate"] == pytest.approx(0.01)
+
+
 
 
 

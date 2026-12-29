@@ -172,7 +172,8 @@ def _walk_media(val, field, iid, folder, media_root, root, frozen, strict, pane_
     if isinstance(val, dict) and ("media" in val or "file" in val):
         # Chat messages may carry "media": null or "media": [...] (attachment list); nested tool args at depth >= 2 stay non-strict.
         if pane_show == "chat" and ("media" in val and (val["media"] is None or isinstance(val["media"], list)) and "file" not in val):
-            return {k: _walk_media(v, field, iid, folder, media_root, root, frozen, False, pane_show, cache,
+            return {k: _walk_media(v, field, iid, folder, media_root, root, frozen,
+                                   (k == "media" and isinstance(v, list) and bool(v)), pane_show, cache,
                                    mkeys, mshas, seen_media, fails, warns, unchecked, top_level=False, depth=depth + 1,
                                    in_tool_arg=in_tool_arg or (k in _TOOL_ARG_KEYS))
                     for k, v in val.items()}

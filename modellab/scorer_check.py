@@ -684,6 +684,9 @@ def load_eval_scores(log, *, scorer=None, use="auto", hinted_kind=None, human_vo
     all_raws_native_num = bool(grouped) and all(
         _finite_number(r[2]) for runs in grouped.values() for r in runs if r[2] not in (None, "")
     )
+    any_frac_native_raw = any(
+        _finite_number(r[2]) and not _integer_like(r[2]) for runs in grouped.values() for r in runs
+    )
     human_nums = [int(v) if isinstance(v, bool) else v for v in (human_vocab or ()) if isinstance(v, bool) or _finite_number(v)]
     human_is_non_numeric = bool(human_vocab) and any(
         not isinstance(v, bool) and not _finite_number(v) for v in human_vocab
@@ -691,7 +694,7 @@ def load_eval_scores(log, *, scorer=None, use="auto", hinted_kind=None, human_vo
     if human_is_non_numeric and hinted_kind != "categorical" and human_vocab:
         str_parsed_h = [_parse_num_ans(v) for v in human_vocab]
         if all(x is not None for x in str_parsed_h):
-            if hinted_kind == "ordinal" or any(not _integer_like(x) for x in str_parsed_h) or (len(set(str_parsed_h)) > 2 and all_raws_native_num):
+            if hinted_kind == "ordinal" or any(not _integer_like(x) for x in str_parsed_h) or any_frac_native_raw or (len(set(str_parsed_h)) > 2 and all_raws_native_num):
                 human_nums = str_parsed_h
                 human_is_non_numeric = False
     human_is_numeric = bool(human_vocab) and not human_is_non_numeric and bool(human_nums)
@@ -2120,6 +2123,7 @@ def _evaluate_swap(matched, swap_scores, seed, *, swap_mode="auto", max_flip_rat
     scorer_pair = scorer_pairs[0] if scorer_pairs else None
     overlap_pairs = scorer_metrics.overlapping_position_pairs(all_scorer_labels)
     overlap_pair = overlap_pairs[0] if overlap_pairs else None
+    overlap_extends_human = bool(human_pairs) and len(overlap_pairs) > len(human_pairs) and set(human_pairs) <= set(overlap_pairs)
 
     unexpected_tokens = []
     human_allowed = set(all_human_labels)
@@ -2132,7 +2136,7 @@ def _evaluate_swap(matched, swap_scores, seed, *, swap_mode="auto", max_flip_rat
         else:
             mirror_pairs = (
                 scorer_pairs
-                or human_pairs
+                or (overlap_pairs if overlap_extends_human else human_pairs)
                 or overlap_pairs
                 or scorer_metrics.detect_position_pairs(all_scorer_labels, allow_zero_one=True)
                 or human_zo_pairs
@@ -2162,6 +2166,10 @@ def _evaluate_swap(matched, swap_scores, seed, *, swap_mode="auto", max_flip_rat
             resolved_mode, pair = "canonical", None
         elif scorer_pairs:
             resolved_mode, mirror_pairs, pair = "position", scorer_pairs, scorer_pairs[0]
+        elif overlap_extends_human:
+            resolved_mode, mirror_pairs, pair = "position", overlap_pairs, overlap_pairs[0]
+            allowed = {t for p in mirror_pairs for t in p} | scorer_metrics.TIE_LABELS | human_allowed
+            unexpected_tokens = sorted({tok for tok in all_scorer_labels if tok not in allowed})
         elif human_pairs:
             resolved_mode, mirror_pairs, pair = "position", human_pairs, human_pairs[0]
             allowed = {t for p in mirror_pairs for t in p} | scorer_metrics.TIE_LABELS | human_allowed
