@@ -1014,6 +1014,53 @@ def test_gold_audit_pass7_convergence_regressions(tmp_path):
     assert not (plug_dir / "versions" / ver_pl / "__pycache__").exists()
     assert gold_audit.audit(plug_dir / "versions" / ver_pl)["passed"] is True
 
+    # 12. Post-c3dc4b8 gold/gold_audit regressions (Codex + Claude):
+    #     (a) Gemini functionCall.args.file in chat does NOT false-fail missing_media;
+    #     (b) gold.check rejects plain-string image pane ref and conflicting {"file": ..., "media": ...};
+    #     (c) gold.freeze rejects corrupt media/ or corrupt existing versions/<v>/ manifest/files!
+    gem_dir = tmp_path / "gem-fc"
+    gem_dir.mkdir()
+    (gem_dir / "task.toml").write_text('[[pane]]\nfield = "chat"\nshow = "chat"\n')
+    (gem_dir / "items.jsonl").write_text(
+        '{"id": "g0", "chat": [{"role": "assistant", "parts": [{"functionCall": {"name": "read", "args": {"file": "src/main.py"}}}]}]}\n'
+    )
+    assert gold_audit.audit(gem_dir)["passed"] is True
+
+    bad_img = tmp_path / "bad-img"
+    bad_img.mkdir()
+    (bad_img / "a.png").write_bytes(b"\x89PNG" + b"0" * 16)
+    (bad_img / "task.toml").write_text('[[pane]]\nfield = "img"\nshow = "image"\n')
+    (bad_img / "items.jsonl").write_text('{"id": "b0", "img": "a.png"}\n')
+    assert any("image pane" in p for p in gold.check(bad_img))
+
+    both_ref = tmp_path / "both-ref"
+    both_ref.mkdir()
+    (both_ref / "a.png").write_bytes(b"\x89PNG" + b"0" * 16)
+    (both_ref / "task.toml").write_text('[[pane]]\nfield = "img"\nshow = "image"\n')
+    (both_ref / "items.jsonl").write_text(
+        json.dumps({"id": "b1", "img": {"file": "a.png", "media": ("0" * 64) + ".png"}}) + "\n"
+    )
+    assert any("both 'file' and 'media'" in p for p in gold.check(both_ref))
+    with pytest.raises(gold.Invalid, match="both 'file' and 'media'"):
+        gold.freeze(both_ref)
+
+    corrupt_fz = tmp_path / "corrupt-fz"
+    corrupt_fz.mkdir()
+    (corrupt_fz / "a.png").write_bytes(b"\x89PNG" + b"1" * 16)
+    (corrupt_fz / "task.toml").write_text('[[pane]]\nfield = "img"\nshow = "image"\n')
+    (corrupt_fz / "items.jsonl").write_text('{"id": "c0", "img": {"file": "a.png"}}\n')
+    ver_c = gold.freeze(corrupt_fz)
+    v_items = corrupt_fz / "versions" / ver_c / "items.jsonl"
+    v_items.write_text('{"id": "tampered"}\n')
+    with pytest.raises(gold.Invalid, match="corrupt or missing"):
+        gold.freeze(corrupt_fz)
+    v_items.write_bytes((corrupt_fz / "items.jsonl").read_bytes())
+    m_name = next((corrupt_fz / "media").iterdir())
+    m_name.write_bytes(b"corrupted")
+    with pytest.raises(gold.Invalid, match="corrupt or missing media"):
+        gold.freeze(corrupt_fz)
+
+
 
 
 

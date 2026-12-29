@@ -18,18 +18,18 @@ POSITION_PAIRS = (
     ("a>>b", "b>>a"),
     ("a > b", "b > a"),
     ("a >> b", "b >> a"),
-    ("a<b", "b<a"),
-    ("a<<b", "b<<a"),
-    ("a < b", "b < a"),
-    ("a << b", "b << a"),
+    ("b<a", "a<b"),
+    ("b<<a", "a<<b"),
+    ("b < a", "a < b"),
+    ("b << a", "a << b"),
 )
 MULTI_TIER_FAMILIES = (
     (("a>b", "b>a"), ("a>>b", "b>>a")),
     (("a > b", "b > a"), ("a >> b", "b >> a")),
-    (("a<b", "b<a"), ("a<<b", "b<<a")),
-    (("a < b", "b < a"), ("a << b", "b << a")),
+    (("b<a", "a<b"), ("b<<a", "a<<b")),
+    (("b < a", "a < b"), ("b << a", "a << b")),
 )
-TIE_LABELS = frozenset({"tie", "draw", "equal", "neither", "both", "a=b", "a = b"})
+TIE_LABELS = frozenset({"tie", "draw", "equal", "neither", "both", "a=b", "a = b", "tie (bothbad)", "tie (both bad)"})
 
 
 def _check_equal_lengths(xs, ys, name):
@@ -465,11 +465,13 @@ def detect_position_pair(labels, *, allow_zero_one=False):
 
 
 def overlapping_position_pair(labels):
-    """Return a canonical position pair if BOTH pair tokens appear alongside extra tokens (avoids 0/1 -> 1/2 trap)."""
+    """Return a canonical position pair if BOTH pair tokens appear alongside extra tokens (avoids 0/1/2 -> 1/2 trap)."""
     non_ties = {label for label in labels if label not in TIE_LABELS}
     if not non_ties:
         return None
     for pair in POSITION_PAIRS:
+        if pair == ("1", "2") and "0" in non_ties:
+            continue
         if set(pair) <= non_ties and not (non_ties <= set(pair)):
             return pair
     by_prefix = collections.defaultdict(set)

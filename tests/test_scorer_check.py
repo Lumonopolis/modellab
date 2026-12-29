@@ -2369,6 +2369,89 @@ def test_scorer_check_pass7_convergence_regressions(tmp_path):
     _, om_sum = scorer_check.evaluate(one_min_m, slices_spec=["g"], items_by_id=one_min_it, seed=1)
     assert om_sum["passed"] is True and om_sum["slices"]["g"]["skew1"]["status"] == "underpowered"
 
+    # 18. Post-c3dc4b8 audit regressions (all Codex + Claude findings):
+    #     (a) multi-epoch native numeric scores vs CSV string ratings "1".."5" average as ordinal
+    #     (b) custom "rubric" scorer with C/I grades + constant target "yes" aborts in --use auto
+    #     (c) model_graded_qa with constant "C" and ordinal answers "0"/"0.5"/"1" aborts in --use auto
+    #     (d) model_graded_fact with neutral 0/1 or yes/no human labels + target-dependent C/I aborts in --use auto
+    #     (e) {"c","i","p","n"} grade map maps 1/0/0.5 numeric scores cleanly when human labels are C/I/P
+    #     (f) less-than preference pairs (A<B vs B<A) report second-position preference in right direction
+    #     (g) A/B/C/D 4-choice quiz stays canonical (never swaps A<->B), and 0/1/2 aborts under --swap-mode auto
+    #     (h) "tie (bothbad)" is recognized as a tie token (not a position win)
+    csv_ord_h = {f"i{i}": str((i % 5) + 1) for i in range(25)}
+    csv_ord_log = {
+        "path": "csv_ord.eval", "scorers": ["rubric"],
+        "rows": [
+            {"id": f"i{i}", "epoch": ep, "error": None, "targets": [f"ref {i}"],
+             "scores": {"rubric": {"value": float((i % 5) + (0.5 if ep == 1 else 1.5)),
+                                   "raw": (i % 5) + (0.5 if ep == 1 else 1.5), "values": None, "answer": None, "explanation": None}}}
+            for i in range(25) for ep in (1, 2)
+        ],
+    }
+    co_sc, _, _ = scorer_check.load_eval_scores(csv_ord_log, use="auto", hinted_kind=None, human_labels=csv_ord_h)
+    assert co_sc["i0"][0] == pytest.approx(1.0) and co_sc["i4"][0] == pytest.approx(5.0)
+
+    cust_amb_h = {f"i{i}": "yes" if i % 2 == 0 else "no" for i in range(20)}
+    cust_amb_log = {
+        "path": "ca.eval", "scorers": ["rubric"],
+        "rows": [{"id": f"i{i}", "epoch": 1, "error": None, "targets": ["yes"],
+                  "scores": {"rubric": {"value": 1.0 if i % 2 == 0 else 0.0, "raw": "C" if i % 2 == 0 else "I",
+                                        "values": None, "answer": "no" if i % 2 == 0 else "yes", "explanation": None}}} for i in range(20)],
+    }
+    with pytest.raises(SystemExit, match="Ambiguous .eval log"):
+        scorer_check.load_eval_scores(cust_amb_log, use="auto", hinted_kind="categorical", human_labels=cust_amb_h)
+
+    mg_ord_h = {f"i{i}": (0.0, 0.5, 1.0)[i % 3] for i in range(24)}
+    mg_ord_log = {
+        "path": "mgo.eval", "scorers": ["model_graded_qa"],
+        "rows": [{"id": f"i{i}", "epoch": 1, "error": None, "targets": ["ref"],
+                  "scores": {"model_graded_qa": {"value": 1.0, "raw": "C", "values": None,
+                                                 "answer": str((0.0, 0.5, 1.0)[i % 3]), "explanation": None}}} for i in range(24)],
+    }
+    with pytest.raises(SystemExit, match="Ambiguous .eval log"):
+        scorer_check.load_eval_scores(mg_ord_log, use="auto", hinted_kind=None, human_labels=mg_ord_h)
+
+    mgf_bin_h = {f"i{i}": "yes" if i % 2 == 0 else "no" for i in range(20)}
+    mgf_bin_log = {
+        "path": "mgfb.eval", "scorers": ["model_graded_fact"],
+        "rows": [{"id": f"i{i}", "epoch": 1, "error": None, "targets": ["Paris" if i % 2 == 0 else "London"],
+                  "scores": {"model_graded_fact": {"value": 1.0 if i % 2 == 0 else 0.0, "raw": "C" if i % 2 == 0 else "I",
+                                                   "values": None, "answer": "It is Paris.", "explanation": None}}} for i in range(20)],
+    }
+    with pytest.raises(SystemExit, match="Ambiguous .eval log"):
+        scorer_check.load_eval_scores(mgf_bin_log, use="auto", hinted_kind="categorical", human_labels=mgf_bin_h)
+
+    cip_h = {f"i{i}": ("C", "P", "I")[i % 3] for i in range(24)}
+    cip_log = {
+        "path": "cip.eval", "scorers": ["j"],
+        "rows": [{"id": f"i{i}", "epoch": 1, "error": None, "targets": [f"Ref {i}"],
+                  "scores": {"j": {"value": (1.0, 0.5, 0.0)[i % 3], "raw": (1.0, 0.5, 0.0)[i % 3],
+                                   "values": None, "answer": f"prose {i}", "explanation": None}}} for i in range(24)],
+    }
+    cip_sc, _, _ = scorer_check.load_eval_scores(cip_log, use="score", hinted_kind="categorical", human_labels=cip_h)
+    _, cip_sum = scorer_check.evaluate([{"id": k, "human": cip_h[k], "scorer": cip_sc[k][0]} for k in cip_h], kind="categorical", seed=1)
+    assert cip_sum["passed"] is True and cip_sum["metrics"]["agreement"] == pytest.approx(1.0)
+
+    lt_m = [{"id": f"i{i}", "human": "A<B" if i < 10 else "B<A", "scorer": "A<B"} for i in range(20)]
+    lt_sw = {f"i{i}": ("A<B", None) for i in range(20)}
+    _, lt_sum = scorer_check.evaluate(lt_m, swap_scores=lt_sw, swap_mode="auto", seed=1)
+    assert lt_sum["swap"]["position_bias"] < 0 and lt_sum["swap"]["second_position_rate"] == pytest.approx(1.0) and lt_sum["swap"]["flip_rate"] == pytest.approx(1.0)
+
+    abcd_h = ["A", "B", "C", "D"] * 10
+    abcd_m = [{"id": f"i{i}", "human": c, "scorer": c} for i, c in enumerate(abcd_h)]
+    abcd_sw = {f"i{i}": (c, None) for i, c in enumerate(abcd_h)}
+    _, abcd_sum = scorer_check.evaluate(abcd_m, swap_scores=abcd_sw, swap_mode="auto", seed=1)
+    assert abcd_sum["passed"] is True and abcd_sum["swap"]["mode"] == "canonical" and abcd_sum["swap"]["flip_rate"] == 0.0
+
+    z12_h = ["0", "1", "2"] * 10
+    z12_m = [{"id": f"i{i}", "human": c, "scorer": c} for i, c in enumerate(z12_h)]
+    z12_sw = {f"i{i}": (c, None) for i, c in enumerate(z12_h)}
+    with pytest.raises(SystemExit, match="Ambiguous --swap labels"):
+        scorer_check.evaluate(z12_m, kind="categorical", swap_scores=z12_sw, swap_mode="auto", seed=1)
+
+    assert "tie (bothbad)" in scorer_check.scorer_metrics.TIE_LABELS
+
+
 
 
 

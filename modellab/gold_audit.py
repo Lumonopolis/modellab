@@ -158,7 +158,7 @@ def _inspect_media(path, cache, expected_sha=None):
     return key, digest, err_kind, err_detail
 
 
-_TOOL_ARG_KEYS = frozenset({"tool_calls", "function_call", "tool_use", "arguments"})
+_TOOL_ARG_KEYS = frozenset({"tool_calls", "function_call", "functionCall", "tool_use", "arguments", "args"})
 _SET_META_FILES = frozenset({"task.toml", "items.jsonl", "labels.jsonl", "manifest.json"})
 _MEDIA_DICT_KEYS = frozenset({"file", "media", "alt", "caption", "label", "title", "type", "mime", "mime_type", "role", "width", "height", "detail", "filename"})
 _TYPED_MEDIA_TYPES = frozenset({"image", "audio", "video", "media", "file", "document"})

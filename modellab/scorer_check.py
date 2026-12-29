@@ -671,6 +671,9 @@ def load_eval_scores(log, *, scorer=None, use="auto", hinted_kind=None, human_vo
     if human_labels is not None and human_vocab is None:
         human_vocab = set(human_labels.values())
 
+    all_raws_native_num = bool(grouped) and all(
+        _finite_number(r[2]) for runs in grouped.values() for r in runs if r[2] not in (None, "")
+    )
     human_nums = [int(v) if isinstance(v, bool) else v for v in (human_vocab or ()) if isinstance(v, bool) or _finite_number(v)]
     human_is_non_numeric = bool(human_vocab) and any(
         not isinstance(v, bool) and not _finite_number(v) for v in human_vocab
@@ -678,7 +681,7 @@ def load_eval_scores(log, *, scorer=None, use="auto", hinted_kind=None, human_vo
     if human_is_non_numeric and hinted_kind != "categorical" and human_vocab:
         str_parsed_h = [_parse_num_ans(v) for v in human_vocab]
         if all(x is not None for x in str_parsed_h):
-            if hinted_kind == "ordinal" or any(not _integer_like(x) for x in str_parsed_h):
+            if hinted_kind == "ordinal" or any(not _integer_like(x) for x in str_parsed_h) or (len(set(str_parsed_h)) > 2 and all_raws_native_num):
                 human_nums = str_parsed_h
                 human_is_non_numeric = False
     human_is_numeric = bool(human_vocab) and not human_is_non_numeric and bool(human_nums)
@@ -773,6 +776,9 @@ def load_eval_scores(log, *, scorer=None, use="auto", hinted_kind=None, human_vo
     )
 
     def _ci_grade_map(hv):
+        if hv <= {"c", "i", "p", "n"}:
+            return {"1": "c", "true": "c", "correct": "c", "0": "i", "false": "i", "incorrect": "i",
+                    "0.5": "p", "partial": "p", "noanswer": "n"}
         if hv <= {"correct", "incorrect", "partial", "noanswer"}:
             return {"c": "correct", "i": "incorrect", "p": "partial", "n": "noanswer",
                     "true": "correct", "false": "incorrect", "1": "correct", "0": "incorrect", "0.5": "partial"}
@@ -800,6 +806,21 @@ def load_eval_scores(log, *, scorer=None, use="auto", hinted_kind=None, human_vo
     )
     is_model_graded = bool(re.fullmatch(r"model_graded_(?:qa|fact)\d*", name.strip().lower()))
     is_grade_or_bin = is_letter_grade_only or is_bin_score_only
+    human_is_neutral_bin = bool(norm_hv) and (
+        norm_hv <= {"0", "1"} or norm_hv <= {"yes", "no"} or norm_hv <= {"y", "n"} or norm_hv <= {"true", "false"}
+    )
+    parsed_ans_all = [_parse_num_ans(r[3]) for runs in grouped.values() for r in runs if r[3] not in (None, "")]
+    parsed_ok_all = sum(1 for v in parsed_ans_all if v is not None)
+    ans_in_human_range_early = (
+        bool(human_nums) and parsed_ok_all > 0
+        and sum(1 for v in parsed_ans_all if v is not None and min(human_nums) <= v <= max(human_nums)) >= 0.50 * parsed_ok_all
+    )
+    if use == "auto" and eff_ordinal and is_model_graded and is_grade_or_bin and parsed_ans_all and parsed_ok_all >= 0.50 * len(parsed_ans_all) and (not human_nums or ans_in_human_range_early):
+        raise SystemExit(
+            f"Ambiguous .eval log for {chosen!r} under --use auto: {name!r} stores the model completion in answer "
+            "and the grader verdict in score, and both parse as numeric values in the human rating range; "
+            "pass --use score (to validate the grader) or --use answer (to validate the model completion)"
+        )
 
     grade_map = {}
     prefer_grade = False
@@ -821,6 +842,28 @@ def load_eval_scores(log, *, scorer=None, use="auto", hinted_kind=None, human_vo
                     "and the grader verdict in score, and both match the human label vocabulary; "
                     "pass --use score (to validate the grader) or --use answer (to validate the model completion)"
                 )
+            # Semantic ambiguity check independent of scorer name: if C/I grades AND parsed answers both match human labels,
+            # reject when C/I grades contradict target-matching (e.g. custom rubric with constant target or C on answer != target).
+            if not is_model_graded and is_letter_grade_only and ans_match_rate >= 0.50 and ci_map and all_targets:
+                grade_contradicts_target = (not target_matches_human_vocab) or (len(target_vocab) < len(norm_hv))
+                if not grade_contradicts_target:
+                    for row in log.get("rows", []):
+                        sc_r = row["scores"].get(name) if isinstance(row.get("scores"), dict) else None
+                        if not sc_r:
+                            continue
+                        rv_n = _normal_category(sc_r.get("raw")) if sc_r.get("raw") not in (None, "") else ""
+                        av_n = _normal_category(sc_r.get("answer")) if sc_r.get("answer") not in (None, "") else ""
+                        ts_r = row.get("targets") if isinstance(row.get("targets"), list) else ([row["target"]] if row.get("target") is not None else [])
+                        ts_n = {_normal_category(t) for t in ts_r if isinstance(t, (str, int, float, bool)) and str(t).strip() != ""}
+                        if rv_n == "c" and av_n and ts_n and av_n not in ts_n:
+                            grade_contradicts_target = True
+                            break
+                if grade_contradicts_target:
+                    raise SystemExit(
+                        f"Ambiguous .eval log for {chosen!r} under --use auto: both parsed answers and C/I score grades "
+                        "match the human label vocabulary while grades do not match target equality; "
+                        "pass --use score (to validate the grader) or --use answer (to validate predictions)"
+                    )
             if is_correctness_raw and human_is_explicit_grade:
                 eff_raw_match = 1.0 if ci_map else raw_match_rate
                 # Refuse when Inspect targets themselves encode the human correctness labels (e.g. target="correct"/"incorrect").
@@ -854,8 +897,13 @@ def load_eval_scores(log, *, scorer=None, use="auto", hinted_kind=None, human_vo
                             "while scores are correctness grades against non-grade human labels; "
                             "pass --use score (to validate the grader) or --use answer (to validate predictions)"
                         )
+                    model_graded_ok = (
+                        is_model_graded
+                        and not target_matches_human_vocab
+                        and not (human_is_neutral_bin and len(th_pairs) >= 4 and target_dep >= 0.25)
+                    )
                     safe_prose_grader = (
-                        (is_model_graded and not target_matches_human_vocab)
+                        model_graded_ok
                         or (len(ans_vocab) > 1 and (target_dep < 0.25 if len(th_pairs) >= 4 else not target_matches_human_vocab))
                     )
                     if safe_prose_grader:
@@ -868,7 +916,7 @@ def load_eval_scores(log, *, scorer=None, use="auto", hinted_kind=None, human_vo
                         elif ci_map:
                             prefer_grade = True
                             grade_map = ci_map
-                    if not prefer_grade and ((len(ans_vocab) > 1 and is_grade_or_bin) or (all_nums and not has_letter_grades and human_is_non_numeric)):
+                    if not prefer_grade and (((len(ans_vocab) > 1 or is_model_graded) and is_grade_or_bin) or (all_nums and not has_letter_grades and human_is_non_numeric)):
                         raise SystemExit(
                             f"Ambiguous .eval log for {chosen!r} under --use auto: scores are numeric/correctness grades "
                             "while parsed answers do not match human labels; "
@@ -899,8 +947,6 @@ def load_eval_scores(log, *, scorer=None, use="auto", hinted_kind=None, human_vo
                 "and has no parsed answer values; pass --use score to explicitly grade score values or populate answer"
             )
 
-    parsed_ans_all = [_parse_num_ans(r[3]) for runs in grouped.values() for r in runs if r[3] not in (None, "")]
-    parsed_ok_all = sum(1 for v in parsed_ans_all if v is not None)
     ans_has_non_int_floats = any(v is not None and not _integer_like(v) for v in parsed_ans_all)
     # Parse numeric answers when ordinal, OR when --use answer against numeric human labels gives continuous float probabilities (e.g. "0.1"/"0.9" vs 0/1).
     ordinal_use_answer = (use == "answer" and (eff_ordinal or (hinted_kind is None and human_is_numeric and parsed_ans_all and parsed_ok_all >= 0.50 * len(parsed_ans_all) and ans_has_non_int_floats)))
@@ -2021,16 +2067,17 @@ def _evaluate_swap(matched, swap_scores, seed, *, swap_mode="auto", max_flip_rat
             resolved_mode, mirror_pairs, pair = "position", human_pairs, human_pairs[0]
             allowed = {t for p in mirror_pairs for t in p} | scorer_metrics.TIE_LABELS | human_allowed
             unexpected_tokens = sorted({tok for tok in all_scorer_labels if tok not in allowed})
-        elif overlap_pair is not None:
+        elif overlap_pair is not None and not ({"a", "b", "c"} <= human_allowed and len(human_allowed - scorer_metrics.TIE_LABELS) >= 4):
             resolved_mode, mirror_pairs, pair = "position", [overlap_pair], overlap_pair
             allowed = {t for p in mirror_pairs for t in p} | scorer_metrics.TIE_LABELS | human_allowed
             unexpected_tokens = sorted({tok for tok in all_scorer_labels if tok not in allowed})
         else:
+            all_swap_toks = set(all_scorer_labels) | human_allowed
             zo_pair = scorer_metrics.detect_position_pair(all_scorer_labels, allow_zero_one=True) or scorer_metrics.detect_position_pair(all_human_labels, allow_zero_one=True)
-            if zo_pair is not None:
+            if zo_pair is not None or {"0", "1", "2"} <= all_swap_toks:
                 raise SystemExit(
-                    f"Ambiguous --swap labels {list(zo_pair)} under --swap-mode auto: "
-                    "pass --swap-mode position (if 0/1 are slot positions) or --swap-mode canonical (if 0/1 are content/binary labels)"
+                    f"Ambiguous --swap labels {sorted(all_swap_toks)[:6]} under --swap-mode auto: "
+                    "pass --swap-mode position (if 0/1 are slot positions) or --swap-mode canonical (if labels are content/binary classes)"
                 )
             resolved_mode, pair = "canonical", None
 

@@ -505,11 +505,15 @@ def media_path(folder, value):
     """The file a media field names, or None when the field is not media."""
     if not isinstance(value, dict):
         return None
+    if "media" in value and "file" in value:
+        raise Invalid("media dict cannot contain both 'file' and 'media'")
     if "media" in value:
-        if not MEDIA.fullmatch(str(value["media"])):
+        if not isinstance(value["media"], str) or not MEDIA.fullmatch(value["media"]):
             raise Invalid(f"media name {value['media']!r} is not <sha256>.<ext>")
         return Path(folder) / "media" / value["media"]
     if "file" in value:
+        if not isinstance(value["file"], str) or not value["file"].strip():
+            raise Invalid(f"media file path must be a non-empty string, got {value['file']!r}")
         path = Path(value["file"])
         return path if path.is_absolute() else Path(folder) / path
     return None
@@ -545,8 +549,16 @@ def check(spec, outputs=()):
             for field in [pane["field"]] + ([pane["against"]] if pane["show"] == "diff" else []):
                 if field not in item:
                     problems.append(f"item {item['id']}: no field {field!r} for its pane")
-                elif (path := media_path(folder, item[field])) is not None and not path.is_file():
-                    problems.append(f"item {item['id']}: {field} names a missing file {path}")
+                else:
+                    try:
+                        path = media_path(folder, item[field])
+                    except Invalid as error:
+                        problems.append(f"item {item['id']}: {field}: {error}")
+                        continue
+                    if pane["show"] in ("image", "video", "audio") and path is None:
+                        problems.append(f"item {item['id']}: {field} ({pane['show']} pane) must be a {{file}} or {{media}} reference")
+                    elif path is not None and not path.is_file():
+                        problems.append(f"item {item['id']}: {field} names a missing file {path}")
     by_id = {item["id"]: item for item in items}
     for number, record in enumerate(records, 1):
         if not _record_shape(record):
@@ -604,6 +616,10 @@ def freeze(folder):
                 return value
             is_chat_msg = in_chat and depth <= 1
             is_typed_media = str(value.get("type") or "").strip().lower() in typed_media_types
+            if "file" in value and "media" in value and (
+                (in_pane and depth == 0) or is_chat_msg or is_typed_media or set(value) <= media_dict_keys
+            ):
+                raise Invalid(f"item {item_id}: media dict cannot contain both 'file' and 'media'")
             if "file" in value and isinstance(value["file"], str) and (
                 (in_pane and depth == 0) or is_chat_msg or is_typed_media or set(value) <= media_dict_keys
             ):
@@ -650,10 +666,29 @@ def freeze(folder):
     for item in items:
         _collect_media(item, media_set)
     media = sorted(media_set)
+    for mname in media:
+        mpath = folder / "media" / mname
+        if not mpath.is_file() or _sha(mpath) != mname.split(".", 1)[0]:
+            raise Invalid(f"corrupt or missing media file {mname!r} in media/")
     content = {"format": 1, "files": {name: _sha(folder / name) for name in names + extra}, "media": media}
     version = hashlib.sha256(json.dumps(content, sort_keys=True).encode()).hexdigest()[:16]
     target = folder / "versions" / version
-    if not target.exists():
+    if target.exists():
+        # Verify the existing frozen version is still intact before returning its id.
+        mfile = target / "manifest.json"
+        if not mfile.is_file():
+            raise Invalid(f"existing frozen version {version} is missing manifest.json")
+        try:
+            existing_m = _loads_strict(mfile.read_text(encoding="utf-8"))
+        except (ValueError, OSError) as error:
+            raise Invalid(f"existing frozen version {version} has corrupt manifest.json: {error}")
+        if existing_m.get("files") != content["files"] or existing_m.get("media") != content["media"]:
+            raise Invalid(f"existing frozen version {version} manifest does not match expected content")
+        for fname, expected_sha in content["files"].items():
+            fpath = target / fname
+            if not fpath.is_file() or _sha(fpath) != expected_sha:
+                raise Invalid(f"existing frozen version {version} has corrupt or missing {fname!r}")
+    else:
         staging = folder / "versions" / f".{version}.{os.getpid()}"
         for name in names + extra:
             (staging / name).parent.mkdir(parents=True, exist_ok=True)
@@ -670,7 +705,10 @@ def _store(folder, source):
     if not MEDIA.fullmatch(name):
         raise Invalid(f"cannot generate valid media name for {source}")
     target = folder / "media" / name
-    if not target.exists():
+    if target.exists():
+        if _sha(target) != digest:
+            raise Invalid(f"existing media file {name!r} is corrupt (hash mismatch)")
+    else:
         import subprocess
         target.parent.mkdir(exist_ok=True)
         temporary = target.with_name(f".{name}.{os.getpid()}")
