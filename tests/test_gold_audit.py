@@ -750,6 +750,18 @@ def test_gold_audit_pass7_convergence_regressions(tmp_path):
     r_lbl = gold_audit.audit(p_lbl, label_field="y")
     assert len(r_lbl["label_skew"][0]["counts"]) == 2
 
+    # 2. Nested {"media": null, "image": {"file": "photo.jpg"}} still walks sibling fields to catch cross-split media leakage!
+    p_sib = tmp_path / "p-sib"
+    p_sib.mkdir()
+    (p_sib / "photo.jpg").write_bytes(b"\xff\xd8\xff\xe0" + b"x" * 32)
+    (p_sib / "task.toml").write_text('[[pane]]\nfield = "t"\nshow = "fields"\n')
+    (p_sib / "items.jsonl").write_text(
+        '{"id": "a", "split": "train", "t": {"prompt": "one", "payload": {"media": null, "image": {"file": "photo.jpg"}}}}\n'
+        '{"id": "b", "split": "test", "t": {"prompt": "two", "payload": {"media": null, "image": {"file": "photo.jpg"}}}}\n'
+    )
+    r_sib = gold_audit.audit(p_sib)
+    assert r_sib["passed"] is False and any(f["kind"] == "split_media_leakage" for f in r_sib["failures"])
+
 
 
 

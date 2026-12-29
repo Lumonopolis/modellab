@@ -225,7 +225,7 @@ def cmd_report(args):
           + (f"; {summary}" if summary else ""))
 
 
-def _load_scorer_source(host, source_path, args, hinted_kind, *, is_swap=False):
+def _load_scorer_source(host, source_path, args, hinted_kind, *, is_swap=False, human_vocab=None):
     from . import scorer_check
     if not source_path.is_file():
         raise SystemExit(f"Scorer source file not found: {source_path}")
@@ -236,7 +236,8 @@ def _load_scorer_source(host, source_path, args, hinted_kind, *, is_swap=False):
         log["path"] = str(source_path)
         scores, scorer_source, score_events = scorer_check.load_eval_scores(
             log, scorer=args.scorer, use=args.use,
-            hinted_kind=hinted_kind if args.kind == "auto" else args.kind)
+            hinted_kind=hinted_kind if args.kind == "auto" else args.kind,
+            human_vocab=human_vocab)
         epoch_totals = {}
         for row in log.get("rows", []):
             iid = str(row["id"])
@@ -308,8 +309,9 @@ def cmd_scorer_check(args):
         raise SystemExit(f"Invalid gold set {args.set}: {error}")
 
     host = cli.local_host()
+    human_vocab = set(humans.values())
     scores, probs, scorer_source, score_events, epoch_totals = _load_scorer_source(
-        host, source_path, args, hinted_kind, is_swap=False)
+        host, source_path, args, hinted_kind, is_swap=False, human_vocab=human_vocab)
     scored_or_noted = set(scores) | {event["id"] for event in score_events}
     if unknown := sorted(scored_or_noted - set(known)):
         raise SystemExit(f"{len(unknown)} items in {source_path.name} are not in {args.set}, e.g. {unknown[:5]}.")
@@ -324,7 +326,7 @@ def cmd_scorer_check(args):
         if swap_path.exists() and source_path.exists() and os.path.samefile(source_path, swap_path):
             raise SystemExit("--swap must point to a different scorer file from the primary source")
         swap_scores, _, swap_source, raw_swap_events, swap_epoch_totals = _load_scorer_source(
-            host, swap_path, args, hinted_kind, is_swap=True)
+            host, swap_path, args, hinted_kind, is_swap=True, human_vocab=human_vocab)
         swap_events = [{**event, "source": "swap"} for event in raw_swap_events]
         swap_ids = set(swap_scores) | {event["id"] for event in swap_events}
         if unknown_swap := sorted(swap_ids - set(known)):

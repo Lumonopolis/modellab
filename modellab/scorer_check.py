@@ -567,7 +567,7 @@ def _valid_numeric_raw(raw_val):
     return False
 
 
-def load_eval_scores(log, *, scorer=None, use="auto", hinted_kind=None):
+def load_eval_scores(log, *, scorer=None, use="auto", hinted_kind=None, human_vocab=None):
     """Extract ({item_id: (value, reason)}, source_desc, events) from a parsed Inspect AI log."""
     log_name = Path(log.get("path", "log")).name
     if not log["rows"]:
@@ -657,12 +657,38 @@ def load_eval_scores(log, *, scorer=None, use="auto", hinted_kind=None):
         and any(v not in (0.0, 1.0) for v in all_nums)
     )
 
+    raw_vocab = {_normal_category(r[2]) for runs in grouped.values() for r in runs if r[2] not in (None, "")}
+    ans_vocab = {_normal_category(r[3]) for runs in grouped.values() for r in runs if r[3] not in (None, "")}
+    norm_hv = {_normal_category(v) for v in human_vocab} if human_vocab is not None else None
+    grade_map = {}
+    prefer_grade = False
+    if use == "auto" and has_letter_grades and raw_vocab:
+        if norm_hv is not None:
+            if not (ans_vocab & norm_hv):
+                if raw_vocab & norm_hv:
+                    prefer_grade = True
+                elif raw_vocab <= {"c", "i", "p", "n"}:
+                    if norm_hv <= {"correct", "incorrect", "partial", "noanswer"}:
+                        prefer_grade = True
+                        grade_map = {"c": "correct", "i": "incorrect", "p": "partial", "n": "noanswer"}
+                    elif norm_hv <= {"true", "false"} and raw_vocab <= {"c", "i"}:
+                        prefer_grade = True
+                        grade_map = {"c": "true", "i": "false"}
+                    elif norm_hv <= {"1", "0"} and raw_vocab <= {"c", "i"}:
+                        prefer_grade = True
+                        grade_map = {"c": 1, "i": 0}
+        elif ans_vocab and all(r in _VALID_INSPECT_STR_GRADES for r in raw_vocab):
+            # Direct Python calls on stock Inspect model_graded_qa/fact carry prose replies in answer and grades in raw.
+            prose_ans = sum(1 for a in ans_vocab if " " in a or len(a) > 15)
+            if prose_ans > len(ans_vocab) / 2:
+                prefer_grade = True
+
     found = {}
     for item_id, runs in grouped.items():
         runs.sort(key=lambda r: (0 if isinstance(r[0], int) else 1, r[0]))
         explanation = next((r[4] for r in runs if r[4]), None)
         if use == "score" or (use == "auto" and hinted_kind == "ordinal"):
-            nums = []
+            num_pairs = []
             for r in runs:
                 if not _valid_numeric_raw(r[2]):
                     events.append({"id": item_id, "epoch": r[0], "status": "unscored",
@@ -670,22 +696,27 @@ def load_eval_scores(log, *, scorer=None, use="auto", hinted_kind=None):
                     continue
                 if r[1] is None:
                     raise SystemExit(f"{chosen!r} gives item {item_id} a non-numeric score {r[2]!r}")
-                nums.append(r[1])
-            if not nums:
+                num_pairs.append((r[1], r[4]))
+            if not num_pairs:
                 continue
+            nums = [v for v, _ in num_pairs]
             if hinted_kind == "categorical" and len(nums) > 1:
                 normed = collections.Counter(_normal_category(v) for v in nums)
                 top_val, top_count = normed.most_common(1)[0]
                 if top_count <= len(nums) / 2:
                     events.append({"id": item_id, "status": "scorer_tie"})
                     continue
-                found[item_id] = (top_val, explanation)
+                win_exp = next((exp for v, exp in num_pairs if _normal_category(v) == top_val and exp), explanation)
+                found[item_id] = (top_val, win_exp)
             else:
                 found[item_id] = (_exact_mean(nums), explanation)
             continue
 
         def _pick_categorical(run, *, strict_answer=False):
             _, num_val, raw_val, ans, _ = run
+            if prefer_grade and not strict_answer and raw_val not in (None, ""):
+                norm_r = _normal_category(raw_val)
+                return grade_map.get(norm_r, raw_val)
             if ans not in (None, ""):
                 return ans
             if strict_answer:
@@ -696,24 +727,25 @@ def load_eval_scores(log, *, scorer=None, use="auto", hinted_kind=None):
 
         if use == "answer" or (use == "auto" and hinted_kind == "categorical"):
             strict_ans = use == "answer"
-            vals = []
+            val_pairs = []
             for r in runs:
                 picked = _pick_categorical(r, strict_answer=strict_ans)
                 if picked is None:
                     events.append({"id": item_id, "epoch": r[0], "status": "missing_scorer"})
                 else:
-                    vals.append(picked)
-            if not vals:
+                    val_pairs.append((picked, r[4]))
+            if not val_pairs:
                 continue
-            if len(vals) == 1:
-                found[item_id] = (vals[0], explanation)
+            if len(val_pairs) == 1:
+                found[item_id] = (val_pairs[0][0], val_pairs[0][1] or explanation)
             else:
-                normed = collections.Counter(_normal_category(v) for v in vals)
+                normed = collections.Counter(_normal_category(v) for v, _ in val_pairs)
                 top_val, top_count = normed.most_common(1)[0]
-                if top_count <= len(vals) / 2:
+                if top_count <= len(val_pairs) / 2:
                     events.append({"id": item_id, "status": "scorer_tie"})
                     continue
-                found[item_id] = (top_val, explanation)
+                win_exp = next((exp for v, exp in val_pairs if _normal_category(v) == top_val and exp), explanation)
+                found[item_id] = (top_val, win_exp)
             continue
 
         if log_is_graded:
@@ -731,24 +763,25 @@ def load_eval_scores(log, *, scorer=None, use="auto", hinted_kind=None):
                 continue
             found[item_id] = (_exact_mean(nums), explanation)
         else:
-            vals = []
+            val_pairs = []
             for r in runs:
                 picked = _pick_categorical(r)
                 if picked is None:
                     events.append({"id": item_id, "epoch": r[0], "status": "missing_scorer"})
                 else:
-                    vals.append(picked)
-            if not vals:
+                    val_pairs.append((picked, r[4]))
+            if not val_pairs:
                 continue
-            if len(vals) == 1:
-                found[item_id] = (vals[0], explanation)
+            if len(val_pairs) == 1:
+                found[item_id] = (val_pairs[0][0], val_pairs[0][1] or explanation)
             else:
-                normed = collections.Counter(_normal_category(v) for v in vals)
+                normed = collections.Counter(_normal_category(v) for v, _ in val_pairs)
                 top_val, top_count = normed.most_common(1)[0]
-                if top_count <= len(vals) / 2:
+                if top_count <= len(val_pairs) / 2:
                     events.append({"id": item_id, "status": "scorer_tie"})
                     continue
-                found[item_id] = (top_val, explanation)
+                win_exp = next((exp for v, exp in val_pairs if _normal_category(v) == top_val and exp), explanation)
+                found[item_id] = (top_val, win_exp)
 
     return found, f"{log_name}:{chosen}", events
 
@@ -1281,7 +1314,18 @@ def _evaluate_ordinal(matched, seed, *, max_ece=None):
 
 
 def _slice_key_map(item_ids, items_by_id, field):
+    def _slice_tag(val):
+        if val is None:
+            return "none"
+        if isinstance(val, bool):
+            return "bool"
+        if isinstance(val, (int, float)):
+            return "num"
+        return type(val).__name__
+
     def _slice_str(val):
+        if isinstance(val, float) and math.isfinite(val) and val.is_integer():
+            return str(int(val))
         if isinstance(val, (dict, list)):
             return json.dumps(val, sort_keys=True, ensure_ascii=False)
         return str(val)
@@ -1290,8 +1334,7 @@ def _slice_key_map(item_ids, items_by_id, field):
     for iid in item_ids:
         raw_val = items_by_id.get(iid, {}).get(field)
         base = "<missing>" if raw_val is None else _slice_str(raw_val)
-        tag = "none" if raw_val is None else type(raw_val).__name__
-        raw_by_str[base].add(tag)
+        raw_by_str[base].add(_slice_tag(raw_val))
 
     has_type_collision = any(len(tags) > 1 for tags in raw_by_str.values())
     key_for_id = {}
@@ -1300,7 +1343,7 @@ def _slice_key_map(item_ids, items_by_id, field):
         if raw_val is None:
             key = "<missing>"
         elif has_type_collision:
-            key = f"{type(raw_val).__name__}:{_slice_str(raw_val)}"
+            key = f"{_slice_tag(raw_val)}:{_slice_str(raw_val)}"
         else:
             key = _slice_str(raw_val)
         key_for_id[iid] = key
@@ -1529,13 +1572,14 @@ def _evaluate_swap(matched, swap_scores, seed, *, swap_mode="auto", max_flip_rat
     overlap_pair = scorer_metrics.overlapping_position_pair(all_scorer_labels)
 
     unexpected_tokens = []
+    human_allowed = set(all_human_labels)
     if swap_mode == "position":
         pair = scorer_pair or human_pair or overlap_pair
         if pair is None:
             raise SystemExit(f"--swap-mode position expects position labels such as A/B, 1/2, left/right, or first/second "
                              f"(found: {sorted(set(all_scorer_labels))[:8]})")
         resolved_mode = "position"
-        allowed = set(pair) | scorer_metrics.TIE_LABELS
+        allowed = set(pair) | scorer_metrics.TIE_LABELS | human_allowed
         unexpected_tokens = sorted({tok for tok in all_scorer_labels if tok not in allowed})
     elif swap_mode == "canonical":
         resolved_mode, pair = "canonical", None
@@ -1544,11 +1588,11 @@ def _evaluate_swap(matched, swap_scores, seed, *, swap_mode="auto", max_flip_rat
             resolved_mode, pair = "position", scorer_pair
         elif human_pair is not None:
             resolved_mode, pair = "position", human_pair
-            allowed = set(pair) | scorer_metrics.TIE_LABELS
+            allowed = set(pair) | scorer_metrics.TIE_LABELS | human_allowed
             unexpected_tokens = sorted({tok for tok in all_scorer_labels if tok not in allowed})
         elif overlap_pair is not None:
             resolved_mode, pair = "position", overlap_pair
-            allowed = set(pair) | scorer_metrics.TIE_LABELS
+            allowed = set(pair) | scorer_metrics.TIE_LABELS | human_allowed
             unexpected_tokens = sorted({tok for tok in all_scorer_labels if tok not in allowed})
         else:
             resolved_mode, pair = "canonical", None

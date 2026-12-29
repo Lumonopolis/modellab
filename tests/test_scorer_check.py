@@ -1647,6 +1647,44 @@ def test_scorer_check_pass7_convergence_regressions(tmp_path):
     )
     assert smap["0"] == smap["1"]
 
+    # 4. Mixed int/float slice metadata (1 vs 1.0) unifies into one cohort so a failing slice is never split below MIN_SLICE_N
+    smap_num = scorer_check._slice_key_map(["0", "1"], {"0": {"site": 1}, "1": {"site": 1.0}}, "site")
+    assert smap_num["0"] == smap_num["1"] == "1"
+
+    # 5. Multi-epoch majority vote pairs the winning label with a matching epoch's explanation (never a losing epoch's explanation)
+    ep_log = {
+        "path": "ep.eval", "scorers": ["judge"],
+        "rows": [
+            {"id": "x", "epoch": 1, "error": None, "scores": {"judge": {"value": 0.0, "raw": "I", "values": None, "answer": "B", "explanation": "I choose B"}}},
+            {"id": "x", "epoch": 2, "error": None, "scores": {"judge": {"value": 1.0, "raw": "C", "values": None, "answer": "A", "explanation": "I choose A"}}},
+            {"id": "x", "epoch": 3, "error": None, "scores": {"judge": {"value": 1.0, "raw": "C", "values": None, "answer": "A", "explanation": "I choose A"}}},
+        ],
+    }
+    ep_sc, _, _ = scorer_check.load_eval_scores(ep_log, use="auto")
+    assert ep_sc["x"] == ("a", "I choose A")
+
+    # 6. Stock Inspect model_graded_qa/fact (raw="C"/"I", answer=prose completion) selects grade in --use auto
+    mg_log = {
+        "path": "mg.eval", "scorers": ["model_graded_qa"],
+        "rows": [
+            {"id": f"i{i}", "epoch": 1, "error": None,
+             "scores": {"model_graded_qa": {"value": 1.0 if i % 2 == 0 else 0.0, "raw": "C" if i % 2 == 0 else "I",
+                                            "values": None, "answer": f"The model answered question {i} with detailed reasoning.", "explanation": "ok"}}}
+            for i in range(20)
+        ],
+    }
+    mg_ci, _, _ = scorer_check.load_eval_scores(mg_log, use="auto", human_vocab={"C", "I"})
+    assert mg_ci["i0"][0] == "C" and mg_ci["i1"][0] == "I"
+    mg_corr, _, _ = scorer_check.load_eval_scores(mg_log, use="auto", human_vocab={"correct", "incorrect"})
+    assert mg_corr["i0"][0] == "correct" and mg_corr["i1"][0] == "incorrect"
+
+    # 7. --swap position mode permits valid human classes like Chatbot Arena 'tie (bothbad)' and MT-Bench 'C' without false-red
+    arena_h = (["model_a"] * 12) + (["model_b"] * 12) + (["tie (bothbad)"] * 6)
+    arena_m = [{"id": f"a{i}", "human": h, "scorer": h} for i, h in enumerate(arena_h)]
+    arena_sw = {f"a{i}": ("model_b" if h == "model_a" else ("model_a" if h == "model_b" else h), None) for i, h in enumerate(arena_h)}
+    _, arena_sum = scorer_check.evaluate(arena_m, swap_scores=arena_sw, swap_mode="auto", seed=1)
+    assert arena_sum["passed"] is True and arena_sum["swap"]["flip_rate"] == 0.0
+
 
 
 
