@@ -795,6 +795,24 @@ def test_gold_audit_pass7_convergence_regressions(tmp_path):
     r_nkf = gold_audit.audit(null_kf, key_fields=["source_doc"])
     assert r_nkf["passed"] is True and any("null/blank key values" in u for u in r_nkf["unchecked"])
 
+    # 5. --against propagates other set's unchecked notes (e.g. blank keys) and skips []/{}/"" in schema-mismatch fallback!
+    ag_a, ag_b = tmp_path / "ag-a", tmp_path / "ag-b"
+    for d, iid, doc in ((ag_a, "tr0", "abc"), (ag_b, "te0", None)):
+        d.mkdir()
+        (d / "task.toml").write_text('[[pane]]\nfield = "text"\nshow = "text"\n')
+        (d / "items.jsonl").write_text(json.dumps({"id": iid, "text": "same question", "doc_id": doc}) + "\n")
+    r_agu = gold_audit.audit(ag_a, against=[ag_b], key_fields=["doc_id"])
+    assert any("null/blank key values" in u for u in r_agu["unchecked"])
+
+    alp_a, alp_b = tmp_path / "alp-a", tmp_path / "alp-b"
+    alp_a.mkdir(); alp_b.mkdir()
+    (alp_a / "task.toml").write_text('[[pane]]\nfield = "instruction"\nshow = "text"\n[[pane]]\nfield = "input"\nshow = "text"\n')
+    (alp_b / "task.toml").write_text('[[pane]]\nfield = "question"\nshow = "text"\n[[pane]]\nfield = "input"\nshow = "text"\n')
+    (alp_a / "items.jsonl").write_text('{"id": "a0", "instruction": "Do X", "input": "", "images": []}\n')
+    (alp_b / "items.jsonl").write_text('{"id": "b0", "question": "Do Y", "input": "", "images": []}\n')
+    assert gold_audit.audit(alp_a, against=[alp_b])["passed"] is True
+    assert gold_audit.audit(alp_a, against=[alp_b], key_fields=["images"])["passed"] is True
+
 
 
 

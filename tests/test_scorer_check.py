@@ -1737,6 +1737,45 @@ def test_scorer_check_pass7_convergence_regressions(tmp_path):
     _, sw_b_sum = scorer_check.evaluate(sw_bool, kind="categorical", swap_scores=sw_bool_map, swap_mode="canonical", seed=1)
     assert sw_b_sum["passed"] is True and sw_b_sum["swap"]["forward_agreement"] == pytest.approx(1.0)
 
+    # 9. Post-c9119b0 regressions: constant judge on ordinal match() NEVER passes; model_graded_qa with correct/incorrect & MCQ targets passes;
+    #    missing parsed answer on answer-carrying log NEVER falls back to correctness score 0; --allow-subset gates attempted subgroup coverage;
+    #    boolean human labels paired with continuous scores (0.05..0.95) pass cleanly!
+    ord_const_log = {
+        "path": "ord_const.eval", "scorers": ["match"],
+        "rows": [{"id": f"i{i}", "epoch": 1, "error": None, "targets": [str((i % 5) + 1)],
+                  "scores": {"match": {"value": 1.0 if (i % 5) + 1 == 5 else 0.0, "raw": "C" if (i % 5) + 1 == 5 else "I",
+                                       "values": None, "answer": "5", "explanation": None}}} for i in range(50)],
+    }
+    oc_sc, _, _ = scorer_check.load_eval_scores(ord_const_log, use="auto", hinted_kind="ordinal", human_vocab={1, 2, 3, 4, 5})
+    _, oc_sum = scorer_check.evaluate([{"id": f"i{i}", "human": (i % 5) + 1, "scorer": oc_sc[f"i{i}"][0]} for i in range(50)], kind="ordinal", seed=1)
+    assert oc_sum["passed"] is False
+
+    mcq_mg = {
+        "path": "mcq.eval", "scorers": ["model_graded_qa"],
+        "rows": [{"id": f"i{i}", "epoch": 1, "error": None, "targets": ["ABCD"[i % 4]],
+                  "scores": {"model_graded_qa": {"value": 1.0 if i % 2 == 0 else 0.0, "raw": "C" if i % 2 == 0 else "I",
+                                                 "values": None, "answer": f"Detailed reply {i}", "explanation": None}}} for i in range(40)],
+    }
+    assert scorer_check.load_eval_scores(mcq_mg, use="auto", human_vocab={"C", "I"})[0]["i0"][0] == "C"
+    assert scorer_check.load_eval_scores(mcq_mg, use="auto", human_vocab={"correct", "incorrect"})[0]["i0"][0] == "correct"
+
+    null_ans_log = {
+        "path": "na.eval", "scorers": ["s"],
+        "rows": [{"id": f"i{i}", "epoch": 1, "error": None, "scores": {"s": {"value": float(i % 2), "raw": i % 2, "values": None, "answer": "1" if i % 2 else None, "explanation": None}}} for i in range(40)],
+    }
+    na_sc, _, na_ev = scorer_check.load_eval_scores(null_ans_log, use="auto", hinted_kind="categorical")
+    assert len(na_sc) == 20 and len(na_ev) == 20
+
+    sub_h = {str(i): i % 2 for i in range(200)}
+    sub_it = {k: {"lang": "ja" if int(k) >= 160 else "en"} for k in sub_h}
+    sub_m = [{"id": k, "human": v, "scorer": v, "reason": None} for k, v in sub_h.items() if int(k) < 180]
+    _, sub_sum = scorer_check.evaluate(sub_m, kind="categorical", attempted_count=200, allow_subset=True, total_human_count=200, all_human_labels=sub_h, items_by_id=sub_it, slices_spec=["lang"], seed=1)
+    assert sub_sum["passed"] is False and sub_sum["slices"]["lang"]["ja"]["passed"] is False
+
+    bool_cont = _matched([(True, 0.55 + (i % 8) * 0.05) for i in range(30)] + [(False, 0.05 + (i % 8) * 0.05) for i in range(30)])
+    _, bc_sum = scorer_check.evaluate(bool_cont, seed=1)
+    assert bc_sum["passed"] is True and bc_sum["kind"] == "ordinal"
+
 
 
 

@@ -355,7 +355,8 @@ def cmd_scorer_check(args):
     invalid_human_count = sum(1 for ev in human_events if ev["status"] == "invalid_human")
     human_tie_count = sum(1 for ev in human_events if ev["status"] == "human_tie")
     missing_human_count = sum(1 for ev in human_events if ev["status"] == "missing_human")
-    attempted_count = (len(matched) + len(failed_human_ids)) if args.allow_subset else len(humans)
+    attempted_ids = ({m["id"] for m in matched} | failed_human_ids) if args.allow_subset else set(humans)
+    attempted_count = len(attempted_ids)
     if not matched and (invalid_human_count > 0 or human_tie_count > 0):
         raise SystemExit(
             f"No usable matched items (invalid human labels: {invalid_human_count}, human ties: {human_tie_count})"
@@ -381,7 +382,7 @@ def cmd_scorer_check(args):
         min_class_recall=args.min_class_recall, max_ece=args.max_ece,
         slices_spec=args.slice_by, items_by_id=known,
         swap_scores=swap_scores, swap_mode=args.swap_mode, max_flip_rate=args.max_flip_rate,
-        attempted_count=attempted_count, allow_subset=args.allow_subset,
+        attempted_count=attempted_count, attempted_ids=attempted_ids, allow_subset=args.allow_subset,
         total_human_count=len(humans), prob_requested=args.prob_field is not None,
         epoch_coverage=epoch_coverage, swap_epoch_coverage=swap_epoch_coverage,
         all_human_ids=set(humans), all_human_labels=humans, invalid_human_count=invalid_human_count,

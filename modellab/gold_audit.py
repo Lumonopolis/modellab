@@ -349,6 +349,10 @@ def _verify_manifest(files, media_root, cache, fails):
     return set(media_list)
 
 
+def _is_blank_val(v):
+    return v is None or (isinstance(v, str) and not v.strip()) or v == [] or v == {}
+
+
 def _load_set(spec, cache, *, split_field=None, key_fields=None, allow_auto_split=True):
     fails, warns, unchecked = [], [], []
     try:
@@ -406,7 +410,7 @@ def _load_set(spec, cache, *, split_field=None, key_fields=None, allow_auto_spli
                                       mkeys, mshas, seen_media, fails, warns, unchecked)
         payload = {k: norm[k] for k in hash_fields if k in norm and k not in ignore} if hash_fields else {k: v for k, v in norm.items() if k not in ignore}
         sval = item.get(active_split) if active_split else None
-        if key_fields and (not payload or all(v is None or (isinstance(v, str) and not v.strip()) for v in payload.values())):
+        if key_fields and (not payload or all(_is_blank_val(v) for v in payload.values())):
             content_hash = None
             empty_key_n += 1
         else:
@@ -678,6 +682,8 @@ def audit(spec, *, against=(), split_field=None, label_field=None, key_fields=()
             fails.append(_issue("invalid_against_set", f"--against {oname}: {detail}", set=oname))
             if not other["records"]:
                 continue
+        for ou in other["unchecked"]:
+            unchecked.append(f"against({oname}): {ou}")
         if norm_keys and (omiss := [k for k in norm_keys if any(k not in r["item"] for r in other["records"])]):
             fails.append(_issue("missing_key_fields", f"--against {oname}: some items missing --key-fields {', '.join(omiss)}", set=oname, fields=omiss))
         if shared := sorted(primary_ids & {r["id"] for r in other["records"]}):
@@ -695,24 +701,27 @@ def audit(spec, *, against=(), split_field=None, label_field=None, key_fields=()
         single_map = collections.defaultdict(list)
         if single_renamed:
             for r in records:
-                if p_hfields[0] in r["norm"]:
+                if p_hfields[0] in r["norm"] and not _is_blank_val(r["norm"][p_hfields[0]]):
                     single_map[_hash_json([r["norm"][p_hfields[0]]])].append(r["id"])
         common_map = collections.defaultdict(list)
         if common_fields:
             for r in records:
-                if (ch := _hash_json({k: r["norm"][k] for k in common_fields if k in r["norm"]})):
-                    common_map[ch].append(r["id"])
+                sub_p = {k: r["norm"][k] for k in common_fields if k in r["norm"]}
+                if sub_p and not all(_is_blank_val(v) for v in sub_p.values()):
+                    if (ch := _hash_json(sub_p)):
+                        common_map[ch].append(r["id"])
         cross, rep_media = set(), set()
         for rec in other["records"]:
             h, pids, label = None, [], "content hash"
             if (norm_keys or same_schema) and rec["content_hash"] and rec["content_hash"] in by_content:
                 h, pids = rec["content_hash"], [r["id"] for r in by_content[rec["content_hash"]]]
-            elif single_renamed and o_hfields[0] in rec["norm"]:
+            elif single_renamed and o_hfields[0] in rec["norm"] and not _is_blank_val(rec["norm"][o_hfields[0]]):
                 vh = _hash_json([rec["norm"][o_hfields[0]]])
                 if vh in single_map:
                     h, pids, label = vh, single_map[vh], "pane content"
             elif common_fields:
-                ch = _hash_json({k: rec["norm"][k] for k in common_fields if k in rec["norm"]})
+                sub_o = {k: rec["norm"][k] for k in common_fields if k in rec["norm"]}
+                ch = _hash_json(sub_o) if (sub_o and not all(_is_blank_val(v) for v in sub_o.values())) else None
                 if ch and ch in common_map:
                     h, pids, label = ch, common_map[ch], f"shared fields {common_fields}"
             if h and h not in cross:
