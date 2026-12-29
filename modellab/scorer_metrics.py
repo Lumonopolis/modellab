@@ -18,6 +18,10 @@ POSITION_PAIRS = (
     ("a>>b", "b>>a"),
     ("a > b", "b > a"),
     ("a >> b", "b >> a"),
+    ("a>b", "a<b"),
+    ("a>>b", "a<<b"),
+    ("a > b", "a < b"),
+    ("a >> b", "a << b"),
     ("b<a", "a<b"),
     ("b<<a", "a<<b"),
     ("b < a", "a < b"),
@@ -26,6 +30,8 @@ POSITION_PAIRS = (
 MULTI_TIER_FAMILIES = (
     (("a>b", "b>a"), ("a>>b", "b>>a")),
     (("a > b", "b > a"), ("a >> b", "b >> a")),
+    (("a>b", "a<b"), ("a>>b", "a<<b")),
+    (("a > b", "a < b"), ("a >> b", "a << b")),
     (("b<a", "a<b"), ("b<<a", "a<<b")),
     (("b < a", "a < b"), ("b << a", "a << b")),
 )

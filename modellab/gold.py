@@ -439,7 +439,7 @@ def _marks(question, marks, display, text):
 
 def _dumps_jsonl(obj):
     return (
-        json.dumps(obj, ensure_ascii=False)
+        json.dumps(obj, ensure_ascii=False, allow_nan=False)
         .replace("\u2028", "\\u2028")
         .replace("\u2029", "\\u2029")
         .replace("\u0085", "\\u0085")
@@ -454,7 +454,9 @@ def _loads_strict(line):
                 raise ValueError(f"duplicate JSON key {k!r}")
             out[k] = v
         return out
-    return json.loads(line, object_pairs_hook=_no_dups)
+    def _no_const(const):
+        raise ValueError(f"non-standard JSON constant {const!r}")
+    return json.loads(line, object_pairs_hook=_no_dups, parse_constant=_no_const)
 
 
 def read_items(path):
@@ -561,6 +563,7 @@ def check(spec, outputs=()):
                         problems.append(f"item {item['id']}: {field} names a missing file {path}")
     by_id = {item["id"]: item for item in items}
     valid_records = []
+    seen_revs = {}
     for number, record in enumerate(records, 1):
         if not _record_shape(record):
             problems.append(f"labels line {number}: a record has item, labeller, revision (from 1), "
@@ -568,6 +571,12 @@ def check(spec, outputs=()):
         elif record.get("item") not in by_id:
             problems.append(f"labels: answer for unknown item {record.get('item')!r}")
         else:
+            rev_key = (record["item"], record["labeller"], record["revision"])
+            sig = (bool(record.get("skip")), record.get("answers"))
+            if rev_key in seen_revs and seen_revs[rev_key] != sig:
+                problems.append(f"labels line {number}: conflicting duplicate revision {rev_key}")
+                continue
+            seen_revs[rev_key] = sig
             valid_records.append(record)
     for record in latest(valid_records).values():
         if not record.get("skip"):

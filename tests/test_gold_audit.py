@@ -1097,6 +1097,30 @@ def test_gold_audit_pass7_convergence_regressions(tmp_path):
     r_lp = gold_audit.audit(list_pane)
     assert r_lp["passed"] is False and any(f["kind"] == "corrupt_media" for f in r_lp["failures"])
 
+    # 14. Post-7fa47ab gold regressions (Codex + Claude):
+    #     (a) gold.check / gold.freeze reject conflicting duplicate label revisions;
+    #     (b) gold.read_items / gold.check / gold.freeze reject NaN JSON constants!
+    dup_rev = tmp_path / "dup-rev"
+    dup_rev.mkdir()
+    (dup_rev / "task.toml").write_text('[[pane]]\nfield = "text"\nshow = "text"\n[[question]]\nid = "q"\nkind = "choice"\noptions = ["a", "b"]\n')
+    (dup_rev / "items.jsonl").write_text('{"id": "d0", "text": "hi"}\n')
+    (dup_rev / "labels.jsonl").write_text(
+        '{"item": "d0", "labeller": "u", "revision": 1, "answers": {"q": "a"}}\n'
+        '{"item": "d0", "labeller": "u", "revision": 1, "answers": {"q": "b"}}\n'
+    )
+    assert any("conflicting duplicate revision" in p for p in gold.check(dup_rev))
+    with pytest.raises(gold.Invalid, match="conflicting duplicate revision"):
+        gold.freeze(dup_rev)
+
+    nan_dir = tmp_path / "nan-item"
+    nan_dir.mkdir()
+    (nan_dir / "task.toml").write_text('[[pane]]\nfield = "text"\nshow = "text"\n')
+    (nan_dir / "items.jsonl").write_text('{"id": "n0", "text": "hi", "score": NaN}\n')
+    assert any("non-standard JSON constant" in p for p in gold.check(nan_dir))
+    with pytest.raises(gold.Invalid, match="non-standard JSON constant"):
+        gold.freeze(nan_dir)
+
+
 
 
 

@@ -2502,6 +2502,43 @@ def test_scorer_check_pass7_convergence_regressions(tmp_path):
     _, mt_sum = scorer_check.evaluate(mt_m, swap_scores=mt_sw, swap_mode="auto", seed=1)
     assert mt_sum["passed"] is True and mt_sum["swap"]["unexpected_items"] == 1
 
+    # 20. Post-7fa47ab audit regressions (all Codex + Claude findings):
+    #     (a) Mixed-direction pairwise labels A>>B/A>B/A=B/A<B/A<<B mirror properly in position mode
+    #     (b) Inspect C/I/N grades against Y/N human labels map cleanly in --use auto (100% agreement, not 25%)
+    #     (c) Quoted numeric probabilities ("0.1"/"0.9") against Boolean gold infer ordinal and pass
+    #     (d) Custom numeric 0-10 judge with numeric math answers in human range aborts as ambiguous in --use auto
+    md_lbls = ["A>>B", "A>B", "A=B", "A<B", "A<<B"] * 8
+    md_mir = {"A>>B": "A<<B", "A>B": "A<B", "A=B": "A=B", "A<B": "A>B", "A<<B": "A>>B"}
+    md_m = [{"id": f"i{i}", "human": lbl, "scorer": lbl} for i, lbl in enumerate(md_lbls)]
+    _, md_bad = scorer_check.evaluate(md_m, swap_scores={f"i{i}": (lbl, None) for i, lbl in enumerate(md_lbls)}, swap_mode="auto", seed=1)
+    assert md_bad["passed"] is False and md_bad["swap"]["mode"] == "position" and md_bad["swap"]["flip_rate"] == pytest.approx(0.8)
+    _, md_ok = scorer_check.evaluate(md_m, swap_scores={f"i{i}": (md_mir[lbl], None) for i, lbl in enumerate(md_lbls)}, swap_mode="auto", seed=1)
+    assert md_ok["passed"] is True and md_ok["swap"]["flip_rate"] == 0.0
+
+    cin_h = {str(i): "Y" if i % 4 < 2 else "N" for i in range(40)}
+    cin_log = {
+        "path": "cin.eval", "scorers": ["judge"],
+        "rows": [{"id": str(i), "epoch": 1, "error": None, "targets": [""],
+                  "scores": {"judge": {"value": float(i % 4 < 2), "raw": "CCIN"[i % 4], "values": None, "answer": None, "explanation": None}}} for i in range(40)],
+    }
+    cin_sc, _, _ = scorer_check.load_eval_scores(cin_log, use="auto", hinted_kind="categorical", human_labels=cin_h)
+    _, cin_sum = scorer_check.evaluate([{"id": k, "human": cin_h[k], "scorer": cin_sc[k][0]} for k in cin_h], kind="categorical", seed=1)
+    assert cin_sum["passed"] is True and cin_sum["metrics"]["agreement"] == pytest.approx(1.0)
+
+    qb_m = [{"id": f"i{i}", "human": bool(i % 2), "scorer": "0.9" if i % 2 else "0.1"} for i in range(40)]
+    _, qb_sum = scorer_check.evaluate(qb_m, kind="auto", seed=1)
+    assert qb_sum["passed"] is True and qb_sum["kind"] == "ordinal"
+
+    nr_h = {f"i{i}": i % 11 for i in range(44)}
+    nr_log = {
+        "path": "nr.eval", "scorers": ["judge"],
+        "rows": [{"id": f"i{i}", "epoch": 1, "error": None, "targets": [str((i + 3) % 11)],
+                  "scores": {"judge": {"value": float(i % 11), "raw": i % 11, "values": None, "answer": str((i + 3) % 11), "explanation": None}}} for i in range(44)],
+    }
+    with pytest.raises(SystemExit, match="numeric scores and answers both fit the human range"):
+        scorer_check.load_eval_scores(nr_log, use="auto", hinted_kind="ordinal", human_labels=nr_h)
+
+
 
 
 

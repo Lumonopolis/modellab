@@ -921,7 +921,10 @@ def load_eval_scores(log, *, scorer=None, use="auto", hinted_kind=None, human_vo
                         or (len(ans_vocab) > 1 and (target_dep < 0.25 if len(th_pairs) >= 4 else not target_matches_human_vocab))
                     )
                     if safe_prose_grader:
-                        if raw_match_rate >= 0.25 and raw_match_rate > ans_match_rate:
+                        if ci_map and raw_vocab <= set(ci_map) and not (raw_vocab <= norm_hv):
+                            prefer_grade = True
+                            grade_map = ci_map
+                        elif raw_match_rate >= 0.25 and raw_match_rate > ans_match_rate:
                             prefer_grade = True
                             if raw_vocab <= bool_compat and norm_hv <= bin_compat:
                                 grade_map = {"true": 1, "false": 0}
@@ -938,7 +941,10 @@ def load_eval_scores(log, *, scorer=None, use="auto", hinted_kind=None, human_vo
                         )
                 elif not targets_could_be_human:
                     # Answerless custom Inspect judge (Score.answer=None) with unrelated reference targets.
-                    if raw_match_rate >= 0.25:
+                    if ci_map and raw_vocab <= set(ci_map) and not (raw_vocab <= norm_hv):
+                        prefer_grade = True
+                        grade_map = ci_map
+                    elif raw_match_rate >= 0.25:
                         prefer_grade = True
                         if raw_vocab <= bool_compat and norm_hv <= bin_compat:
                             grade_map = {"true": 1, "false": 0}
@@ -982,6 +988,16 @@ def load_eval_scores(log, *, scorer=None, use="auto", hinted_kind=None, human_vo
             and sum(1 for t in target_nums if min(human_nums) <= t <= max(human_nums)) >= 0.50 * len(target_nums)
         )
         ord_target_is_human = target_matches_human_vocab or (target_in_human_range and (ans_in_human_range or target_dep >= 0.25)) or (target_is_bin_vocab and human_is_binary and len(th_pairs) < 4)
+        native_ratings = (
+            all_raws_native_num and bool(human_nums)
+            and any(v not in (0, 1) for v in all_nums)
+            and all(min(human_nums) <= v <= max(human_nums) for v in all_nums)
+        )
+        if native_ratings and ord_target_is_human and ans_differs_from_num and parsed_ok_all and ans_in_human_range:
+            raise SystemExit(
+                f"Ambiguous .eval log for {chosen!r} under --use auto: numeric scores and answers both fit the human range; "
+                "pass --use score or --use answer"
+            )
         if ord_target_is_human and parsed_ans_all and parsed_ok_all >= 0.50 * len(parsed_ans_all) and (not human_nums or ans_in_human_range):
             ordinal_use_answer = True
         elif has_letter_grades:
@@ -1272,6 +1288,9 @@ def evaluate(matched, *, kind="auto", hinted_kind=None, seed=1,
                 any_native_num = any(_finite_number(m["human"]) or _finite_number(m["scorer"]) for m in matched)
                 if kind == "ordinal" or hinted_kind == "ordinal" or s_has_non_int or (any_native_num and h_is_ord):
                     matched = [{**m, "human": hv, "scorer": sv} for m, hv, sv in zip(matched, h_parsed, s_parsed)]
+        elif all(isinstance(m["human"], bool) for m in matched) and all(x is not None for x in s_parsed) and any(isinstance(m["scorer"], str) for m in matched):
+            if kind == "ordinal" or any(not _integer_like(s) or s not in (0, 1) for s in s_parsed):
+                matched = [{**m, "scorer": sv} for m, sv in zip(matched, s_parsed)]
 
     resolved_kind = infer_kind([(m["human"], m["scorer"]) for m in matched], requested=kind, hinted_kind=hinted_kind)
     if resolved_kind == "ordinal":
@@ -2098,7 +2117,13 @@ def _evaluate_swap(matched, swap_scores, seed, *, swap_mode="auto", max_flip_rat
         else:
             all_swap_toks = set(all_scorer_labels) | human_allowed
             zo_pair = scorer_metrics.detect_position_pair(all_scorer_labels, allow_zero_one=True) or scorer_metrics.detect_position_pair(all_human_labels, allow_zero_one=True)
-            if zo_pair is not None or {"0", "1", "2"} <= all_swap_toks:
+            if {"0", "1", "2"} <= all_swap_toks:
+                raise SystemExit(
+                    f"Ambiguous --swap labels {sorted(all_swap_toks)[:6]} under --swap-mode auto: "
+                    "if one code represents a tie, relabel the tie as 'tie' (e.g. 1/2/tie or A/B/tie); "
+                    "otherwise pass --swap-mode canonical if 0/1/2 are content classes"
+                )
+            if zo_pair is not None:
                 raise SystemExit(
                     f"Ambiguous --swap labels {sorted(all_swap_toks)[:6]} under --swap-mode auto: "
                     "pass --swap-mode position (if 0/1 are slot positions) or --swap-mode canonical (if labels are content/binary classes)"
