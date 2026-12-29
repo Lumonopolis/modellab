@@ -66,6 +66,7 @@ def register(commands, Parser):
     forensics_p.add_argument("--set", dest="gold_set", help="optional gold set to enrich suspect item inputs")
     forensics_p.add_argument("--top", type=int, default=20, help="max suspect ground-truth items to show (default 20)")
     forensics_p.add_argument("--compare", action="store_true", help="run differential comparison (McNemar, universal failures, counterfactual flips, format penalties)")
+    forensics_p.add_argument("--html", metavar="PATH", help="write a self-contained interactive HTML forensic workbench to PATH")
     forensics_p.add_argument("--json", action="store_true", help="print the forensics report as JSON")
     forensics_p.set_defaults(handler=cmd_forensics)
 
@@ -502,12 +503,27 @@ def cmd_label(args):
 
 def cmd_forensics(args):
     import json
+    import sys
     from . import forensics
     if args.top < 1:
         raise SystemExit("--top needs at least 1")
-    result = forensics.audit(args.logs, scorer=args.scorer, gold_set=args.gold_set, top=args.top, compare=args.compare)
+    if args.html:
+        from . import forensics_html
+        result, runs, items_by_id, gold_dir, html_meta = forensics._audit_with_runs(
+            args.logs, scorer=args.scorer, gold_set=args.gold_set, top=args.top, compare=args.compare, collect_html=True
+        )
+        out_path = forensics_html.write_html(
+            args.html, result=result, runs=runs, items_by_id=items_by_id, gold_dir=gold_dir, html_meta=html_meta
+        )
+    else:
+        result = forensics.audit(args.logs, scorer=args.scorer, gold_set=args.gold_set, top=args.top, compare=args.compare)
+        out_path = None
     if args.json:
         print(json.dumps(result, ensure_ascii=True, allow_nan=False))
+        if out_path is not None:
+            print(f"Wrote forensic HTML workbench to {out_path}", file=sys.stderr)
     else:
         print(forensics.format_report(result).encode("utf-8", errors="replace").decode("utf-8"))
+        if out_path is not None:
+            print(f"\nHTML workbench: {out_path}")
     return 0 if result["passed"] else 1

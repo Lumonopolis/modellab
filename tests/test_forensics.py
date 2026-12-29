@@ -2336,5 +2336,205 @@ def test_forensics_pass6_convergence_regressions(tmp_path):
     assert forensics.audit(ep_tie_sus)["suspect_targets"] == []
 
 
+def test_forensics_html_workbench_offline_budget_xss_and_cli(tmp_path, capsys):
+    from modellab import cli, forensics_html
+    import re
+
+    # 1. Pure-stdlib zero-CDN shell overhead strictly < 40 KB
+    assert forensics_html.SHELL_OVERHEAD_BYTES < 40_000
+    assert "http://" not in forensics_html._HTML_TEMPLATE and "https://" not in forensics_html._HTML_TEMPLATE
+
+    # 2. Build realistic 2-model multimodal + <think> + XSS-probe logs with shared PNG image
+    img_dir = tmp_path / "images"
+    img_dir.mkdir()
+    img_path = img_dir / "chart_0.png"
+    try:
+        from PIL import Image
+        Image.new("RGB", (64, 48), (20, 90, 160)).save(img_path)
+    except ImportError:
+        import base64
+        img_path.write_bytes(base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="))
+
+    xss = "</script><img src=x onerror=alert(1)>"
+    def _mk(name, pass_ids):
+        rows = []
+        for i in range(10):
+            ok = i in pass_ids
+            tgt = "ABCD"[i % 4]
+            ans = tgt if ok else "ABCD"[(i + 1) % 4]
+            rows.append({
+                "id": f"item_{i:02d}", "family": "chart" if i < 5 else "text", "split": "test",
+                "input": f"Read item {i} {xss if i == 0 else ''}", "image_path": "chart_0.png" if i < 3 else None,
+                "target": tgt, "answer": ans, "score": 1.0 if ok else 0.0,
+                "reply": f"<think>step {i} {xss}</think>\nFinal answer: {ans}",
+                "finish_reason": "length" if (name == "m-b" and i == 9) else "stop",
+            })
+        p = tmp_path / f"{name}.json"
+        p.write_text(json.dumps({"model": name, "samples": rows}))
+        return p
+
+    pa = _mk("m-a", {0, 1, 2, 3, 4, 5, 6, 7})
+    pb = _mk("m-b", {0, 1, 2, 8})
+
+    # 3. Single-pass CLI with --compare --html --json keeps stdout pure JSON and writes standalone HTML
+    out_html = tmp_path / "out" / "workbench.html"
+    rc = cli.main(["forensics", str(pa), str(pb), "--compare", "--json", "--html", str(out_html)])
+    captured = capsys.readouterr()
+    assert rc in (0, 1)
+    cli_json = json.loads(captured.out)
+    assert cli_json["compare"]["mcnemar"][0]["a_only"] == 5 and cli_json["compare"]["mcnemar"][0]["b_only"] == 1
+    assert out_html.is_file()
+
+    html = out_html.read_text(encoding="utf-8")
+    # Strict XSS escaping: raw </script> inside user data must NEVER appear inside the JSON script tag
+    assert html.count("</script>") == 2
+    assert "<img src=x onerror=alert(1)>" not in html
+    m_data = re.search(r'<script type="application/json" id="forensics-data">([\s\S]*?)</script>', html)
+    assert m_data is not None
+    payload = json.loads(m_data.group(1))
+    assert len(payload["thumbs"]) == 1  # deduplicated across item_00..02
+    assert payload["mcnemar"][0]["ao"] == 5 and len(payload["mcnemar"][0]["ai"]) == 5
+    assert payload["mcnemar"][0]["bo"] == 1 and len(payload["mcnemar"][0]["bi"]) == 1
+    # <think> cleanly separated from visible completion
+    it0 = next(it for it in payload["items"] if it["id"] == "item_00")
+    assert "step 0" in it0["ms"][0]["th"] and "<think>" not in it0["ms"][0]["rp"]
+
+    # 4. Non-compare --html also works cleanly on a single log (and shows Unchecked rather than Clean on tiny single runs)
+    single_html = forensics_html.render_html([pa], compare=False)
+    assert single_html.startswith("<!doctype html>")
+    sp = json.loads(re.search(r'<script type="application/json" id="forensics-data">([\s\S]*?)</script>', single_html).group(1))
+    assert sp["has_compare"] is False and sp["mcnemar"] == [] and sp["exec"]["sus_chk"] is False
+
+    # 5. Post-62c9d77 Codex + Claude P1 regressions:
+    # (a) Path traversal ("../../secret.png"), outside absolute path, and fake-PNG text file are NEVER embedded
+    sec_dir = tmp_path / "outside"
+    sec_dir.mkdir()
+    secret_png = sec_dir / "secret.png"
+    secret_png.write_bytes(img_path.read_bytes())
+    sub_log_dir = tmp_path / "sub" / "logs"
+    sub_log_dir.mkdir(parents=True)
+    fake_png = sub_log_dir / "fake.png"
+    fake_png.write_text("not really a png")
+    trav_log = sub_log_dir / "trav.json"
+    trav_log.write_text(json.dumps({"model": "m", "samples": [
+        {"id": "1", "image_path": "../../outside/secret.png", "score": 1},
+        {"id": "2", "image_path": str(secret_png), "score": 1},
+        {"id": "3", "image_path": "fake.png", "score": 1},
+    ]}))
+    tp = json.loads(re.search(r'<script type="application/json" id="forensics-data">([\s\S]*?)</script>', forensics_html.render_html([trav_log])).group(1))
+    assert tp["thumbs"] == {}
+    # (b) Ambiguous subdirs (images/setA/0.png vs images/setB/0.png): relative ref resolves exact file
+    im_a, im_b = sub_log_dir / "images" / "setA", sub_log_dir / "images" / "setB"
+    im_a.mkdir(parents=True); im_b.mkdir(parents=True)
+    try:
+        from PIL import Image
+        Image.new("RGB", (32, 32), (200, 10, 10)).save(im_a / "0.png")
+        Image.new("RGB", (32, 32), (10, 200, 10)).save(im_b / "0.png")
+        ab_log = sub_log_dir / "ab.json"
+        ab_log.write_text(json.dumps({"model": "m", "samples": [{"id": "a", "image_path": "setA/0.png", "score": 1}, {"id": "b", "image_path": "setB/0.png", "score": 1}]}))
+        abp = json.loads(re.search(r'<script type="application/json" id="forensics-data">([\s\S]*?)</script>', forensics_html.render_html([ab_log])).group(1))
+        assert len(abp["thumbs"]) == 2 and abp["items"][0]["th"] != abp["items"][1]["th"]
+    except ImportError:
+        pass
+    # (c) Exact Python JSON key-diff catches nested dict diff, tiny float diff, unit-case diff, missing gold key, and per-model target
+    kd = forensics_html._json_key_diff({"pt": {"x": 2}, "eps": 2.2e-7, "p": "5 mW"}, {"pt": {"x": 1}, "eps": 1e-7, "p": "5 MW", "req": 1})
+    kd_map = {k: (v, st) for k, v, st in kd}
+    assert kd_map["pt"][1] == 0 and kd_map["eps"][1] == 0 and kd_map["p"][1] == 0 and kd_map["req"] == ("missing", -1)
+    # (d) >250 discordant items ALL preserved in McNemar ai/bi matching CLI ao/bo 1:1
+    big_a = {"model": "a", "samples": [{"id": f"i{i}", "target": "A", "answer": "A", "score": 1.0} for i in range(280)]}
+    big_b = {"model": "b", "samples": [{"id": f"i{i}", "target": "A", "answer": "B", "score": 0.0} for i in range(280)]}
+    big_p = json.loads(re.search(r'<script type="application/json" id="forensics-data">([\s\S]*?)</script>', forensics_html.render_html([big_a, big_b], compare=True)).group(1))
+    assert big_p["mcnemar"][0]["ao"] == 280 and len(big_p["mcnemar"][0]["ai"]) == 280
+    # (e) Zeroed timeout errors match CLI McNemar 1:1; excluded rows excluded 1:1; multi-epoch truncated item still flagged
+    zt_a = {"model": "a", "samples": [{"id": f"z{i}", "epoch": 1, "target": "A", "answer": "A", "score": 1.0} for i in range(4)]}
+    zt_b = {"model": "b", "samples": [{"id": f"z{i}", "epoch": 1, "target": "A", "error": "timeout", "scores": {"s": {"value": 0.0, "reason": "zeroed"}}} for i in range(4)]}
+    zt_p = json.loads(re.search(r'<script type="application/json" id="forensics-data">([\s\S]*?)</script>', forensics_html.render_html([zt_a, zt_b], compare=True)).group(1))
+    assert zt_p["mcnemar"][0]["ao"] == 4 and len(zt_p["mcnemar"][0]["ai"]) == 4
+    ep_tr = {"model": "m", "samples": [{"id": "t1", "epoch": 1, "target": "A", "answer": "", "score": 0.0, "finish_reason": "length"}, {"id": "t1", "epoch": 2, "target": "A", "answer": "A", "score": 1.0, "finish_reason": "stop"}]}
+    ep_p = json.loads(re.search(r'<script type="application/json" id="forensics-data">([\s\S]*?)</script>', forensics_html.render_html([ep_tr])).group(1))
+    assert "trunc" in ep_p["items"][0]["fl"]
+    # (f) Same ID across core/flip splits does NOT leak suspect/universal flags; family-scoped carryover matches CLI
+    sp_runs = [
+        {"model": m, "samples": [
+            {"id": "1", "split": "core", "target": "A", "answer": "A", "score": 1.0},
+            {"id": "1", "split": "flip", "target": "B", "answer": "C", "score": 0.0},
+        ] + [{"id": f"ok{j}", "split": "core", "target": "ABCD"[j % 4], "answer": "ABCD"[j % 4], "score": 1.0} for j in range(12)]}
+        for m in ("m1", "m2", "m3")
+    ]
+    spp = json.loads(re.search(r'<script type="application/json" id="forensics-data">([\s\S]*?)</script>', forensics_html.render_html(sp_runs, compare=True)).group(1))
+    core_it = next(it for it in spp["items"] if it["id"] == "1" and it["sp"] == "core")
+    flip_it = next(it for it in spp["items"] if it["id"] == "1" and it["sp"] == "flip")
+    assert "suspect" not in core_it["fl"] and "uf_likely_gt_bug" not in core_it["fl"]
+    assert "suspect" in flip_it["fl"] and "uf_likely_gt_bug" in flip_it["fl"]
+    fam_cf = {"model": "m", "samples": [
+        {"id": f"{f}_{s}", "family": f, "split": s, "pair_id": "pair1", "target": t, "answer": "A", "score": int(s == "core")}
+        for f in ("math", "vision") for s, t in (("core", "A"), ("flip", "B"))
+    ]}
+    fcp = json.loads(re.search(r'<script type="application/json" id="forensics-data">([\s\S]*?)</script>', forensics_html.render_html([fam_cf], compare=True)).group(1))
+    assert sum("carry" in it["fl"] for it in fcp["items"]) == 2
+
+    # 6. Post-6f74753 Codex + Claude P1 regressions:
+    # (a) Nonbinary sign_test scores render exact numeric score + ">" labels (never "✓ 1" for 2.0 or "A✓ B✗")
+    nb_a = {"model": "a", "samples": [{"id": f"r{i}", "target": "2", "answer": "2", "score": 2.0} for i in range(6)]}
+    nb_b = {"model": "b", "samples": [{"id": f"r{i}", "target": "2", "answer": "1", "score": 1.0} for i in range(6)]}
+    nb_html = forensics_html.render_html([nb_a, nb_b], compare=True)
+    nb_p = json.loads(re.search(r'<script type="application/json" id="forensics-data">([\s\S]*?)</script>', nb_html).group(1))
+    assert nb_p["mcnemar"][0]["test"] == "sign_test" and nb_p["items"][0]["ms"][0]["s"] == 2.0
+    assert nb_p["runs"][0]["bin"] is False and nb_p["runs"][1]["bin"] is False
+    assert "fmtCfD" in nb_html and " &gt; " in nb_html
+    cf_nb = {"model": "a", "samples": [{"id": f"c{i}", "split": "core", "target": "5", "score": 5.0} for i in range(6)] + [{"id": f"f{i}", "split": "flip", "pair_id": f"c{i}", "target": "3", "score": 3.0} for i in range(6)]}
+    cf_nb_p = json.loads(re.search(r'<script type="application/json" id="forensics-data">([\s\S]*?)</script>', forensics_html.render_html([cf_nb], compare=True)).group(1))
+    assert cf_nb_p["exec"]["cf_bin"] is False and cf_nb_p["exec"]["cf_d"] == pytest.approx(-2.0)
+    # (b) Symlinked auto-discovered images/ dir is NEVER trusted
+    sym_dir = tmp_path / "sym_case"
+    sym_dir.mkdir()
+    (sym_dir / "images").symlink_to(sec_dir)
+    sym_log = sym_dir / "s.json"
+    sym_log.write_text(json.dumps({"model": "m", "samples": [{"id": "1", "image_path": "secret.png", "score": 1}]}))
+    sym_p = json.loads(re.search(r'<script type="application/json" id="forensics-data">([\s\S]*?)</script>', forensics_html.render_html([sym_log])).group(1))
+    assert sym_p["thumbs"] == {}
+    # (c) Separate-folder logs reusing "1.png" stay isolated per run (even when one run's image is missing!)
+    try:
+        from PIL import Image
+        dx, dy = tmp_path / "dir_x", tmp_path / "dir_y"
+        (dx / "images").mkdir(parents=True); (dy / "images").mkdir(parents=True)
+        Image.new("RGB", (24, 24), (220, 20, 20)).save(dx / "images" / "1.png")
+        Image.new("RGB", (24, 24), (20, 20, 220)).save(dy / "images" / "1.png")
+        Image.new("RGB", (24, 24), (20, 220, 20)).save(dy / "images" / "only_y.png")
+        lx, ly = dx / "l.json", dy / "l.json"
+        lx.write_text(json.dumps({"model": "x", "samples": [{"id": "ix", "image_path": "1.png", "score": 1}, {"id": "miss_x", "image_path": "only_y.png", "score": 1}]}))
+        ly.write_text(json.dumps({"model": "y", "samples": [{"id": "iy", "image_path": "1.png", "score": 1}]}))
+        iso_p = json.loads(re.search(r'<script type="application/json" id="forensics-data">([\s\S]*?)</script>', forensics_html.render_html([lx, ly])).group(1))
+        by_id = {it["id"]: it["th"] for it in iso_p["items"]}
+        assert len(iso_p["thumbs"]) == 2 and by_id["ix"] != by_id["iy"] and by_id["miss_x"] is None
+    except ImportError:
+        pass
+    # (d) >250 flagged items (truncated/error/recoverable/carryover) are ALL preserved above max_items
+    big_tr = {"model": "m", "samples": [{"id": f"t{i}", "target": "A", "answer": "", "score": 0.0, "finish_reason": "length"} for i in range(270)]}
+    tr_p = json.loads(re.search(r'<script type="application/json" id="forensics-data">([\s\S]*?)</script>', forensics_html.render_html([big_tr])).group(1))
+    assert len(tr_p["items"]) == 270
+    # (e) Counterfactual card explicitly reports Unchecked when --compare was omitted
+    assert "Unchecked (pass --compare)" in single_html
+    # (f) Multi-scorer runs always split cards by scorer (A/A/B/B/C/C preserves UF on A&B and discordant pair on C!)
+    ms_6 = [
+        {"model": f"m{i}", "samples": [{"id": "q0", "input": "Q", "target": "gold", "scores": {sc: {"value": int(i == 5), "answer": "gold" if i == 5 else f"w{i}"}}}]}
+        for i, sc in enumerate("AABBCC")
+    ]
+    ms6_p = json.loads(re.search(r'<script type="application/json" id="forensics-data">([\s\S]*?)</script>', forensics_html.render_html(ms_6, compare=True)).group(1))
+    q0_6 = [it for it in ms6_p["items"] if it["id"] == "q0"]
+    assert len(q0_6) == 3 and [it.get("sc") for it in q0_6] == ["A", "B", "C"]
+    c_pair = next(p for p in ms6_p["mcnemar"] if p["a"] == 4 and p["b"] == 5)
+    assert c_pair["bi"] == [2] and [m["m"] for m in ms6_p["items"][2]["ms"]] == [4, 5]
+    # (g) Multi-scorer n_shown_items counts unique indexed keys (never hides truncation notice when cards > total_items)
+    ms_cap = [
+        {"model": "a", "samples": [{"id": f"k{i}", "target": "A", "scores": {"s": {"value": 1, "answer": "A"}}} for i in range(300)]},
+        {"model": "b", "samples": [{"id": f"k{i}", "target": "A", "scores": {"t": {"value": 1, "answer": "A"}}} for i in range(300)]},
+    ]
+    ms_cap_p = json.loads(re.search(r'<script type="application/json" id="forensics-data">([\s\S]*?)</script>', forensics_html.render_html(ms_cap, max_items=250)).group(1))
+    assert ms_cap_p["n_total_items"] == 300 and ms_cap_p["n_shown_items"] == 250
+
+
+
+
 
 

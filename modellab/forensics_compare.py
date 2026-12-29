@@ -392,7 +392,7 @@ def _is_carryover(core, flip, *, is_multiselect=False, has_alt_pos=False):
     return False
 
 
-def audit_format_penalties(rows):
+def audit_format_penalties(rows, *, penalty_keys_out=None):
     """Separate completed parser-dropped answers from genuine reasoning, refusal, empty, and truncation failures."""
     can_recover = F._scorer_emits_answers(rows) or (
         not any(r["score"] > 0 for r in rows if r["score"] is not None)
@@ -414,6 +414,8 @@ def audit_format_penalties(rows):
             empty_fail += 1
         elif (not F._has_ans(r) or (F._is_raw_completion_answer(r) and not str(r.get("scorer_name") or "").lower().startswith("model_graded"))) and not r.get("no_answer_field") and can_recover and (rec := _recover_answer(r, is_multiselect=F._is_multi_select_row(r, is_multiselect=is_multiselect, has_alt_pos=has_alt_pos))):
             penalties.append({"id": r["display_id"], **rec})
+            if penalty_keys_out is not None:
+                penalty_keys_out.add((r["id"] or r["display_id"], r.get("family"), r.get("split")))
             gain = Fraction(1) - Fraction(r["score"])
             if gain > 0:
                 rec_credit += gain
@@ -448,7 +450,7 @@ def _orient_pair(a, b, *, directed_flip=None):
     return a, b, False
 
 
-def audit_counterfactuals(rows, *, unchecked_out=None):
+def audit_counterfactuals(rows, *, unchecked_out=None, carryover_keys_out=None):
     """Analyze paired core -> counterfactual/convention-flip regression and unshifted carry-over."""
     all_agg = _agg_items(rows)
     conflict_rows = [r for r in all_agg if r.get("input_conflict") or r.get("target_conflict") or r.get("pair_id_conflict")]
@@ -573,6 +575,8 @@ def audit_counterfactuals(rows, *, unchecked_out=None):
                     if (not full_comp) or co or eq_flip or (stated is not None) or (flip["score"] is not None and flip["score"] >= 0.999):
                         n_shift_meas += 1
                         carry += int(co)
+                        if co and carryover_keys_out is not None:
+                            carryover_keys_out.add((flip["id"] or flip["display_id"], flip.get("family"), flip.get("split")))
             else:
                 n_inv += 1
                 if core["score"] is not None and flip["score"] is not None and core["score"] >= 0.999:
@@ -619,8 +623,13 @@ def audit_counterfactuals(rows, *, unchecked_out=None):
             "n_invariant": n_inv, "invariant_retention": inv_retention}
 
 
-def compare_runs(runs, *, suspects=None, items_by_id=None, top=20):
+def compare_runs(runs, *, suspects=None, items_by_id=None, top=20, html_meta=None):
     """Run all 4 cross-model differential forensics analyses across 1+ loaded runs."""
+    if html_meta is not None:
+        html_meta.setdefault("pair_discord", {})
+        html_meta.setdefault("uf_by_key", {})
+        html_meta.setdefault("recov_by_run", [set() for _ in runs])
+        html_meta.setdefault("carry_by_run", [set() for _ in runs])
     seen_lb, labels = set(), []
     for run in runs:
         lb, k = run["model"], 2
@@ -648,6 +657,7 @@ def compare_runs(runs, *, suspects=None, items_by_id=None, top=20):
                 continue
             shared_keys = sorted(set(collapsed[i]) & set(collapsed[j]), key=lambda k: (k[0], k[1] or "", k[2] or ""))
             sa, sb, b, c, dropped, target_diff, prompt_diff, cross_fmt = [], [], 0, 0, 0, 0, 0, False
+            a_only_keys, b_only_keys = [], []
             for key in shared_keys:
                 ra, rb = collapsed[i][key], collapsed[j][key]
                 ra_ok = (ra["error"] is None or (F._is_zeroed(ra) and ra["score"] is not None)) and not F._is_excluded(ra) and not F._is_scorer_failed(ra) and ra["score"] is not None
@@ -667,7 +677,16 @@ def compare_runs(runs, *, suspects=None, items_by_id=None, top=20):
                 if ra["target"] is not None and rb["target"] is not None and not _same_target(ra["target"], rb["target"], a_targets=ra.get("targets"), b_targets=rb.get("targets"), a_row=ra, b_row=rb):
                     target_diff += 1; continue
                 sa.append(ra["score"]); sb.append(rb["score"])
-                b += int(ra["score"] > rb["score"]); c += int(rb["score"] > ra["score"])
+                if ra["score"] > rb["score"]:
+                    b += 1
+                    if html_meta is not None:
+                        a_only_keys.append(key)
+                elif rb["score"] > ra["score"]:
+                    c += 1
+                    if html_meta is not None:
+                        b_only_keys.append(key)
+            if html_meta is not None and sa:
+                html_meta["pair_discord"][(i, j)] = (a_only_keys, b_only_keys)
             if not shared_keys:
                 unchecked.append(f"compare({labels[i]} vs {labels[j]}): 0 shared item IDs")
             if dropped:
@@ -796,18 +815,23 @@ def compare_runs(runs, *, suspects=None, items_by_id=None, top=20):
                 else:
                     agree_n = top_n
                 inp = row["input"] or (F._preview({k: v for k, v in items_by_id[iid].items() if k != "id"}) if items_by_id and iid in items_by_id else "")
-                universal.append({"id": iid, "bucket": "likely_gt_bug" if sus else "universal_hard", "target": row["target"], "consensus_answer": cons_ans,
-                                  "agreeing_models": agree_n, "total_models": len(scored), "agreement_rate": F._r4(agree_n / len(scored)), "input": inp, "model_answers": ans_map})
+                uf_entry = {"id": iid, "bucket": "likely_gt_bug" if sus else "universal_hard", "target": row["target"], "consensus_answer": cons_ans,
+                            "agreeing_models": agree_n, "total_models": len(scored), "agreement_rate": F._r4(agree_n / len(scored)), "input": inp, "model_answers": ans_map}
+                universal.append(uf_entry)
+                if html_meta is not None:
+                    html_meta["uf_by_key"].setdefault(key, []).append((grp_sc, uf_entry))
         if uf_same_model_drops:
             unchecked.append(f"universal_failures: deduplicated {uf_same_model_drops} repeated-model vote(s) sharing the same model identity")
         if uf_prompt_diff:
             unchecked.append(f"universal_failures: {uf_prompt_diff} shared item(s) excluded due to differing prompts/inputs across runs")
         universal.sort(key=lambda u: (0 if u["bucket"] == "likely_gt_bug" else 1, 0 if u["total_models"] == len(uniq_idx) else 1, -u["agreeing_models"], -u["agreement_rate"], -u["total_models"], u["id"]))
     fmt_by_run, cf_by_run, flags = {}, {}, []
-    for lb, run in zip(labels, runs):
-        fmt_by_run[lb] = (fp := audit_format_penalties(run["rows"])); flags += [{"model": lb, **fl} for fl in fp["flags"]]
+    for r_idx, (lb, run) in enumerate(zip(labels, runs)):
+        p_keys = html_meta["recov_by_run"][r_idx] if html_meta is not None else None
+        c_keys = html_meta["carry_by_run"][r_idx] if html_meta is not None else None
+        fmt_by_run[lb] = (fp := audit_format_penalties(run["rows"], penalty_keys_out=p_keys)); flags += [{"model": lb, **fl} for fl in fp["flags"]]
         cf_notes = []
-        if (cf := audit_counterfactuals(run["rows"], unchecked_out=cf_notes)) is not None:
+        if (cf := audit_counterfactuals(run["rows"], unchecked_out=cf_notes, carryover_keys_out=c_keys)) is not None:
             raw_delta = cf.pop("_raw_delta", None)
             core_raw_delta = cf.pop("_core_raw_delta", None)
             raw_carry = cf.pop("_raw_carryover", None)

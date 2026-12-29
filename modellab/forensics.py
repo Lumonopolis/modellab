@@ -884,6 +884,14 @@ def _extract_sample(sample, idx, scorer=None, raw_preds=None, finish_reasons=Non
     msg0 = ch0["message"] if isinstance(ch0.get("message"), dict) else {}
     mc = msg0.get("content")
     has_reas_blk = (isinstance(mc, list) and any(isinstance(b, dict) and b.get("type") in ("reasoning", "thinking") for b in mc)) or bool(str(sample.get("thinking_trace") or "").strip())
+    reas_parts = [str(sample["thinking_trace"]).strip()] if str(sample.get("thinking_trace") or "").strip() else []
+    if isinstance(mc, list):
+        for b in mc:
+            if isinstance(b, dict) and b.get("type") in ("reasoning", "thinking"):
+                rt = str(b.get("reasoning") or b.get("thinking") or b.get("text") or "").strip()
+                if rt:
+                    reas_parts.append(rt)
+    thinking_txt = "\n".join(reas_parts)[:2000]
     # Keep private reasoning/thinking blocks out of visible completion text so reasoning-only outputs are never credited as final answers.
     mc_txt = " ".join(str(b.get("text") or "") for b in mc if isinstance(b, dict) and b.get("type") not in ("reasoning", "thinking")) if isinstance(mc, list) else (mc if mc is not None else "")
     stop_cands = [sample.get("finish_reason"), sample.get("stop_reason"), out.get("finish_reason"), out.get("stop_reason"), ch0.get("stop_reason"), ch0.get("finish_reason"), (finish_reasons.get(sid) if isinstance(finish_reasons, dict) and sid else None)]
@@ -1159,11 +1167,71 @@ def _extract_sample(sample, idx, scorer=None, raw_preds=None, finish_reasons=Non
         )
     else:
         mf_hit = _truthy_flag(mf_raw)
+    def _first_img_ref():
+        def _res(u):
+            if not isinstance(u, str) or not u.strip():
+                return None
+            u = u.strip()
+            if u.startswith("attachment://") and u[13:] in att_map:
+                v = att_map[u[13:]]
+                return v.strip() if isinstance(v, str) and v.strip() else None
+            return u
+        for src_d in (sample, meta):
+            for k in ("image_data_uri", "image_path", "image", "source_image"):
+                v = src_d.get(k)
+                if isinstance(v, dict):
+                    v = v.get("file") or v.get("media") or v.get("url")
+                if (u := _res(v)):
+                    return u
+            for k in ("image_paths", "images"):
+                vs = src_d.get(k)
+                if isinstance(vs, list) and vs:
+                    v0 = vs[0].get("file") or vs[0].get("media") or vs[0].get("url") if isinstance(vs[0], dict) else vs[0]
+                    if (u := _res(v0)):
+                        return u
+        def _scan_blk(b):
+            if not isinstance(b, dict):
+                return None
+            if isinstance(b.get("inlineData"), dict):
+                idat = b["inlineData"]
+                if isinstance(idat.get("data"), str) and idat["data"].strip():
+                    mime = str(idat.get("mimeType") or "image/png")
+                    if mime.startswith("image/"):
+                        return f"data:{mime};base64,{idat['data'].strip()}"
+            if b.get("type") in ("image", "image_url", "input_image"):
+                for k in ("image", "image_url", "url", "file"):
+                    v = b.get(k)
+                    if isinstance(v, dict):
+                        v = v.get("url") or v.get("file")
+                    if (u := _res(v)):
+                        return u
+                if isinstance(b.get("source"), dict) and isinstance(b["source"].get("data"), str):
+                    mime = str(b["source"].get("media_type") or "image/png")
+                    if mime.startswith("image/"):
+                        return f"data:{mime};base64,{b['source']['data'].strip()}"
+            return None
+        for seq in (sample.get("input"), sample.get("messages")):
+            if not isinstance(seq, list):
+                continue
+            for m in seq:
+                if not isinstance(m, dict):
+                    continue
+                if str(m.get("role") or "").strip().lower() in ("assistant", "model", "tool", "function"):
+                    break
+                if (u := _scan_blk(m)):
+                    return u
+                if isinstance(m.get("content"), list):
+                    for b in m["content"]:
+                        if (u := _scan_blk(b)):
+                            return u
+        return None
+    img_ref = _first_img_ref()
     return {"id": sid, "display_id": sid or f"row-{idx}", "input": _preview(sample.get("input", sample.get("prompt", ""))),
             "_kb_input_hash": sample.get("_kb_input_hash"), "input_hash": in_hash, "input_hash_kind": in_hash_kind,
             "input_turn_hashes": sample.get("_kb_turn_hashes") or msg_turn_hashes, "input_extra_hash": in_extra_hash,
             "targets": targets, "target": targets[0] if len(targets) == 1 else (" | ".join(targets) if targets else None),
-            "answer": answer, "score": score_val, "reply": str(reply), "has_reply_key": has_reply_key, "has_tool_calls": has_tool_calls,
+            "answer": answer, "score": score_val, "reply": str(reply), "thinking": thinking_txt, "image_ref": img_ref,
+            "has_reply_key": has_reply_key, "has_tool_calls": has_tool_calls,
             "found_scorer": found, "missing_scorer": missing_sc, "scorer_name": sc_name, "score_reason": sc_reason, "no_answer_field": bool(sample.get("no_answer_field")),
             "family": str(fam) if fam else None, "split": str(sp) if (sp := sample.get("split") or meta.get("split")) else None, "pair_id": None if pid is None else str(pid),
             "finish_reason": stop, "limit_truncated": limit_trunc, "tok_limit_truncated": tok_limit_trunc, "error": err_str,
@@ -2050,12 +2118,14 @@ def _extract_suspect_cluster(row, wrong_e, min_models, m):
     return f"~{statistics.median(best):.12g}", len(best)
 
 
-def audit(sources, *, scorer=None, gold_set=None, top=20, compare=False):
-    """Run all post-eval forensics detectors across one or more eval logs."""
-    runs, items_by_id = [load_log(src, scorer=scorer) for src in sources], None
+def _audit_with_runs(sources, *, scorer=None, gold_set=None, top=20, compare=False, collect_html=False):
+    runs, items_by_id, gold_dir = [load_log(src, scorer=scorer) for src in sources], None, None
     if gold_set:
-        try: items_by_id = {it["id"]: it for it in gold.read_items(gold.open_set(gold_set)[1] / "items.jsonl")}
-        except (gold.Invalid, FileNotFoundError) as error: raise SystemExit(f"Invalid gold set {gold_set}: {error}") from None
+        try:
+            gold_dir = gold.open_set(gold_set)[1]
+            items_by_id = {it["id"]: it for it in gold.read_items(gold_dir / "items.jsonl")}
+        except (gold.Invalid, FileNotFoundError) as error:
+            raise SystemExit(f"Invalid gold set {gold_set}: {error}") from None
     run_reports, findings, unchecked, biased_by_run = [], [], [], []
     for run in runs:
         t, b, h = audit_truncation(run["rows"], status=run.get("status", "success")), audit_bias_and_collapse(run["rows"]), audit_hygiene(run, items_by_id=items_by_id)
@@ -2075,12 +2145,18 @@ def audit(sources, *, scorer=None, gold_set=None, top=20, compare=False):
     suspects = all_suspects[:top]
     if all_suspects:
         findings.append({"kind": "suspect_gold_labels", "count": len(all_suspects), "ids": [s["id"] for s in all_suspects[:10]], "detail": f"{len(all_suspects)} item(s) where >=80% of models agreed against ground truth (top: {all_suspects[0]['id']})"})
-    cmp = None
+    cmp, html_meta = None, ({} if collect_html else None)
     if compare:
         from . import forensics_compare
-        cmp = forensics_compare.compare_runs(runs, suspects=all_suspects, items_by_id=items_by_id, top=top)
+        cmp = forensics_compare.compare_runs(runs, suspects=all_suspects, items_by_id=items_by_id, top=top, html_meta=html_meta)
         findings.extend(cmp["flags"]); unchecked.extend(cmp.get("unchecked", ()))
-    return {"passed": not findings, "findings": findings, "unchecked": unchecked, "runs": run_reports, "suspect_targets": suspects, **({"compare": cmp} if cmp is not None else {})}
+    result = {"passed": not findings, "findings": findings, "unchecked": unchecked, "runs": run_reports, "suspect_targets": suspects, **({"compare": cmp} if cmp is not None else {})}
+    return result, runs, items_by_id, gold_dir, html_meta
+
+
+def audit(sources, *, scorer=None, gold_set=None, top=20, compare=False):
+    """Run all post-eval forensics detectors across one or more eval logs."""
+    return _audit_with_runs(sources, scorer=scorer, gold_set=gold_set, top=top, compare=compare)[0]
 
 
 def format_report(result):
