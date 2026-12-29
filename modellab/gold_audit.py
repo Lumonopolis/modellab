@@ -157,7 +157,7 @@ def _inspect_media(path, cache, expected_sha=None):
     return key, digest, err_kind, err_detail
 
 
-_TOOL_ARG_KEYS = frozenset({"tool_calls", "function_call", "tool_use", "tool_result", "arguments", "parameters"})
+_TOOL_ARG_KEYS = frozenset({"tool_calls", "function_call", "tool_use", "arguments"})
 _SET_META_FILES = frozenset({"task.toml", "items.jsonl", "labels.jsonl", "manifest.json"})
 
 
@@ -180,6 +180,14 @@ def _walk_media(val, field, iid, folder, media_root, root, frozen, strict, pane_
         top_pane_media = top_level and depth == 0 and pane_show is not None and isinstance(val.get("file", val.get("media")), str)
         eff_strict = strict or (pane_show == "chat" and depth <= 1) or top_pane_media or (top_level and (pane_show not in (None, "fields", "chat") or (pane_show != "chat" and bare_ref)))
         if in_tool_arg and not eff_strict:
+            raw_arg = val.get("file") if isinstance(val.get("file"), str) else None
+            if raw_arg and "\x00" not in raw_arg:
+                try:
+                    ap = Path(raw_arg)
+                    if (ap if ap.is_absolute() else folder / ap).is_file():
+                        unchecked.append(f"tool_arg_file({iid}.{field}): skipped {raw_arg!r} inside tool call arguments")
+                except (OSError, ValueError, RuntimeError):
+                    pass
             return {k: _walk_media(v, field, iid, folder, media_root, root, frozen, False, pane_show, cache,
                                    mkeys, mshas, seen_media, fails, warns, unchecked, top_level=False, depth=depth + 1,
                                    in_tool_arg=True)
@@ -732,25 +740,26 @@ def audit(spec, *, against=(), split_field=None, label_field=None, key_fields=()
                     if (ch := _hash_json(sub_o)):
                         if rec["content_hash"]:
                             o_common_full_hashes[ch].add(rec["content_hash"])
-        # Under schema mismatch, values repeated across multiple distinct items in BOTH sets are shared templates/rubrics, not leaked items.
-        template_common_hashes = {
-            ch for ch in common_map
-            if len(common_full_hashes[ch]) >= 2 and len(o_common_full_hashes[ch]) >= 2
-        }
-        skipped_template_common = False
-        if template_common_hashes:
-            for ch in template_common_hashes:
-                del common_map[ch]
-            skipped_template_common = True
-            if not common_map:
+        # Under schema mismatch, skip shared-field leakage ONLY when the shared field is a single dataset-wide constant template
+        # in BOTH sets (multiple distinct items in each set all carrying that exact same value); multi-value repeats fail closed.
+        skipped_constant_common = []
+        if (
+            common_fields
+            and len(common_map) == 1
+            and len(o_common_full_hashes) == 1
+            and set(common_map) == set(o_common_full_hashes)
+        ):
+            sole_ch = next(iter(common_map))
+            if len(common_full_hashes[sole_ch]) >= 2 and len(o_common_full_hashes[sole_ch]) >= 2:
+                skipped_constant_common = list(common_fields)
                 common_fields = []
+                common_map.clear()
         if not norm_keys and not same_schema and p_hfields and o_hfields:
             mode_note = (
                 "comparing sole pane value" if single_renamed else
-                (f"comparing non-template shared fields {common_fields}" if (common_fields and skipped_template_common) else
-                 (f"comparing shared fields {common_fields}" if common_fields else
-                  ("skipping repeated template shared fields (pass --key-fields to align)" if skipped_template_common
-                   else "skipping text content hash (pass --key-fields to align)")))
+                (f"comparing shared fields {common_fields}" if common_fields else
+                 (f"skipping constant shared template fields {skipped_constant_common} (pass --key-fields to align)" if skipped_constant_common
+                  else "skipping text content hash (pass --key-fields to align)"))
             )
             warns.append(_issue("against_schema_mismatch", f"--against {oname} pane fields {o_hfields} differ from {p_hfields}; {mode_note}", against=oname))
             if not single_renamed:

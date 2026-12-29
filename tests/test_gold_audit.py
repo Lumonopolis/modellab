@@ -827,25 +827,27 @@ def test_gold_audit_pass7_convergence_regressions(tmp_path):
         '{"id": "b1", "instruction": "Summarize the article.", "text": "Fourth doc"}\n'
     )
     r_tpl = gold_audit.audit(tpl_a, against=[tpl_b])
-    assert r_tpl["passed"] is True and any("template shared fields" in u for u in r_tpl["unchecked"])
+    assert r_tpl["passed"] is True and any("constant shared template fields" in u for u in r_tpl["unchecked"])
 
-    # 7. Post-93d0477 regressions:
-    #    (a) 2-value shared rubric template across distinct items in BOTH sets skips false leak;
-    #    (b) single prompt repeated in primary leaking into a varied --against set STILL fails split_content_leakage;
-    #    (c) nested tool_calls[].arguments.file naming a local README.md does NOT trigger false split_media_leakage!
+    # 7. Post-1332f32 regressions:
+    #    (a) Multi-value repeated questions under schema mismatch FAIL closed on split_content_leakage (never dismissed as templates);
+    #    (b) Single prompt repeated in primary leaking into a varied --against set STILL fails split_content_leakage;
+    #    (c) Nested tool_calls[].arguments.file naming local README.md stays CLEAN with unchecked note,
+    #        while tool_result screenshots STILL catch split_media_leakage!
     rub_a, rub_b = tmp_path / "rub-a", tmp_path / "rub-b"
     rub_a.mkdir(); rub_b.mkdir()
-    (rub_a / "task.toml").write_text('[[pane]]\nfield = "rubric"\nshow = "text"\n[[pane]]\nfield = "article"\nshow = "text"\n')
-    (rub_b / "task.toml").write_text('[[pane]]\nfield = "rubric"\nshow = "text"\n[[pane]]\nfield = "text"\nshow = "text"\n')
+    (rub_a / "task.toml").write_text('[[pane]]\nfield = "question"\nshow = "text"\n[[pane]]\nfield = "response"\nshow = "text"\n')
+    (rub_b / "task.toml").write_text('[[pane]]\nfield = "question"\nshow = "text"\n[[pane]]\nfield = "answer"\nshow = "text"\n')
     (rub_a / "items.jsonl").write_text(
-        '{"id": "a0", "rubric": "R1", "article": "D1"}\n{"id": "a1", "rubric": "R1", "article": "D2"}\n'
-        '{"id": "a2", "rubric": "R2", "article": "D3"}\n{"id": "a3", "rubric": "R2", "article": "D4"}\n'
+        '{"id": "a0", "question": "Q1", "response": "R1"}\n{"id": "a1", "question": "Q1", "response": "R2"}\n'
+        '{"id": "a2", "question": "Q2", "response": "R3"}\n{"id": "a3", "question": "Q2", "response": "R4"}\n'
     )
     (rub_b / "items.jsonl").write_text(
-        '{"id": "b0", "rubric": "R1", "text": "D5"}\n{"id": "b1", "rubric": "R1", "text": "D6"}\n'
-        '{"id": "b2", "rubric": "R2", "text": "D7"}\n{"id": "b3", "rubric": "R2", "text": "D8"}\n'
+        '{"id": "b0", "question": "Q1", "answer": "A1"}\n{"id": "b1", "question": "Q1", "answer": "A2"}\n'
+        '{"id": "b2", "question": "Q2", "answer": "A3"}\n{"id": "b3", "question": "Q2", "answer": "A4"}\n'
     )
-    assert gold_audit.audit(rub_a, against=[rub_b])["passed"] is True
+    r_rub = gold_audit.audit(rub_a, against=[rub_b])
+    assert r_rub["passed"] is False and any(f["kind"] == "split_content_leakage" for f in r_rub["failures"])
 
     lk_a, lk_b = tmp_path / "lk-a", tmp_path / "lk-b"
     lk_a.mkdir(); lk_b.mkdir()
@@ -868,7 +870,21 @@ def test_gold_audit_pass7_convergence_regressions(tmp_path):
         '{"id": "t0", "split": "train", "chat": [{"role": "assistant", "text": "a", "tool_calls": [{"arguments": {"file": "README.md"}}]}]}\n'
         '{"id": "v0", "split": "val", "chat": [{"role": "assistant", "text": "b", "tool_calls": [{"arguments": {"file": "README.md"}}]}]}\n'
     )
-    assert gold_audit.audit(tc_dir)["passed"] is True
+    r_tc = gold_audit.audit(tc_dir)
+    assert r_tc["passed"] is True and any("tool_arg_file" in u for u in r_tc["unchecked"])
+
+    tr_dir = tmp_path / "tr-media"
+    tr_dir.mkdir()
+    (tr_dir / "a.png").write_bytes(b"\x89PNGshot" + b"1" * 32)
+    (tr_dir / "b.png").write_bytes(b"\x89PNGshot" + b"1" * 32)
+    (tr_dir / "task.toml").write_text('[[pane]]\nfield = "chat"\nshow = "chat"\n')
+    (tr_dir / "items.jsonl").write_text(
+        '{"id": "t0", "split": "train", "chat": [{"role": "tool", "text": "a", "tool_result": {"file": "a.png"}}]}\n'
+        '{"id": "v0", "split": "val", "chat": [{"role": "tool", "text": "b", "tool_result": {"file": "b.png"}}]}\n'
+    )
+    r_tr = gold_audit.audit(tr_dir)
+    assert r_tr["passed"] is False and any(f["kind"] == "split_media_leakage" for f in r_tr["failures"])
+
 
 
 
