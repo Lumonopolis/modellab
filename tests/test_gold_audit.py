@@ -827,7 +827,49 @@ def test_gold_audit_pass7_convergence_regressions(tmp_path):
         '{"id": "b1", "instruction": "Summarize the article.", "text": "Fourth doc"}\n'
     )
     r_tpl = gold_audit.audit(tpl_a, against=[tpl_b])
-    assert r_tpl["passed"] is True and any("constant shared fields" in u for u in r_tpl["unchecked"])
+    assert r_tpl["passed"] is True and any("template shared fields" in u for u in r_tpl["unchecked"])
+
+    # 7. Post-93d0477 regressions:
+    #    (a) 2-value shared rubric template across distinct items in BOTH sets skips false leak;
+    #    (b) single prompt repeated in primary leaking into a varied --against set STILL fails split_content_leakage;
+    #    (c) nested tool_calls[].arguments.file naming a local README.md does NOT trigger false split_media_leakage!
+    rub_a, rub_b = tmp_path / "rub-a", tmp_path / "rub-b"
+    rub_a.mkdir(); rub_b.mkdir()
+    (rub_a / "task.toml").write_text('[[pane]]\nfield = "rubric"\nshow = "text"\n[[pane]]\nfield = "article"\nshow = "text"\n')
+    (rub_b / "task.toml").write_text('[[pane]]\nfield = "rubric"\nshow = "text"\n[[pane]]\nfield = "text"\nshow = "text"\n')
+    (rub_a / "items.jsonl").write_text(
+        '{"id": "a0", "rubric": "R1", "article": "D1"}\n{"id": "a1", "rubric": "R1", "article": "D2"}\n'
+        '{"id": "a2", "rubric": "R2", "article": "D3"}\n{"id": "a3", "rubric": "R2", "article": "D4"}\n'
+    )
+    (rub_b / "items.jsonl").write_text(
+        '{"id": "b0", "rubric": "R1", "text": "D5"}\n{"id": "b1", "rubric": "R1", "text": "D6"}\n'
+        '{"id": "b2", "rubric": "R2", "text": "D7"}\n{"id": "b3", "rubric": "R2", "text": "D8"}\n'
+    )
+    assert gold_audit.audit(rub_a, against=[rub_b])["passed"] is True
+
+    lk_a, lk_b = tmp_path / "lk-a", tmp_path / "lk-b"
+    lk_a.mkdir(); lk_b.mkdir()
+    (lk_a / "task.toml").write_text('[[pane]]\nfield = "prompt"\nshow = "text"\n[[pane]]\nfield = "response"\nshow = "text"\n')
+    (lk_b / "task.toml").write_text('[[pane]]\nfield = "prompt"\nshow = "text"\n[[pane]]\nfield = "reference"\nshow = "text"\n')
+    (lk_a / "items.jsonl").write_text(
+        '{"id": "a0", "prompt": "Solve X", "response": "R1"}\n{"id": "a1", "prompt": "Solve X", "response": "R2"}\n'
+    )
+    (lk_b / "items.jsonl").write_text(
+        '{"id": "b0", "prompt": "Solve X", "reference": "Ref1"}\n{"id": "b1", "prompt": "Solve Y", "reference": "Ref2"}\n'
+    )
+    r_lk = gold_audit.audit(lk_a, against=[lk_b])
+    assert r_lk["passed"] is False and any(f["kind"] == "split_content_leakage" for f in r_lk["failures"])
+
+    tc_dir = tmp_path / "tc-media"
+    tc_dir.mkdir()
+    (tc_dir / "README.md").write_text("# readme\n")
+    (tc_dir / "task.toml").write_text('[[pane]]\nfield = "chat"\nshow = "chat"\n')
+    (tc_dir / "items.jsonl").write_text(
+        '{"id": "t0", "split": "train", "chat": [{"role": "assistant", "text": "a", "tool_calls": [{"arguments": {"file": "README.md"}}]}]}\n'
+        '{"id": "v0", "split": "val", "chat": [{"role": "assistant", "text": "b", "tool_calls": [{"arguments": {"file": "README.md"}}]}]}\n'
+    )
+    assert gold_audit.audit(tc_dir)["passed"] is True
+
 
 
 

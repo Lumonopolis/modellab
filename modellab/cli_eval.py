@@ -225,7 +225,7 @@ def cmd_report(args):
           + (f"; {summary}" if summary else ""))
 
 
-def _load_scorer_source(host, source_path, args, hinted_kind, *, is_swap=False, human_vocab=None):
+def _load_scorer_source(host, source_path, args, hinted_kind, *, is_swap=False, human_vocab=None, human_labels=None, forced_scorer=None):
     from . import scorer_check
     if not source_path.is_file():
         raise SystemExit(f"Scorer source file not found: {source_path}")
@@ -235,24 +235,25 @@ def _load_scorer_source(host, source_path, args, hinted_kind, *, is_swap=False, 
         log = cli.in_env(host, "modellab.inspect_log", {"log": str(source_path)}, env="eval")
         log["path"] = str(source_path)
         scores, scorer_source, score_events = scorer_check.load_eval_scores(
-            log, scorer=args.scorer, use=args.use,
+            log, scorer=forced_scorer if forced_scorer is not None else args.scorer, use=args.use,
             hinted_kind=hinted_kind if args.kind == "auto" else args.kind,
-            human_vocab=human_vocab)
+            human_vocab=human_vocab, human_labels=human_labels)
         epoch_totals = {}
         for row in log.get("rows", []):
             iid = str(row["id"])
             epoch_totals[iid] = epoch_totals.get(iid, 0) + 1
-        return scores, {}, scorer_source, score_events, epoch_totals
+        eval_scorer_name = scorer_source.split(":", 1)[1].rsplit(" (", 1)[0] if ":" in scorer_source else None
+        return scores, {}, scorer_source, score_events, epoch_totals, eval_scorer_name
     if not is_swap and (args.scorer or args.use != "auto"):
         raise SystemExit("--scorer and --use apply to Inspect AI .eval logs, not JSONL files")
     if not is_swap and args.prob_field is not None:
         scores, probs, scorer_source, score_events = scorer_check.load_jsonl_scores(
             source_path, field=args.field, reason_field=args.reason_field, prob_field=args.prob_field)
-        return scores, probs, scorer_source, score_events, None
+        return scores, probs, scorer_source, score_events, None, None
     ignore = (args.prob_field,) if args.prob_field else ()
     scores, scorer_source, score_events = scorer_check.load_jsonl_scores(
         source_path, field=args.field, reason_field=args.reason_field, ignore_fields=ignore)
-    return scores, {}, scorer_source, score_events, None
+    return scores, {}, scorer_source, score_events, None, None
 
 
 def cmd_scorer_check(args):
@@ -310,8 +311,8 @@ def cmd_scorer_check(args):
 
     host = cli.local_host()
     human_vocab = set(humans.values())
-    scores, probs, scorer_source, score_events, epoch_totals = _load_scorer_source(
-        host, source_path, args, hinted_kind, is_swap=False, human_vocab=human_vocab)
+    scores, probs, scorer_source, score_events, epoch_totals, primary_eval_scorer = _load_scorer_source(
+        host, source_path, args, hinted_kind, is_swap=False, human_vocab=human_vocab, human_labels=humans)
     scored_or_noted = set(scores) | {event["id"] for event in score_events}
     if unknown := sorted(scored_or_noted - set(known)):
         raise SystemExit(f"{len(unknown)} items in {source_path.name} are not in {args.set}, e.g. {unknown[:5]}.")
@@ -325,8 +326,9 @@ def cmd_scorer_check(args):
         swap_path = Path(args.swap).resolve()
         if swap_path.exists() and source_path.exists() and os.path.samefile(source_path, swap_path):
             raise SystemExit("--swap must point to a different scorer file from the primary source")
-        swap_scores, _, swap_source, raw_swap_events, swap_epoch_totals = _load_scorer_source(
-            host, swap_path, args, hinted_kind, is_swap=True, human_vocab=human_vocab)
+        swap_forced = primary_eval_scorer if (args.scorer is None and primary_eval_scorer is not None and swap_path.suffix.lower() == ".eval") else None
+        swap_scores, _, swap_source, raw_swap_events, swap_epoch_totals, _ = _load_scorer_source(
+            host, swap_path, args, hinted_kind, is_swap=True, human_vocab=human_vocab, human_labels=humans, forced_scorer=swap_forced)
         swap_events = [{**event, "source": "swap"} for event in raw_swap_events]
         swap_ids = set(swap_scores) | {event["id"] for event in swap_events}
         if unknown_swap := sorted(swap_ids - set(known)):

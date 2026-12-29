@@ -157,22 +157,33 @@ def _inspect_media(path, cache, expected_sha=None):
     return key, digest, err_kind, err_detail
 
 
+_TOOL_ARG_KEYS = frozenset({"tool_calls", "function_call", "tool_use", "tool_result", "arguments", "parameters"})
+_SET_META_FILES = frozenset({"task.toml", "items.jsonl", "labels.jsonl", "manifest.json"})
+
+
 def _walk_media(val, field, iid, folder, media_root, root, frozen, strict, pane_show, cache,
-                mkeys, mshas, seen_media, fails, warns, unchecked, *, top_level=True, depth=0):
+                mkeys, mshas, seen_media, fails, warns, unchecked, *, top_level=True, depth=0, in_tool_arg=False):
     if isinstance(val, dict) and ("media" in val or "file" in val):
         # Chat messages may carry "media": null (no attachment); nested tool args at depth >= 2 stay non-strict.
         if pane_show == "chat" and ("media" in val and val["media"] is None and "file" not in val):
             return {k: _walk_media(v, field, iid, folder, media_root, root, frozen, False, pane_show, cache,
-                                   mkeys, mshas, seen_media, fails, warns, unchecked, top_level=False, depth=depth + 1)
+                                   mkeys, mshas, seen_media, fails, warns, unchecked, top_level=False, depth=depth + 1,
+                                   in_tool_arg=in_tool_arg or (k in _TOOL_ARG_KEYS))
                     for k, v in val.items()}
         if pane_show == "chat" and ("file" in val and val["file"] is None and "media" not in val):
             return {k: _walk_media(v, field, iid, folder, media_root, root, frozen, False, pane_show, cache,
-                                   mkeys, mshas, seen_media, fails, warns, unchecked, top_level=False, depth=depth + 1)
+                                   mkeys, mshas, seen_media, fails, warns, unchecked, top_level=False, depth=depth + 1,
+                                   in_tool_arg=in_tool_arg or (k in _TOOL_ARG_KEYS))
                     for k, v in val.items()}
         # Top-level declared pane dicts (matching gold.media_path), direct chat message dicts, and top-level bare {"file"|"media": str} refs are checked strictly.
         bare_ref = set(val) <= {"file", "media"} and isinstance(val.get("file", val.get("media")), str)
         top_pane_media = top_level and depth == 0 and pane_show is not None and isinstance(val.get("file", val.get("media")), str)
         eff_strict = strict or (pane_show == "chat" and depth <= 1) or top_pane_media or (top_level and (pane_show not in (None, "fields", "chat") or (pane_show != "chat" and bare_ref)))
+        if in_tool_arg and not eff_strict:
+            return {k: _walk_media(v, field, iid, folder, media_root, root, frozen, False, pane_show, cache,
+                                   mkeys, mshas, seen_media, fails, warns, unchecked, top_level=False, depth=depth + 1,
+                                   in_tool_arg=True)
+                    for k, v in val.items()}
         if "media" in val and "file" in val and eff_strict:
             fails.append(_issue("corrupt_media", f"item {iid} ({field}): media dict cannot contain both 'file' and 'media'", id=iid, field=field))
             return val
@@ -184,7 +195,8 @@ def _walk_media(val, field, iid, folder, media_root, root, frozen, strict, pane_
                     fails.append(_issue("corrupt_media", f"item {iid} ({field}): invalid media name {raw!r}", id=iid, field=field))
                     return val
                 return {k: _walk_media(v, field, iid, folder, media_root, root, frozen, False, pane_show, cache,
-                                       mkeys, mshas, seen_media, fails, warns, unchecked, top_level=False, depth=depth + 1)
+                                       mkeys, mshas, seen_media, fails, warns, unchecked, top_level=False, depth=depth + 1,
+                                       in_tool_arg=in_tool_arg or (k in _TOOL_ARG_KEYS))
                         for k, v in val.items()}
             seen_media.add(raw)
             path, expected_sha = media_root / raw, raw.split(".", 1)[0]
@@ -199,15 +211,17 @@ def _walk_media(val, field, iid, folder, media_root, root, frozen, strict, pane_
                 if eff_strict:
                     fails.append(_issue("corrupt_media", f"item {iid} ({field}): invalid media file path {raw!r}", id=iid, field=field))
                 return {k: _walk_media(v, field, iid, folder, media_root, root, frozen, False, pane_show, cache,
-                                       mkeys, mshas, seen_media, fails, warns, unchecked, top_level=False, depth=depth + 1)
+                                       mkeys, mshas, seen_media, fails, warns, unchecked, top_level=False, depth=depth + 1,
+                                       in_tool_arg=in_tool_arg or (k in _TOOL_ARG_KEYS))
                         for k, v in val.items()}
             p = Path(raw)
             path = p if p.is_absolute() else folder / p
             if not eff_strict:
                 try:
-                    if not path.is_file():
+                    if not path.is_file() or (path.resolve().parent == root and path.name in _SET_META_FILES):
                         return {k: _walk_media(v, field, iid, folder, media_root, root, frozen, False, pane_show, cache,
-                                               mkeys, mshas, seen_media, fails, warns, unchecked, top_level=False, depth=depth + 1)
+                                               mkeys, mshas, seen_media, fails, warns, unchecked, top_level=False, depth=depth + 1,
+                                               in_tool_arg=in_tool_arg or (k in _TOOL_ARG_KEYS))
                                 for k, v in val.items()}
                 except (OSError, ValueError, RuntimeError):
                     return val
@@ -228,7 +242,8 @@ def _walk_media(val, field, iid, folder, media_root, root, frozen, strict, pane_
         if digest:
             mshas.append((field, digest))
             extras = {k: _walk_media(v, field, iid, folder, media_root, root, frozen, False, pane_show, cache,
-                                     mkeys, mshas, seen_media, fails, warns, unchecked, top_level=False, depth=depth + 1)
+                                     mkeys, mshas, seen_media, fails, warns, unchecked, top_level=False, depth=depth + 1,
+                                     in_tool_arg=in_tool_arg or (k in _TOOL_ARG_KEYS))
                       for k, v in val.items() if k not in ("media", "file")}
             return _MediaDigest(digest, extras)
         return val
@@ -236,13 +251,15 @@ def _walk_media(val, field, iid, folder, media_root, root, frozen, strict, pane_
         if strict and not val:
             fails.append(_issue("corrupt_media", f"item {iid} ({field}): empty media list", id=iid, field=field))
         return [_walk_media(v, field, iid, folder, media_root, root, frozen, strict, pane_show, cache,
-                            mkeys, mshas, seen_media, fails, warns, unchecked, top_level=top_level, depth=depth + 1) for v in val]
+                            mkeys, mshas, seen_media, fails, warns, unchecked, top_level=top_level, depth=depth + 1,
+                            in_tool_arg=in_tool_arg) for v in val]
     if isinstance(val, dict):
         if strict:
             fails.append(_issue("corrupt_media", f"item {iid} ({field}): media dict missing 'file' or 'media' key", id=iid, field=field))
             return val
         return {k: _walk_media(v, field, iid, folder, media_root, root, frozen, strict, pane_show, cache,
-                               mkeys, mshas, seen_media, fails, warns, unchecked, top_level=False, depth=depth + 1) for k, v in val.items()}
+                               mkeys, mshas, seen_media, fails, warns, unchecked, top_level=False, depth=depth + 1,
+                               in_tool_arg=in_tool_arg or (k in _TOOL_ARG_KEYS)) for k, v in val.items()}
     if strict:
         fails.append(_issue("corrupt_media", f"item {iid} ({field}): expected media reference dict {{'file'|'media': ...}}, got {type(val).__name__}", id=iid, field=field))
     return val
@@ -699,32 +716,41 @@ def audit(spec, *, against=(), split_field=None, label_field=None, key_fields=()
                 if p_hfields[0] in r["norm"] and not _is_blank_val(r["norm"][p_hfields[0]]):
                     single_map[_hash_json([r["norm"][p_hfields[0]]])].append(r["id"])
         common_map = collections.defaultdict(list)
-        skipped_constant_common = []
+        common_full_hashes = collections.defaultdict(set)
+        o_common_full_hashes = collections.defaultdict(set)
         if common_fields:
-            p_common_n = 0
             for r in records:
                 sub_p = {k: r["norm"][k] for k in common_fields if k in r["norm"]}
                 if sub_p and not all(_is_blank_val(v) for v in sub_p.values()):
                     if (ch := _hash_json(sub_p)):
                         common_map[ch].append(r["id"])
-                        p_common_n += 1
-            o_common_hashes, o_common_n = set(), 0
+                        if r["content_hash"]:
+                            common_full_hashes[ch].add(r["content_hash"])
             for rec in other["records"]:
                 sub_o = {k: rec["norm"][k] for k in common_fields if k in rec["norm"]}
                 if sub_o and not all(_is_blank_val(v) for v in sub_o.values()):
                     if (ch := _hash_json(sub_o)):
-                        o_common_hashes.add(ch)
-                        o_common_n += 1
-            if (p_common_n >= 2 and len(common_map) <= 1) or (o_common_n >= 2 and len(o_common_hashes) <= 1):
-                skipped_constant_common = list(common_fields)
+                        if rec["content_hash"]:
+                            o_common_full_hashes[ch].add(rec["content_hash"])
+        # Under schema mismatch, values repeated across multiple distinct items in BOTH sets are shared templates/rubrics, not leaked items.
+        template_common_hashes = {
+            ch for ch in common_map
+            if len(common_full_hashes[ch]) >= 2 and len(o_common_full_hashes[ch]) >= 2
+        }
+        skipped_template_common = False
+        if template_common_hashes:
+            for ch in template_common_hashes:
+                del common_map[ch]
+            skipped_template_common = True
+            if not common_map:
                 common_fields = []
-                common_map.clear()
         if not norm_keys and not same_schema and p_hfields and o_hfields:
             mode_note = (
                 "comparing sole pane value" if single_renamed else
-                (f"comparing shared fields {common_fields}" if common_fields else
-                 (f"skipping constant shared fields {skipped_constant_common} (pass --key-fields to align)" if skipped_constant_common
-                  else "skipping text content hash (pass --key-fields to align)"))
+                (f"comparing non-template shared fields {common_fields}" if (common_fields and skipped_template_common) else
+                 (f"comparing shared fields {common_fields}" if common_fields else
+                  ("skipping repeated template shared fields (pass --key-fields to align)" if skipped_template_common
+                   else "skipping text content hash (pass --key-fields to align)")))
             )
             warns.append(_issue("against_schema_mismatch", f"--against {oname} pane fields {o_hfields} differ from {p_hfields}; {mode_note}", against=oname))
             if not single_renamed:

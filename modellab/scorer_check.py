@@ -567,7 +567,7 @@ def _valid_numeric_raw(raw_val):
     return False
 
 
-def load_eval_scores(log, *, scorer=None, use="auto", hinted_kind=None, human_vocab=None):
+def load_eval_scores(log, *, scorer=None, use="auto", hinted_kind=None, human_vocab=None, human_labels=None):
     """Extract ({item_id: (value, reason)}, source_desc, events) from a parsed Inspect AI log."""
     log_name = Path(log.get("path", "log")).name
     if not log["rows"]:
@@ -644,71 +644,6 @@ def load_eval_scores(log, *, scorer=None, use="auto", hinted_kind=None, human_vo
     if not grouped:
         raise SystemExit(f"No item of {log.get('path', 'log')} has a usable score for {chosen!r}")
 
-    # Decide log-wide graded mode once under auto/unhinted; keep letter grades (C/P/I/N) categorical rather than numeric.
-    all_nums = [r[1] for runs in grouped.values() for r in runs if _valid_numeric_raw(r[2])]
-    has_letter_grades = any(
-        isinstance(r[2], str) and r[2].strip().lower() in _VALID_INSPECT_STR_GRADES
-        for runs in grouped.values() for r in runs
-    )
-    log_is_graded = (
-        bool(all_nums)
-        and not has_letter_grades
-        and all(v is not None for v in all_nums)
-        and any(v not in (0.0, 1.0) for v in all_nums)
-    )
-
-    all_raws = [_normal_category(r[2]) for runs in grouped.values() for r in runs if r[2] not in (None, "")]
-    all_ans = [_normal_category(r[3]) for runs in grouped.values() for r in runs if r[3] not in (None, "")]
-    raw_vocab = set(all_raws)
-    ans_vocab = set(all_ans)
-    norm_hv = {_normal_category(v) for v in human_vocab} if human_vocab is not None else None
-    all_targets = [
-        _normal_category(t)
-        for row in log.get("rows", [])
-        for t in (row.get("targets") if isinstance(row.get("targets"), list) else ([row["target"]] if row.get("target") is not None else []))
-        if isinstance(t, (str, int, float, bool)) and str(t).strip() != ""
-    ]
-    target_match_rate = (sum(t in norm_hv for t in all_targets) / len(all_targets)) if (all_targets and norm_hv) else 0.0
-    target_is_human = target_match_rate > 0.50
-    grade_map = {}
-    prefer_grade = False
-    # Only use Inspect score/grade values in --use auto when Inspect's own targets are NOT the human labels
-    # (so match()/includes() against human targets can never certify a constant judge!).
-    if use == "auto" and hinted_kind != "ordinal" and raw_vocab:
-        if norm_hv is not None:
-            ans_match_rate = (sum(a in norm_hv for a in all_ans) / len(all_ans)) if all_ans else 0.0
-            if ans_match_rate < 0.25 and not target_is_human:
-                bool_compat = {"true", "false"}
-                bin_compat = {"0", "1"}
-                raw_hits = sum(
-                    1 for rv in all_raws
-                    if rv in norm_hv
-                    or (rv in bool_compat and norm_hv <= bin_compat)
-                    or (rv in bin_compat and norm_hv <= bool_compat)
-                )
-                raw_match_rate = (raw_hits / len(all_raws)) if all_raws else 0.0
-                if raw_match_rate >= 0.25 and raw_match_rate > ans_match_rate:
-                    prefer_grade = True
-                    if raw_vocab <= bool_compat and norm_hv <= bin_compat:
-                        grade_map = {"true": 1, "false": 0}
-                    elif raw_vocab <= bin_compat and norm_hv <= bool_compat:
-                        grade_map = {"1": "true", "0": "false"}
-                elif has_letter_grades and raw_vocab <= {"c", "i", "p", "n"}:
-                    if norm_hv <= {"correct", "incorrect", "partial", "noanswer"}:
-                        prefer_grade = True
-                        grade_map = {"c": "correct", "i": "incorrect", "p": "partial", "n": "noanswer"}
-                    elif norm_hv <= {"true", "false"}:
-                        prefer_grade = True
-                        grade_map = {"c": "true", "i": "false", "n": "false"}
-                    elif norm_hv <= {"1", "0", "0.5"}:
-                        prefer_grade = True
-                        grade_map = {"c": 1, "i": 0, "p": 0.5, "n": 0}
-        elif has_letter_grades and ans_vocab and all(r in _VALID_INSPECT_STR_GRADES for r in raw_vocab):
-            t_in_raw = (sum(t in raw_vocab for t in all_targets) / len(all_targets)) if all_targets else 0.0
-            prose_ans = sum(1 for a in all_ans if " " in a or len(a) > 15)
-            if t_in_raw <= 0.50 and prose_ans > len(all_ans) / 2:
-                prefer_grade = True
-
     def _parse_num_ans(val):
         if isinstance(val, bool) or val is None:
             return None
@@ -727,8 +662,128 @@ def load_eval_scores(log, *, scorer=None, use="auto", hinted_kind=None, human_vo
                 return None
         return None
 
+    if human_labels is not None and human_vocab is None:
+        human_vocab = set(human_labels.values())
+
+    # Decide log-wide graded mode once under auto/unhinted; keep letter grades (C/P/I/N) and non-numeric human labels categorical.
+    all_nums = [r[1] for runs in grouped.values() for r in runs if _valid_numeric_raw(r[2])]
+    has_letter_grades = any(
+        isinstance(r[2], str) and r[2].strip().lower() in _VALID_INSPECT_STR_GRADES
+        for runs in grouped.values() for r in runs
+    )
+    human_is_non_numeric = bool(human_vocab) and any(
+        not isinstance(v, bool) and _parse_num_ans(v) is None for v in human_vocab
+    )
+    log_is_graded = (
+        bool(all_nums)
+        and not has_letter_grades
+        and not human_is_non_numeric
+        and all(v is not None for v in all_nums)
+        and any(v not in (0.0, 1.0) for v in all_nums)
+    )
+
+    all_raws = [_normal_category(r[2]) for runs in grouped.values() for r in runs if r[2] not in (None, "")]
+    all_ans = [_normal_category(r[3]) for runs in grouped.values() for r in runs if r[3] not in (None, "")]
+    raw_vocab = set(all_raws)
+    ans_vocab = set(all_ans)
+    norm_hv = {_normal_category(v) for v in human_vocab} if human_vocab is not None else None
+    all_targets = [
+        _normal_category(t)
+        for row in log.get("rows", [])
+        for t in (row.get("targets") if isinstance(row.get("targets"), list) else ([row["target"]] if row.get("target") is not None else []))
+        if isinstance(t, (str, int, float, bool)) and str(t).strip() != ""
+    ]
+    target_match_rate = (sum(t in norm_hv for t in all_targets) / len(all_targets)) if (all_targets and norm_hv) else 0.0
+    target_is_human = target_match_rate > 0.50
+    if not target_is_human and human_labels:
+        # Detect consistent 1-to-1 encoding between Inspect targets and human labels (e.g. "yes"/"no" <-> 1/0, "A"/"B" <-> true/false).
+        th_pairs = []
+        for row in log.get("rows", []):
+            iid = str(row["id"])
+            if iid not in human_labels:
+                continue
+            ts = row.get("targets") if isinstance(row.get("targets"), list) else ([row["target"]] if row.get("target") is not None else [])
+            ts = [_normal_category(t) for t in ts if isinstance(t, (str, int, float, bool)) and str(t).strip() != ""]
+            if len(ts) == 1:
+                th_pairs.append((ts[0], _normal_category(human_labels[iid])))
+        if len(th_pairs) >= 4:
+            by_t = collections.defaultdict(collections.Counter)
+            by_h = collections.defaultdict(collections.Counter)
+            for t, h in th_pairs:
+                by_t[t][h] += 1
+                by_h[h][t] += 1
+            if len(by_t) >= 2 and len(by_h) >= 2:
+                fwd_purity = sum(c.most_common(1)[0][1] for c in by_t.values()) / len(th_pairs)
+                rev_purity = sum(c.most_common(1)[0][1] for c in by_h.values()) / len(th_pairs)
+                if fwd_purity >= 0.90 and rev_purity >= 0.90:
+                    target_is_human = True
+    if not target_is_human and norm_hv is not None and all_targets:
+        _BIN_VOCABS = ({"yes", "no"}, {"true", "false"}, {"0", "1"}, {"y", "n"}, {"pass", "fail"}, {"correct", "incorrect"}, {"c", "i"})
+        t_set = set(all_targets)
+        if len(t_set) <= 2 and len(norm_hv) <= 2 and any(t_set <= bv for bv in _BIN_VOCABS) and any(norm_hv <= bv for bv in _BIN_VOCABS):
+            target_is_human = True
+
+    is_bin_score_only = bool(raw_vocab) and raw_vocab <= {"0", "1", "0.5", "true", "false"}
+    is_unit_score_only = bool(all_nums) and len(all_nums) == len(all_raws) and all(0.0 <= v <= 1.0 for v in all_nums)
+    is_correctness_raw = has_letter_grades or is_bin_score_only or is_unit_score_only
+
+    grade_map = {}
+    prefer_grade = False
+    # In --use auto, non-correctness string verdicts (e.g. "safe"/"unsafe") may be read from score even when targets match human labels;
+    # correctness grades (C/I/P/N, 0/1, true/false, [0,1] scores) are NEVER used as predictions when Inspect's targets encode the human labels.
+    if use == "auto" and hinted_kind != "ordinal" and raw_vocab:
+        if norm_hv is not None:
+            ans_match_rate = (sum(a in norm_hv for a in all_ans) / len(all_ans)) if all_ans else 0.0
+            if ans_match_rate < 0.25:
+                bool_compat = {"true", "false"}
+                bin_compat = {"0", "1"}
+                raw_hits = sum(
+                    1 for rv in all_raws
+                    if rv in norm_hv
+                    or (rv in bool_compat and norm_hv <= bin_compat)
+                    or (rv in bin_compat and norm_hv <= bool_compat)
+                )
+                raw_match_rate = (raw_hits / len(all_raws)) if all_raws else 0.0
+                if not is_correctness_raw:
+                    if raw_match_rate >= 0.25 and raw_match_rate > ans_match_rate:
+                        prefer_grade = True
+                elif not target_is_human:
+                    if raw_match_rate >= 0.25 and raw_match_rate > ans_match_rate:
+                        prefer_grade = True
+                        if raw_vocab <= bool_compat and norm_hv <= bin_compat:
+                            grade_map = {"true": 1, "false": 0}
+                        elif raw_vocab <= bin_compat and norm_hv <= bool_compat:
+                            grade_map = {"1": "true", "0": "false"}
+                    elif has_letter_grades and raw_vocab <= {"c", "i", "p", "n"}:
+                        if norm_hv <= {"correct", "incorrect", "partial", "noanswer"}:
+                            prefer_grade = True
+                            grade_map = {"c": "correct", "i": "incorrect", "p": "partial", "n": "noanswer"}
+                        elif norm_hv <= {"true", "false"}:
+                            prefer_grade = True
+                            grade_map = {"c": "true", "i": "false", "n": "false"}
+                        elif norm_hv <= {"1", "0", "0.5"}:
+                            prefer_grade = True
+                            grade_map = {"c": 1, "i": 0, "p": 0.5, "n": 0}
+        elif has_letter_grades and ans_vocab and all(r in _VALID_INSPECT_STR_GRADES for r in raw_vocab):
+            t_in_raw = (sum(t in raw_vocab for t in all_targets) / len(all_targets)) if all_targets else 0.0
+            prose_ans = sum(1 for a in all_ans if " " in a or len(a) > 15)
+            if t_in_raw <= 0.50 and prose_ans > len(all_ans) / 2:
+                prefer_grade = True
+
+    if use == "auto" and hinted_kind != "ordinal" and not prefer_grade and not all_ans and target_is_human and is_correctness_raw:
+        # When Inspect targets encode human labels and no parsed answers exist, numeric/grade scores look like correctness grades (not predictions).
+        human_nums_cat = [int(v) if isinstance(v, bool) else _parse_num_ans(v) for v in (human_vocab or ())]
+        human_nums_cat = [v for v in human_nums_cat if v is not None]
+        binary_nums_cat = bool(all_nums) and all(v in (0.0, 1.0) for v in all_nums)
+        human_is_bin_cat = bool(human_nums_cat) and set(human_nums_cat) <= {0, 1}
+        if has_letter_grades or binary_nums_cat or not human_is_bin_cat:
+            raise SystemExit(
+                f"{chosen!r} records correctness grades/scores against targets that match or encode the human labels "
+                "and has no parsed answer values; pass --use score to explicitly grade score values or populate answer"
+            )
+
     # In ordinal mode, --use answer parses numeric answers (counting unparseable ones as missing_scorer);
-    # --use auto never silently grades C/I or binary 0/1 match correctness as an ordinal scale rating.
+    # --use auto never silently grades C/I or target-match correctness scores (binary 0/1 or partial-credit [0,1]) as ordinal ratings.
     ordinal_use_answer = (use == "answer" and hinted_kind == "ordinal")
     if use == "auto" and hinted_kind == "ordinal":
         parsed_ans = [_parse_num_ans(r[3]) for runs in grouped.values() for r in runs if r[3] not in (None, "")]
@@ -738,23 +793,31 @@ def load_eval_scores(log, *, scorer=None, use="auto", hinted_kind=None, human_vo
             (pa := _parse_num_ans(r[3])) is not None and r[1] is not None and pa != r[1]
             for runs in grouped.values() for r in runs
         )
-        human_is_binary = bool(norm_hv) and norm_hv <= {"0", "1"}
+        human_nums = [int(v) if isinstance(v, bool) else _parse_num_ans(v) for v in (human_vocab or ())]
+        human_nums = [v for v in human_nums if v is not None]
+        human_is_binary = bool(human_nums) and set(human_nums) <= {0, 1}
+        ans_in_human_range = (
+            bool(human_nums) and parsed_ok > 0
+            and sum(1 for v in parsed_ans if v is not None and min(human_nums) <= v <= max(human_nums)) >= 0.50 * parsed_ok
+        )
         if has_letter_grades:
-            if parsed_ans and parsed_ok >= 0.50 * len(parsed_ans):
+            if parsed_ans and parsed_ok >= 0.50 * len(parsed_ans) and (target_is_human or not human_nums or ans_in_human_range):
                 ordinal_use_answer = True
             elif target_is_human or (all_targets and not parsed_ok):
                 raise SystemExit(
                     f"{chosen!r} records letter grades (C/I) rather than numeric ratings for an ordinal check; "
                     "pass --use answer for parsed numeric predictions or --use score to explicitly grade C/I scores"
                 )
-        elif binary_nums and (target_is_human or ans_differs_from_num):
+        elif is_unit_score_only and target_is_human and (binary_nums or not human_is_binary):
             if parsed_ans and parsed_ok >= 0.50 * len(parsed_ans):
                 ordinal_use_answer = True
-            elif target_is_human and norm_hv is not None and not human_is_binary:
+            else:
                 raise SystemExit(
-                    f"{chosen!r} records binary 0/1 correctness scores against human targets rather than numeric ratings "
-                    "for an ordinal check; pass --use answer for parsed numeric predictions or --use score to explicitly grade 0/1 scores"
+                    f"{chosen!r} records [0, 1] correctness scores against human targets rather than numeric ratings "
+                    "for an ordinal check; pass --use answer for parsed numeric predictions or --use score to explicitly grade score values"
                 )
+        elif binary_nums and ans_differs_from_num and parsed_ans and parsed_ok >= 0.50 * len(parsed_ans) and (not human_nums or ans_in_human_range):
+            ordinal_use_answer = True
 
     log_uses_answer = bool(all_ans) and not prefer_grade
     found = {}
@@ -871,7 +934,15 @@ def load_eval_scores(log, *, scorer=None, use="auto", hinted_kind=None, human_vo
                 win_exp = next((exp for v, exp in val_pairs if _normal_category(v) == top_val and exp), None)
                 found[item_id] = (top_val, win_exp)
 
-    return found, f"{log_name}:{chosen}", events
+    used_col = (
+        "answer" if (
+            ordinal_use_answer
+            or use == "answer"
+            or (use == "auto" and not prefer_grade and hinted_kind != "ordinal" and not log_is_graded and bool(all_ans))
+        )
+        else "score"
+    )
+    return found, f"{log_name}:{chosen} ({used_col})", events
 
 
 def infer_kind(pairs, requested="auto", hinted_kind=None):
@@ -937,9 +1008,17 @@ def evaluate(matched, *, kind="auto", hinted_kind=None, seed=1,
             collections.Counter(_normal_category(v) for v in all_human_labels.values())
             if all_human_labels is not None else None
         )
+        attempted_human_counts = (
+            collections.Counter(
+                _normal_category(all_human_labels[iid])
+                for iid in attempted_ids if iid in all_human_labels
+            )
+            if (allow_subset and attempted_ids is not None and all_human_labels is not None) else None
+        )
         items, summary = _evaluate_categorical(
             matched, seed, min_class_recall=min_class_recall, max_ece=max_ece, prob_requested=prob_requested,
             expected_human_counts=expected_human_counts, allow_subset=allow_subset,
+            attempted_human_counts=attempted_human_counts,
         )
 
     extra_failures = []
@@ -1063,7 +1142,7 @@ def _align_bool_binary(humans, scorers):
 
 
 def _evaluate_categorical(matched, seed, *, min_class_recall=None, max_ece=None, prob_requested=False,
-                          expected_human_counts=None, allow_subset=False):
+                          expected_human_counts=None, allow_subset=False, attempted_human_counts=None):
     n = len(matched)
     _check_human_label_collisions([m["human"] for m in matched])
     humans = [_normal_category(m["human"]) for m in matched]
@@ -1122,30 +1201,36 @@ def _evaluate_categorical(matched, seed, *, min_class_recall=None, max_ece=None,
         if exp_sup == 0:
             continue
         matched_sup = stats["support"]
-        if not allow_subset and expected_human_counts is not None and matched_sup < exp_sup:
-            if exp_sup < MIN_CLASS_SUPPORT:
+        gate_sup = (
+            attempted_human_counts.get(cls, 0)
+            if (allow_subset and attempted_human_counts is not None)
+            else (exp_sup if (not allow_subset and expected_human_counts is not None) else None)
+        )
+        gate_label = "attempted items" if (allow_subset and attempted_human_counts is not None) else "human-labeled items"
+        if gate_sup is not None and gate_sup > 0 and matched_sup < gate_sup:
+            if gate_sup < MIN_CLASS_SUPPORT:
                 if matched_sup == 0:
                     unchecked.append(
-                        f"per-class recall for {cls!r}: unchecked (0/{exp_sup} scored; support < {MIN_CLASS_SUPPORT})"
+                        f"per-class recall for {cls!r}: unchecked (0/{gate_sup} {gate_label} scored; support < {MIN_CLASS_SUPPORT})"
                     )
                 else:
                     unchecked.append(
-                        f"per-class recall for {cls!r}: unchecked (support={matched_sup}/{exp_sup} < {MIN_CLASS_SUPPORT})"
+                        f"per-class recall for {cls!r}: unchecked (support={matched_sup}/{gate_sup} < {MIN_CLASS_SUPPORT})"
                     )
                 continue
             per_cls.setdefault(cls, stats)
             if matched_sup == 0:
                 collapsed.append(cls)
                 class_cov_failures.append(
-                    f"per-class coverage/recall collapse: human class {cls!r} has 0/{exp_sup} items scored"
+                    f"per-class coverage/recall collapse: human class {cls!r} has 0/{gate_sup} {gate_label} scored"
                 )
                 continue
-            if matched_sup / exp_sup < MIN_COVERAGE:
+            if matched_sup / gate_sup < MIN_COVERAGE:
                 class_cov_failures.append(
-                    f"per-class coverage incomplete for {cls!r}: {matched_sup}/{exp_sup} "
-                    f"({_fmt_pct_below(matched_sup / exp_sup, MIN_COVERAGE)}) human-labeled items scored (need at least {int(MIN_COVERAGE * 100)}%)"
+                    f"per-class coverage incomplete for {cls!r}: {matched_sup}/{gate_sup} "
+                    f"({_fmt_pct_below(matched_sup / gate_sup, MIN_COVERAGE)}) {gate_label} scored (need at least {int(MIN_COVERAGE * 100)}%)"
                 )
-            eff_recall = stats["tp"] / exp_sup
+            eff_recall = stats["tp"] / gate_sup
             if min_class_recall is None:
                 if eff_recall <= 0.0:
                     collapsed.append(cls)
@@ -1536,9 +1621,17 @@ def _evaluate_slices(matched, items_by_id, slice_fields, resolved_kind, seed, *,
                     )
                     if all_human_labels is not None else None
                 )
+                slice_att_counts = (
+                    collections.Counter(
+                        _normal_category(all_human_labels[iid])
+                        for iid in expected_ids_by_val[val] if iid in attempted_ids and iid in all_human_labels
+                    )
+                    if (allow_subset and attempted_ids is not None and all_human_labels is not None) else None
+                )
                 _, sub_sum = _evaluate_categorical(
                     sub, sub_seed, min_class_recall=min_class_recall, max_ece=max_ece, prob_requested=prob_requested,
                     expected_human_counts=slice_exp_counts, allow_subset=allow_subset,
+                    attempted_human_counts=slice_att_counts,
                 )
                 single_class = len(sub_sum["human_counts"]) < 2
                 non_modal = len(sub) - max(sub_sum["human_counts"].values())

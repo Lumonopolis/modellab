@@ -362,7 +362,7 @@ def test_load_eval_scores_auto_score_answer_explanation_ties_and_zeroed():
         ],
     }
     cat, src, events = scorer_check.load_eval_scores(log, hinted_kind="categorical")
-    assert src == "judge.eval:judge"
+    assert src == "judge.eval:judge (answer)"
     assert cat == {"i0": ("pass", "grader saw clean edges"), "i1": ("fail", "blurry")}
     assert {(e["id"], e["status"]) for e in events} == {("i2", "scorer_tie"), ("i3", "zeroed")}
 
@@ -1829,6 +1829,82 @@ def test_scorer_check_pass7_convergence_regressions(tmp_path):
     cls20 = [{"id": f"i{i}", "human": i % 20, "scorer": i % 20} for i in range(60)]
     _, cls20_sum = scorer_check.evaluate(cls20, kind="auto", seed=1)
     assert any("auto-inferred as ordinal" in u for u in cls20_sum["unchecked"])
+
+    # 11. Post-93d0477 regressions:
+    #     (a) constant binary judge with mismatched target/human encoding ("yes"/"no" vs 0/1) FAILS (never false-green!)
+    #     (b) missing all Inspect answers against human targets aborts in --use auto (never certifies constant judge)
+    #     (c) ordinal partial-credit [0,1] score with constant answer="5" FAILS closed
+    #     (d) GSM8K-style ordinal {0,1} human labels with numeric answer="42" keeps 0/1 score and PASSES
+    #     (e) confidence Score(value=0.83, answer="good") with non-numeric human labels uses "good" and PASSES
+    #     (f) non-correctness string verdict Score(value="unsafe", answer=<prose>) with target_is_human PASSES
+    #     (g) --allow-subset enforces per-class coverage on explicitly attempted classes (both overall and in slices)
+    h_bin = {f"i{i}": i % 2 for i in range(40)}
+    enc_const_log = {
+        "path": "enc.eval", "scorers": ["match"],
+        "rows": [{"id": f"i{i}", "epoch": 1, "error": None, "targets": ["yes" if i % 2 else "no"],
+                  "scores": {"match": {"value": 1.0 if i % 2 else 0.0, "raw": "C" if i % 2 else "I",
+                                       "values": None, "answer": "yes", "explanation": None}}} for i in range(40)],
+    }
+    ec_sc, ec_src, _ = scorer_check.load_eval_scores(enc_const_log, use="auto", hinted_kind="categorical", human_labels=h_bin)
+    assert "(answer)" in ec_src
+    _, ec_sum = scorer_check.evaluate([{"id": k, "human": h_bin[k], "scorer": ec_sc[k][0]} for k in h_bin], kind="categorical", seed=1)
+    assert ec_sum["passed"] is False
+
+    no_ans_corr = {
+        "path": "nac.eval", "scorers": ["s"],
+        "rows": [{"id": f"i{i}", "epoch": 1, "error": None, "targets": [str(i % 2)],
+                  "scores": {"s": {"value": float(i % 2), "raw": i % 2, "values": None, "answer": None, "explanation": None}}} for i in range(40)],
+    }
+    with pytest.raises(SystemExit, match="--use score"):
+        scorer_check.load_eval_scores(no_ans_corr, use="auto", hinted_kind="categorical", human_labels=h_bin)
+
+    ord_pc_log = {
+        "path": "ord_pc.eval", "scorers": ["dist"],
+        "rows": [{"id": f"i{i}", "epoch": 1, "error": None, "targets": [str((i % 5) + 1)],
+                  "scores": {"dist": {"value": 1.0 - abs(5 - ((i % 5) + 1)) / 5.0, "raw": 1.0 - abs(5 - ((i % 5) + 1)) / 5.0,
+                                      "values": None, "answer": "5", "explanation": None}}} for i in range(50)],
+    }
+    opc_sc, _, _ = scorer_check.load_eval_scores(ord_pc_log, use="auto", hinted_kind="ordinal", human_labels={f"i{i}": (i % 5) + 1 for i in range(50)})
+    _, opc_sum = scorer_check.evaluate([{"id": f"i{i}", "human": (i % 5) + 1, "scorer": opc_sc[f"i{i}"][0]} for i in range(50)], kind="ordinal", seed=1)
+    assert opc_sum["passed"] is False
+
+    gsm_log = {
+        "path": "gsm.eval", "scorers": ["match"],
+        "rows": [{"id": f"i{i}", "epoch": 1, "error": None, "targets": [str(100 + i)],
+                  "scores": {"match": {"value": float(i % 2), "raw": float(i % 2), "values": None, "answer": str(100 + i if i % 2 else 999 - i), "explanation": None}}} for i in range(40)],
+    }
+    gsm_sc, gsm_src, _ = scorer_check.load_eval_scores(gsm_log, use="auto", hinted_kind="ordinal", human_labels=h_bin)
+    assert "(score)" in gsm_src
+    _, gsm_sum = scorer_check.evaluate([{"id": k, "human": h_bin[k], "scorer": gsm_sc[k][0]} for k in h_bin], kind="ordinal", seed=1)
+    assert gsm_sum["passed"] is True
+
+    conf_log = {
+        "path": "conf.eval", "scorers": ["judge"],
+        "rows": [{"id": f"i{i}", "epoch": 1, "error": None, "targets": ["good" if i % 2 else "bad"],
+                  "scores": {"judge": {"value": 0.83 if i % 2 else 0.17, "raw": 0.83 if i % 2 else 0.17,
+                                       "values": None, "answer": "good" if i % 2 else "bad", "explanation": None}}} for i in range(40)],
+    }
+    cf_sc, _, _ = scorer_check.load_eval_scores(conf_log, use="auto", hinted_kind=None, human_labels={f"i{i}": "good" if i % 2 else "bad" for i in range(40)})
+    assert cf_sc["i1"][0] == "good"
+
+    verdict_log = {
+        "path": "verd.eval", "scorers": ["judge"],
+        "rows": [{"id": f"i{i}", "epoch": 1, "error": None, "targets": ["safe" if i % 2 else "unsafe"],
+                  "scores": {"judge": {"value": None, "raw": "safe" if i % 2 else "unsafe",
+                                       "values": None, "answer": f"Long model reply text {i}", "explanation": None}}} for i in range(40)],
+    }
+    vd_sc, _, _ = scorer_check.load_eval_scores(verdict_log, use="auto", hinted_kind="categorical", human_labels={f"i{i}": "safe" if i % 2 else "unsafe" for i in range(40)})
+    assert vd_sc["i0"][0] == "unsafe" and vd_sc["i1"][0] == "safe"
+
+    att_cls_h = {f"i{i}": ("A" if i < 47 else ("B" if i < 94 else "C")) for i in range(100)}
+    att_cls_m = [{"id": f"i{i}", "human": att_cls_h[f"i{i}"], "scorer": att_cls_h[f"i{i}"], "reason": None} for i in range(94)]
+    _, ac_sum = scorer_check.evaluate(
+        att_cls_m, kind="categorical", min_class_recall=0.9, allow_subset=True,
+        total_human_count=100, attempted_count=100, attempted_ids=set(att_cls_h),
+        all_human_labels=att_cls_h, seed=1,
+    )
+    assert ac_sum["passed"] is False and "c" in ac_sum["collapsed_classes"]
+
 
 
 
