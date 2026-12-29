@@ -339,3 +339,13 @@ def test_post_d276ce5_codex_regressions(tmp_path):
     res_one["findings"] = [{"run": "unknown-run", "kind": "loss_spike", "severity": "high", "detail": "synthetic"}]
     unm_html = train_forensics_html.render_html(result=res_one, analyses=an_one)
     assert '"ri":-1' in unm_html and "if(i<0||!D.runs[i])return;" in unm_html
+
+    # 12. Post-7eb894b Codex + Claude regressions: MLX-VLM spaced "Train Loss", PyTorch "Train Epoch: 1" not a metric,
+    #     and JSONL "time_elapsed" not false-matched by short token "ap".
+    vlm_sp = "\n".join(f"Training (iteration {i}):\n  Train Loss: {1.0 if i < 6 else 100.0}" for i in range(1, 7))
+    assert any(f["kind"] == "loss_spike" for f in train_forensics.audit([{"log": vlm_sp}])["findings"])
+    mnist_log = "Train Epoch: 1 [0/60000 (0%)] Loss: 2.30\nTrain Epoch: 2 [0/60000 (0%)] Loss: 0.51\n"
+    mnist_r = train_forensics.audit([{"log": mnist_log}])["runs"][0]
+    assert mnist_r["metric_names"] == [] and mnist_r["best_train_loss"]["value"] == pytest.approx(0.51)
+    te_jl = "\n".join(json.dumps({"step": s, "train_loss": 1.0 - 0.1 * s, "time_elapsed": float(s * 10)}) for s in range(1, 6))
+    assert "time_elapsed" not in train_forensics.audit([{"log": te_jl}])["runs"][0]["metric_names"]

@@ -58,7 +58,20 @@ _NON_METRIC_KEYS = _TRAIN_LOSS_KEYS | _VAL_LOSS_KEYS | _LR_KEYS | _SEC_KEYS | _E
 })
 _LOWER_BETTER_TOKENS = ("loss", "mae", "rmse", "mse", "err", "error", "wer", "cer", "perplexity", "ppl", "nll", "brier", "ece", "fp", "fpr", "fnr", "bias")
 _HIGHER_BETTER_TOKENS = ("acc", "accuracy", "f1", "iou", "map", "fmap", "auroc", "auc", "ap", "r2", "pearson", "spearman", "kendall", "kappa", "score", "recall", "precision", "measure", "exact", "bleu", "rouge")
-_DICT_METRIC_TOKENS = _LOWER_BETTER_TOKENS + _HIGHER_BETTER_TOKENS + ("grad_norm",)
+_DICT_METRIC_TOKENS = frozenset(_LOWER_BETTER_TOKENS + _HIGHER_BETTER_TOKENS + ("grad_norm",))
+_SPACED_SPLIT_PREFIX_RE = re.compile(r"^(?:train|tr|val|valid|validation|eval|test)\s+(.+)$", re.I)
+_STRUCTURAL_REMAINDERS = _AXIS_KEYS | _LR_KEYS | _SEC_KEYS | _ELAPSED_KEYS | _ITS_KEYS | _TOKS_KEYS | _MEM_KEYS | frozenset({"time", "batch", "batch_size", "samples", "n", "count"})
+
+
+def _normalize_kv_key(k):
+    """Normalize a parsed KV key; strip split prefixes before structural keys like 'Train Epoch' or 'Train lr'."""
+    s = k.strip()
+    if (m := _SPACED_SPLIT_PREFIX_RE.match(s)):
+        rem = re.sub(r"\s+", "_", m.group(1).strip())
+        if rem.lower() in _STRUCTURAL_REMAINDERS:
+            return rem, rem.lower()
+    norm_k = re.sub(r"\s+", "_", s)
+    return norm_k, norm_k.lower()
 
 
 _GB_TO_GIB = 1e9 / (1024**3)
@@ -216,10 +229,11 @@ def _extract_kv_from_dict(d):
         elif lk in _MEM_KEYS and rec["mem_gb"] is None:
             rec["mem_gb"] = v
         elif lk not in _NON_METRIC_KEYS:
+            lk_parts = [p for p in re.split(r"[^a-z0-9]+", lk) if p]
             if (
                 not math.isfinite(v)
                 or lk.startswith(("val_", "eval_", "valid_", "train_", "test_"))
-                or any(tok in lk for tok in _DICT_METRIC_TOKENS)
+                or any(p in _DICT_METRIC_TOKENS for p in lk_parts)
             ):
                 rec["metrics"][orig_k] = v
                 has_signal = True
@@ -312,14 +326,14 @@ def _parse_log_text(text, *, train_json=None):
             if kvs and in_mlx_lines_left > 0:
                 parsed_any = False
                 for k, v_str in kvs:
-                    lk = k.lower()
+                    norm_k, lk = _normalize_kv_key(k)
                     v = _to_float(v_str)
                     if v is None:
                         continue
                     parsed_any = True
-                    if lk in _TRAIN_LOSS_KEYS:
+                    if lk in _TRAIN_LOSS_KEYS and (in_mlx_block["train_loss"] is None or not math.isfinite(v)):
                         in_mlx_block["train_loss"] = v
-                    elif lk in _VAL_LOSS_KEYS:
+                    elif lk in _VAL_LOSS_KEYS and (in_mlx_block["val_loss"] is None or not math.isfinite(v)):
                         in_mlx_block["val_loss"] = v
                     elif lk in _LR_KEYS:
                         in_mlx_block["lr"] = v
@@ -330,8 +344,8 @@ def _parse_log_text(text, *, train_json=None):
                             in_mlx_block["tok_s"] = v
                     elif lk in _MEM_KEYS:
                         in_mlx_block["mem_gb"] = v * _GB_TO_GIB if math.isfinite(v) else v
-                    elif lk not in _NON_METRIC_KEYS:
-                        in_mlx_block["metrics"][k] = v
+                    elif lk not in _NON_METRIC_KEYS and lk != "time":
+                        in_mlx_block["metrics"][norm_k] = v
                 in_mlx_lines_left -= 1
                 if parsed_any:
                     continue
@@ -422,8 +436,7 @@ def _parse_log_text(text, *, train_json=None):
         }
         has_sig = False
         for k, v_str in kvs:
-            norm_k = re.sub(r"\s+", "_", k.strip())
-            lk = norm_k.lower()
+            norm_k, lk = _normalize_kv_key(k)
             v = _to_float(v_str)
             if v is None:
                 continue
@@ -445,7 +458,7 @@ def _parse_log_text(text, *, train_json=None):
                 rec["tok_s"] = v
             elif lk in _MEM_KEYS and rec["mem_gb"] is None:
                 rec["mem_gb"] = v
-            elif lk not in _NON_METRIC_KEYS:
+            elif lk not in _NON_METRIC_KEYS and lk != "time":
                 rec["metrics"][norm_k] = v
                 has_sig = True
 
