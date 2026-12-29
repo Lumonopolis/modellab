@@ -118,6 +118,7 @@ def _build_payload(result, analyses):
         vals = [p[1] for r in runs_out for p in r["ms"].get(mk, ())]
         m_hib[mk] = False if mk in ("val_loss", "train_loss") else TF._metric_higher_is_better(mk, vals)
 
+    name_to_ri = {r["name"]: r["i"] for r in runs_out}
     return {
         "passed": bool(result["passed"]),
         "n_findings": len(result["findings"]),
@@ -126,7 +127,7 @@ def _build_payload(result, analyses):
         "m_hib": m_hib,
         "def_m": default_metric,
         "ranking": (result.get("comparison") or {}).get("ranking") or [],
-        "findings": [{"r": f["run"], "k": f["kind"], "s": f["severity"], "d": f["detail"]} for f in result["findings"]],
+        "findings": [{"ri": name_to_ri.get(f["run"], -1), "r": f["run"], "k": f["kind"], "s": f["severity"], "d": f["detail"]} for f in result["findings"]],
         "unchecked": list(result.get("unchecked", [])),
         "exec": {
             "max_peak": max_peak,
@@ -216,7 +217,7 @@ const D=JSON.parse(document.getElementById("train-forensics-data").textContent);
 const $=s=>document.querySelector(s);
 const esc=s=>String(s==null?"":s).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const dur=s=>s==null?"—":(s<60?s.toFixed(1)+"s":(s<3600?(s/60).toFixed(1)+"m":(s/3600).toFixed(2)+"h"));
-const num=v=>v==null?"—":(Math.abs(v)>=100?v.toFixed(1):(Math.abs(v)>=1?v.toFixed(3):(Math.abs(v)<1e-3&&v!==0?v.toExponential(2):v.toFixed(4))));
+const num=v=>(typeof v!=="number"||!Number.isFinite(v))?"—":(Math.abs(v)>=100?v.toFixed(1):(Math.abs(v)>=1?v.toFixed(3):(Math.abs(v)<1e-3&&v!==0?v.toExponential(2):v.toFixed(4))));
 const S={hid:new Set(),hi:null,logY:false,metric:D.def_m,prof:"dur"};
 const visRuns=()=>D.runs.filter(r=>!S.hid.has(r.i));
 
@@ -349,13 +350,13 @@ function render(){
   h+=S.prof==="mem"?(memSeries.length?buildSVG("prof",memSeries,{xLabel:xLb,aria:"Memory profile"}):buildRamBars(vr)):buildSVG("prof",durSeries,{xLabel:xLb,aria:"Step duration profile",empty:"No per-step or per-epoch timing logged."});
   h+=`</section></div>`;
 
-  h+=`<section class="sec" id="sec-find"><div class="sec-h"><h2>Pathology Findings</h2><span class="meta">${D.n_findings} flag${D.n_findings===1?"":"s"}${S.hi!=null?` · highlighting ${esc(D.runs[S.hi].name)}`:""}</span></div>`;
+  h+=`<section class="sec" id="sec-find"><div class="sec-h"><h2>Pathology Findings</h2><span class="meta">${D.n_findings} flag${D.n_findings===1?"":"s"}${S.hi!=null&&D.runs[S.hi]?` · highlighting ${esc(D.runs[S.hi].name)}`:""}</span></div>`;
   if(!D.findings.length){
     h+=`<div class="empty">All audited checks passed cleanly across ${D.runs.length} run${D.runs.length===1?"":"s"}.</div>`;
   }else{
     h+=`<div class="flist">${D.findings.map(f=>{
-      const ri=D.runs.findIndex(r=>r.name===f.r);
-      return `<button class="fcard ${esc(f.s)}" data-hi="${ri}"><span class="chip ${f.s==="medium"?"warn":"bad"}">${esc(f.k)}</span><strong style="font-family:var(--mono);font-size:12px">${esc(f.r)}</strong><span style="font-size:13px">${esc(f.d)}</span></button>`;
+      const ri=typeof f.ri==="number"?f.ri:D.runs.findIndex(r=>r.name===f.r);
+      return `<button class="fcard ${esc(f.s)}"${ri>=0?` data-hi="${ri}"`:' disabled style="cursor:default"'}><span class="chip ${f.s==="medium"?"warn":"bad"}">${esc(f.k)}</span><strong style="font-family:var(--mono);font-size:12px">${esc(f.r)}</strong><span style="font-size:13px">${esc(f.d)}</span></button>`;
     }).join("")}</div>`;
   }
   h+=`</section>`;
@@ -376,7 +377,7 @@ document.addEventListener("click",e=>{
   const pr=e.target.closest("[data-prof]");
   if(pr){S.prof=pr.dataset.prof;render();return;}
   const hi=e.target.closest("[data-hi]");
-  if(hi){const i=Number(hi.dataset.hi);S.hi=S.hi===i?null:i;S.hid.delete(i);render();$("#sec-loss").scrollIntoView({behavior:"smooth"});}
+  if(hi){const i=Number(hi.dataset.hi);if(i<0||!D.runs[i])return;S.hi=S.hi===i?null:i;S.hid.delete(i);render();$("#sec-loss").scrollIntoView({behavior:"smooth"});}
 });
 document.addEventListener("change",e=>{if(e.target.id==="msel"){S.metric=e.target.value;render();}});
 document.addEventListener("mousemove",e=>{

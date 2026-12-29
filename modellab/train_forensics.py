@@ -34,13 +34,14 @@ _STEP_PREFIX_RE = re.compile(
     re.I,
 )
 _KV_RE = re.compile(
-    r"(?<![A-Za-z0-9_./-])([A-Za-z][A-Za-z0-9_.-]{0,40})\s*[:=]\s*([+-]?(?:\d[\d,]*(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?%?|[+-]?(?:nan|inf|infinity))(?![A-Za-z0-9_])",
+    r"(?<![A-Za-z0-9_./-])((?:(?:train|tr|val|valid|validation|eval|test)\s+)?[A-Za-z][A-Za-z0-9_.-]{0,40})\s*[:=]\s*([+-]?(?:\d[\d,]*(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?%?|[+-]?(?:nan|inf|infinity))(?![A-Za-z0-9_])",
     re.I,
 )
 _BARE_SEC_RE = re.compile(r"(?:^|[\s|])(\d+(?:\.\d+)?)s(?:\s*$|\s*\||\s*[\)\]])")
 _BEST_MARK_RE = re.compile(r"\*best\*|\bnew\s+best\b|\bsaved\s+best\b|\(best\)|\[best\]", re.I)
 _NAN_MSG_RE = re.compile(r"\b(?:nan|inf)\s+(?:loss|grad|gradient)\b|\b(?:loss|grad_norm|gradient)\s*(?:is|=|:)\s*(?:nan|[+-]?inf)\b", re.I)
-_PHASE_TAG_RE = re.compile(r"^\s*\[([A-Za-z0-9_.:-]{2,48})\]\s*")
+_PHASE_TAG_RE = re.compile(r"^\s*\[([A-Za-z][A-Za-z0-9_.-]{1,47})\]\s*")
+_LOG_LEVEL_TAGS = frozenset({"info", "debug", "warn", "warning", "error", "critical", "trace", "stdout", "stderr"})
 
 _TRAIN_LOSS_KEYS = frozenset({"train_loss", "tr_loss", "tr", "loss", "train/loss", "training_loss"})
 _VAL_LOSS_KEYS = frozenset({"val_loss", "eval_loss", "valid_loss", "vl", "val", "val/loss", "validation_loss"})
@@ -56,7 +57,8 @@ _NON_METRIC_KEYS = _TRAIN_LOSS_KEYS | _VAL_LOSS_KEYS | _LR_KEYS | _SEC_KEYS | _E
     "train_num_sequences", "train_num_vision_tokens", "samples", "n", "count", "batch", "batch_size",
 })
 _LOWER_BETTER_TOKENS = ("loss", "mae", "rmse", "mse", "err", "error", "wer", "cer", "perplexity", "ppl", "nll", "brier", "ece", "fp", "fpr", "fnr", "bias")
-_HIGHER_BETTER_TOKENS = ("acc", "accuracy", "f1", "iou", "map", "fmap", "auroc", "auc", "ap", "r2", "pearson", "spearman", "kendall", "kappa", "score", "recall", "precision", "measure", "exact")
+_HIGHER_BETTER_TOKENS = ("acc", "accuracy", "f1", "iou", "map", "fmap", "auroc", "auc", "ap", "r2", "pearson", "spearman", "kendall", "kappa", "score", "recall", "precision", "measure", "exact", "bleu", "rouge")
+_DICT_METRIC_TOKENS = _LOWER_BETTER_TOKENS + _HIGHER_BETTER_TOKENS + ("grad_norm",)
 
 
 _GB_TO_GIB = 1e9 / (1024**3)
@@ -217,7 +219,7 @@ def _extract_kv_from_dict(d):
             if (
                 not math.isfinite(v)
                 or lk.startswith(("val_", "eval_", "valid_", "train_", "test_"))
-                or any(tok in lk for tok in ("loss", "acc", "f1", "iou", "mae", "rmse", "mse", "wer", "cer", "brier", "ece", "map", "auc", "ppl", "perplexity", "grad_norm", "measure"))
+                or any(tok in lk for tok in _DICT_METRIC_TOKENS)
             ):
                 rec["metrics"][orig_k] = v
                 has_signal = True
@@ -397,7 +399,7 @@ def _parse_log_text(text, *, train_json=None):
             continue
 
         phase = None
-        if (pm := _PHASE_TAG_RE.match(line)):
+        if (pm := _PHASE_TAG_RE.match(line)) and pm.group(1).lower() not in _LOG_LEVEL_TAGS:
             phase = pm.group(1)
 
         trailing_dict, clean_line = _parse_trailing_dict(line)
@@ -420,14 +422,15 @@ def _parse_log_text(text, *, train_json=None):
         }
         has_sig = False
         for k, v_str in kvs:
-            lk = k.lower()
+            norm_k = re.sub(r"\s+", "_", k.strip())
+            lk = norm_k.lower()
             v = _to_float(v_str)
             if v is None:
                 continue
-            if lk in _TRAIN_LOSS_KEYS and rec["train_loss"] is None:
+            if lk in _TRAIN_LOSS_KEYS and (rec["train_loss"] is None or not math.isfinite(v)):
                 rec["train_loss"] = v
                 has_sig = True
-            elif lk in _VAL_LOSS_KEYS and rec["val_loss"] is None:
+            elif lk in _VAL_LOSS_KEYS and (rec["val_loss"] is None or not math.isfinite(v)):
                 rec["val_loss"] = v
                 has_sig = True
             elif lk in _LR_KEYS and rec["lr"] is None:
@@ -443,7 +446,7 @@ def _parse_log_text(text, *, train_json=None):
             elif lk in _MEM_KEYS and rec["mem_gb"] is None:
                 rec["mem_gb"] = v
             elif lk not in _NON_METRIC_KEYS:
-                rec["metrics"][k] = v
+                rec["metrics"][norm_k] = v
                 has_sig = True
 
         if trailing_dict:
@@ -579,8 +582,11 @@ def _parse_log_text(text, *, train_json=None):
     active_phase = None
     if len(uniq_phases) > 1:
         counts = {ph: sum(1 for pt in merged if pt.get("phase") == ph) for ph in uniq_phases}
-        active_phase = max(uniq_phases, key=lambda ph: (counts[ph], uniq_phases.index(ph)))
-        merged = [pt for pt in merged if pt.get("phase") == active_phase]
+        if max(counts.values()) >= 2:
+            active_phase = max(uniq_phases, key=lambda ph: (counts[ph], uniq_phases.index(ph)))
+            merged = [pt for pt in merged if pt.get("phase") == active_phase]
+        else:
+            uniq_phases = []
 
     # Derive per-unit duration from cumulative elapsed_s (normalized by step/epoch delta dx so changing log frequency never fakes throttling).
     prev_el, prev_x = None, None
@@ -864,8 +870,10 @@ def _analyze_run(loaded, *, metric=None):
         if len(post) >= 6:
             m_start = statistics.median(v for _, v in post[:3])
             m_end = statistics.median(v for _, v in post[-3:])
-            inc_steps = sum(1 for a, b in zip(post, post[1:]) if b[1] >= a[1] - 1e-6)
-            if m_start > 0 and (m_end - m_start) >= 1.5 and (m_end / m_start) >= 1.25 and inc_steps / (len(post) - 1) >= 0.70:
+            non_dec = sum(1 for a, b in zip(post, post[1:]) if b[1] >= a[1] - 1e-6)
+            strict_inc = sum(1 for a, b in zip(post, post[1:]) if b[1] > a[1] + 1e-4)
+            min_inc = max(3, int(math.ceil((len(post) - 1) * 0.40)))
+            if m_start > 0 and (m_end - m_start) >= 1.5 and (m_end / m_start) >= 1.25 and non_dec / (len(post) - 1) >= 0.70 and strict_inc >= min_inc:
                 anomalies.append({"x": post[-1][0], "kind": "memory_leak_growth", "detail": f"mem grew {m_start:.2f} -> {m_end:.2f} GiB"})
                 flags.append({
                     "run": label, "kind": "memory_leak_growth", "severity": "high",

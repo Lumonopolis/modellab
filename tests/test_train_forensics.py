@@ -306,3 +306,36 @@ def test_post_d276ce5_codex_regressions(tmp_path):
     wer_html = train_forensics_html.render_html([{"log": wer_log}])
     wer_p = json.loads(re.search(r'<script type="application/json" id="train-forensics-data">([\s\S]*?)</script>', wer_html).group(1))
     assert wer_p["m_hib"]["val_wer"] is False
+
+    # 11. Post-b0d5cd6 Claude regressions: ISO timestamp prefixes, one-time peak memory step jump,
+    #     space-separated "Train Loss: ... Val Loss: ...", JSONL recall/score metrics, and unmatched finding ri guard.
+    ts_log = "\n".join(
+        f"[2026-12-29T10:00:{ep:02d}] epoch {ep} train_loss={2.0 - 0.15 * ep:.2f} val_loss={2.1 - 0.2 * ep if ep <= 3 else 1.5 + 0.15 * (ep - 3):.2f} sec={30 if ep <= 4 else 65}"
+        for ep in range(1, 9)
+    )
+    ts_kinds = {f["kind"] for f in train_forensics.audit([{"log": ts_log}])["findings"]}
+    assert {"overfit_divergence", "step_time_throttling"} <= ts_kinds
+
+    one_jump = "\n".join(
+        f"Iter {10 * i}: Train loss {1.5 - 0.05 * i:.3f}, Learning Rate 1e-5, It/sec 1.0, Tokens/sec 500, Peak mem {10 if i <= 5 else 14} GB"
+        for i in range(1, 11)
+    )
+    assert not any(f["kind"] == "memory_leak_growth" for f in train_forensics.audit([{"log": one_jump}])["findings"])
+
+    sp_kv = "\n".join([
+        "Epoch 1: Val Loss: 0.70, Train Loss: 0.50, Train Acc: 0.90, Val Acc: 0.80",
+        "Epoch 2: Train Loss: 0.40, Val Loss: 0.60, Train Acc: 0.92, Val Acc: 0.84",
+    ])
+    sp_r = train_forensics.audit([{"log": sp_kv}])["runs"][0]
+    assert sp_r["best_train_loss"]["value"] == pytest.approx(0.40) and sp_r["best_val_loss"]["value"] == pytest.approx(0.60)
+
+    rec_jl = "\n".join(json.dumps({"step": s * 10, "loss": 1.0 - 0.1 * s, "recall": 0.5 + 0.05 * s, "score": 0.4 + 0.05 * s}) for s in range(1, 7))
+    rec_r = train_forensics.audit([{"log": rec_jl}], metric="recall")["runs"][0]
+    assert rec_r["primary_metric"]["name"] == "recall" and rec_r["primary_metric"]["best_value"] == pytest.approx(0.8)
+    assert "score" in rec_r["metric_names"]
+
+    # Unmatched finding run name renders disabled card (ri=-1) without crashing render()
+    res_one, an_one = train_forensics._audit_with_runs([{"name": "only", "log": "Ep 1 tr=1.0\nEp 2 tr=0.8\n"}])
+    res_one["findings"] = [{"run": "unknown-run", "kind": "loss_spike", "severity": "high", "detail": "synthetic"}]
+    unm_html = train_forensics_html.render_html(result=res_one, analyses=an_one)
+    assert '"ri":-1' in unm_html and "if(i<0||!D.runs[i])return;" in unm_html
