@@ -390,7 +390,7 @@ def _load_set(spec, cache, *, split_field=None, key_fields=None, allow_auto_spli
     pane_fields = list(dict.fromkeys(pane_fields))
     hash_fields = list(dict.fromkeys(key_fields)) if key_fields else pane_fields
     ignore = {"id"} | ({active_split} if active_split else set())
-    root, mkeys, seen_media, records = base_folder.resolve(), set(), set(), []
+    root, mkeys, seen_media, records, empty_key_n = base_folder.resolve(), set(), set(), [], 0
     for no, item in scanned:
         iid = item["id"]
         for field in pane_fields:
@@ -406,9 +406,16 @@ def _load_set(spec, cache, *, split_field=None, key_fields=None, allow_auto_spli
                                       mkeys, mshas, seen_media, fails, warns, unchecked)
         payload = {k: norm[k] for k in hash_fields if k in norm and k not in ignore} if hash_fields else {k: v for k, v in norm.items() if k not in ignore}
         sval = item.get(active_split) if active_split else None
+        if key_fields and (not payload or all(v is None or (isinstance(v, str) and not v.strip()) for v in payload.values())):
+            content_hash = None
+            empty_key_n += 1
+        else:
+            content_hash = _hash_json(payload)
         records.append({"id": iid, "line": no, "item": item, "norm": norm,
                         "split": _norm_split(sval) if _valid_split(sval) else None,
-                        "content_hash": _hash_json(payload), "media_shas": list(dict.fromkeys(mshas))})
+                        "content_hash": content_hash, "media_shas": list(dict.fromkeys(mshas))})
+    if empty_key_n:
+        unchecked.append(f"key_fields({','.join(key_fields)}): {empty_key_n} item(s) had null/blank key values and were skipped from content-leakage hashing")
     if frozen and manifest_media is not None:
         if unlisted_media := sorted(seen_media - manifest_media):
             fails.append(_issue("corrupt_manifest", f"referenced media omitted from manifest.json: {', '.join(unlisted_media[:6])}", media=unlisted_media[:10]))
@@ -679,7 +686,7 @@ def audit(spec, *, against=(), split_field=None, label_field=None, key_fields=()
         o_hfields = [k for k in other["hash_fields"] if k not in ({"id"} | ({active_split} if active_split else set()))]
         same_schema = set(p_hfields) == set(o_hfields)
         single_renamed = (not norm_keys and not same_schema and len(p_hfields) == 1 and len(o_hfields) == 1)
-        common_fields = [k for k in p_hfields if k in set(o_hfields)] if (not norm_keys and not same_schema) else []
+        common_fields = [k for k in p_hfields if k in set(o_hfields) and k not in shared_media] if (not norm_keys and not same_schema) else []
         if not norm_keys and not same_schema and p_hfields and o_hfields:
             mode_note = "comparing sole pane value" if single_renamed else (f"comparing shared fields {common_fields}" if common_fields else "skipping text content hash (pass --key-fields to align)")
             warns.append(_issue("against_schema_mismatch", f"--against {oname} pane fields {o_hfields} differ from {p_hfields}; {mode_note}", against=oname))

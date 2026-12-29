@@ -662,32 +662,21 @@ def load_eval_scores(log, *, scorer=None, use="auto", hinted_kind=None, human_vo
     raw_vocab = set(all_raws)
     ans_vocab = set(all_ans)
     norm_hv = {_normal_category(v) for v in human_vocab} if human_vocab is not None else None
-    grade_map = {}
+    target_vocab = {
+        _normal_category(t)
+        for row in log.get("rows", [])
+        for t in (row.get("targets") if isinstance(row.get("targets"), list) else ([row["target"]] if row.get("target") is not None else []))
+        if isinstance(t, (str, int, float, bool)) and str(t).strip() != ""
+    }
     prefer_grade = False
+    # Never remap C/I grades into arbitrary semantic labels (yes/no, true/false, 1/0) because C means "matches target",
+    # not "positive class"; only select raw grades directly when human labels themselves are grades and targets are not.
     if use == "auto" and has_letter_grades and raw_vocab:
         if norm_hv is not None:
             ans_match_rate = (sum(a in norm_hv for a in all_ans) / len(all_ans)) if all_ans else 0.0
-            if ans_match_rate < 0.25:
-                if raw_vocab & norm_hv:
-                    prefer_grade = True
-                elif raw_vocab <= {"c", "i", "p", "n"}:
-                    if norm_hv <= {"correct", "incorrect", "partial", "noanswer"}:
-                        prefer_grade = True
-                        grade_map = {"c": "correct", "i": "incorrect", "p": "partial", "n": "noanswer"}
-                    elif norm_hv <= {"true", "false"}:
-                        prefer_grade = True
-                        grade_map = {"c": "true", "i": "false", "n": "false"}
-                    elif norm_hv <= {"1", "0", "0.5"}:
-                        prefer_grade = True
-                        grade_map = {"c": 1, "i": 0, "p": 0.5, "n": 0}
-                    elif norm_hv <= {"yes", "no"}:
-                        prefer_grade = True
-                        grade_map = {"c": "yes", "i": "no", "n": "no"}
-                    elif norm_hv <= {"pass", "fail"}:
-                        prefer_grade = True
-                        grade_map = {"c": "pass", "i": "fail", "n": "fail"}
-        elif ans_vocab and all(r in _VALID_INSPECT_STR_GRADES for r in raw_vocab):
-            # Direct Python calls on stock Inspect model_graded_qa/fact carry prose replies in answer and grades in raw.
+            if ans_match_rate < 0.25 and (raw_vocab & norm_hv) and not (target_vocab & norm_hv):
+                prefer_grade = True
+        elif ans_vocab and all(r in _VALID_INSPECT_STR_GRADES for r in raw_vocab) and not (target_vocab & raw_vocab):
             prose_ans = sum(1 for a in all_ans if " " in a or len(a) > 15)
             if prose_ans > len(all_ans) / 2:
                 prefer_grade = True
@@ -724,8 +713,7 @@ def load_eval_scores(log, *, scorer=None, use="auto", hinted_kind=None, human_vo
         def _pick_categorical(run, *, strict_answer=False):
             _, num_val, raw_val, ans, _ = run
             if prefer_grade and not strict_answer and raw_val not in (None, ""):
-                norm_r = _normal_category(raw_val)
-                return grade_map.get(norm_r, raw_val)
+                return raw_val
             if ans not in (None, ""):
                 return ans
             if strict_answer:
@@ -967,17 +955,23 @@ def evaluate(matched, *, kind="auto", hinted_kind=None, seed=1,
     return items, summary
 
 
+def _align_bool_binary(humans, scorers):
+    """Align normalized boolean true/false labels with binary 1/0 tokens item-by-item when vocabularies are disjoint."""
+    hset, sset = set(humans), set(scorers)
+    if not (hset & sset):
+        if hset <= {"true", "false"} and (sset & {"0", "1"}):
+            return [("true" if s == "1" else ("false" if s == "0" else s)) for s in scorers]
+        if hset <= {"0", "1"} and (sset & {"true", "false"}):
+            return [("1" if s == "true" else ("0" if s == "false" else s)) for s in scorers]
+    return scorers
+
+
 def _evaluate_categorical(matched, seed, *, min_class_recall=None, max_ece=None, prob_requested=False,
                           expected_human_counts=None, allow_subset=False):
     n = len(matched)
     _check_human_label_collisions([m["human"] for m in matched])
     humans = [_normal_category(m["human"]) for m in matched]
-    scorers = [_normal_category(m["scorer"]) for m in matched]
-    # Align boolean true/false with binary 1/0 when one side is purely boolean and the other is purely 0/1.
-    if all(isinstance(m["human"], bool) for m in matched) and set(scorers) <= {"0", "1"}:
-        scorers = ["true" if s == "1" else "false" for s in scorers]
-    elif all(isinstance(m["scorer"], bool) for m in matched) and set(humans) <= {"0", "1"}:
-        scorers = ["1" if s == "true" else "0" for s in scorers]
+    scorers = _align_bool_binary(humans, [_normal_category(m["scorer"]) for m in matched])
     agreement = sum(h == s for h, s in zip(humans, scorers)) / n
     bal_acc = balanced_accuracy(humans, scorers)
     kappa = cohen_kappa(humans, scorers)
@@ -1613,8 +1607,8 @@ def _evaluate_swap(matched, swap_scores, seed, *, swap_mode="auto", max_flip_rat
 
     n = len(paired)
     humans = all_human_labels
-    fwds = [f for _, _, f, _ in paired]
-    swps_raw = [s for _, _, _, s in paired]
+    fwds = _align_bool_binary(humans, [f for _, _, f, _ in paired])
+    swps_raw = _align_bool_binary(humans, [s for _, _, _, s in paired])
     swps_canon = [scorer_metrics.unswap_label(s, pair) for s in swps_raw]
 
     flips = [1.0 if f != sc else 0.0 for f, sc in zip(fwds, swps_canon)]

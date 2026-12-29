@@ -775,6 +775,26 @@ def test_gold_audit_pass7_convergence_regressions(tmp_path):
     r_arr = gold_audit.audit(p_arr)
     assert r_arr["passed"] is False and any(f["kind"] == "split_media_leakage" for f in r_arr["failures"])
 
+    # 4. --against schema mismatch excludes --shared-media-fields; null/blank --key-fields values never collide as fake leakage!
+    ref_tr, ref_te = tmp_path / "ref-tr", tmp_path / "ref-te"
+    for d, iid, fld, txt in ((ref_tr, "a", "prompt", "Count cars"), (ref_te, "b", "question", "Read sign")):
+        d.mkdir()
+        (d / "ref.png").write_bytes(b"\x89PNGref" + b"0" * 32)
+        (d / "task.toml").write_text(f'[[pane]]\nfield = "ref"\nshow = "image"\n[[pane]]\nfield = "{fld}"\nshow = "text"\n')
+        (d / "items.jsonl").write_text(json.dumps({"id": iid, "ref": {"file": "ref.png"}, fld: txt}) + "\n")
+    r_sh = gold_audit.audit(ref_tr, against=[ref_te], shared_media_fields=["ref"])
+    assert r_sh["passed"] is True
+
+    null_kf = tmp_path / "null-kf"
+    null_kf.mkdir()
+    (null_kf / "task.toml").write_text('[[pane]]\nfield = "text"\nshow = "text"\n')
+    (null_kf / "items.jsonl").write_text(
+        '{"id": "a0", "split": "train", "text": "one", "source_doc": null}\n'
+        '{"id": "a1", "split": "test", "text": "two", "source_doc": ""}\n'
+    )
+    r_nkf = gold_audit.audit(null_kf, key_fields=["source_doc"])
+    assert r_nkf["passed"] is True and any("null/blank key values" in u for u in r_nkf["unchecked"])
+
 
 
 

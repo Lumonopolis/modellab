@@ -1663,11 +1663,12 @@ def test_scorer_check_pass7_convergence_regressions(tmp_path):
     ep_sc, _, _ = scorer_check.load_eval_scores(ep_log, use="auto")
     assert ep_sc["x"] == ("a", "I choose A")
 
-    # 6. Stock Inspect model_graded_qa/fact (raw="C"/"I", answer=prose completion) selects grade in --use auto
+    # 6. Stock Inspect model_graded_qa/fact (raw="C"/"I", answer=prose completion) selects grade in --use auto ONLY when
+    #    human labels are grades and Inspect targets are NOT human labels (so a constant judge on includes()/match() NEVER gets false-green PASS!)
     mg_log = {
         "path": "mg.eval", "scorers": ["model_graded_qa"],
         "rows": [
-            {"id": f"i{i}", "epoch": 1, "error": None,
+            {"id": f"i{i}", "epoch": 1, "error": None, "targets": [f"Ref {i}"],
              "scores": {"model_graded_qa": {"value": 1.0 if i % 2 == 0 else 0.0, "raw": "C" if i % 2 == 0 else "I",
                                             "values": None, "answer": f"The model answered question {i} with detailed reasoning.", "explanation": "ok"}}}
             for i in range(20)
@@ -1675,8 +1676,22 @@ def test_scorer_check_pass7_convergence_regressions(tmp_path):
     }
     mg_ci, _, _ = scorer_check.load_eval_scores(mg_log, use="auto", human_vocab={"C", "I"})
     assert mg_ci["i0"][0] == "C" and mg_ci["i1"][0] == "I"
-    mg_corr, _, _ = scorer_check.load_eval_scores(mg_log, use="auto", human_vocab={"correct", "incorrect"})
-    assert mg_corr["i0"][0] == "correct" and mg_corr["i1"][0] == "incorrect"
+
+    const_inc_log = {
+        "path": "const.eval", "scorers": ["includes"],
+        "rows": [
+            {"id": f"i{i}", "epoch": 1, "error": None, "targets": ["yes" if i < 20 else "no"],
+             "scores": {"includes": {"value": 1.0 if i < 20 else 0.0, "raw": "C" if i < 20 else "I",
+                                     "values": None, "answer": "Yes, the response meets all criteria.", "explanation": None}}}
+            for i in range(40)
+        ],
+    }
+    const_sc, _, _ = scorer_check.load_eval_scores(const_inc_log, use="auto", human_vocab={"yes", "no"})
+    _, const_sum = scorer_check.evaluate(
+        [{"id": f"i{i}", "human": ("yes" if i < 20 else "no"), "scorer": const_sc[f"i{i}"][0]} for i in range(40)],
+        kind="categorical", seed=1,
+    )
+    assert const_sum["passed"] is False
 
     # 7. --swap position mode permits valid human classes like Chatbot Arena 'tie (bothbad)' and MT-Bench 'C' without false-red
     arena_h = (["model_a"] * 12) + (["model_b"] * 12) + (["tie (bothbad)"] * 6)
@@ -1686,27 +1701,13 @@ def test_scorer_check_pass7_convergence_regressions(tmp_path):
     assert arena_sum["passed"] is True and arena_sum["swap"]["flip_rate"] == 0.0
 
     # 8. Post-edit regressions: single stray swap output doesn't count valid Arena ties as unexpected;
-    #    single overlapping numeric answer ("1") or partial "P" grade doesn't disable --use auto grade selection;
-    #    winning epoch with explanation=None never inherits losing epoch's explanation; bool True/False matches 1/0 scorer.
+    #    winning epoch with explanation=None never inherits losing epoch's explanation;
+    #    bool True/False aligns with 1/0 across 1-error outputs, multi-epoch .eval votes, and canonical --swap!
     arena_h100 = (["model_a"] * 40) + (["model_b"] * 40) + (["tie (bothbad)"] * 20)
     arena_m100 = [{"id": f"a{i}", "human": h, "scorer": ("invalid" if i == 0 else h)} for i, h in enumerate(arena_h100)]
     arena_sw100 = {f"a{i}": ("model_b" if h == "model_a" else ("model_a" if h == "model_b" else h), None) for i, h in enumerate(arena_h100)}
     _, a100_sum = scorer_check.evaluate(arena_m100, swap_scores=arena_sw100, swap_mode="auto", seed=1)
     assert a100_sum["passed"] is True
-
-    mg_overlap = {
-        "path": "mg_ov.eval", "scorers": ["model_graded_qa"],
-        "rows": [
-            {"id": f"i{i}", "epoch": 1, "error": None,
-             "scores": {"model_graded_qa": {"value": 1.0 if i % 2 else 0.0, "raw": "P" if i == 3 else ("C" if i % 2 else "I"),
-                                            "values": None, "answer": "1" if i == 1 else f"The answer is {i + 10}.", "explanation": "ok"}}}
-            for i in range(40)
-        ],
-    }
-    ov_01, _, _ = scorer_check.load_eval_scores(mg_overlap, use="auto", human_vocab={0, 1})
-    assert ov_01["i0"][0] == 0 and ov_01["i1"][0] == 1 and ov_01["i3"][0] == 0.5
-    ov_yn, _, _ = scorer_check.load_eval_scores(mg_overlap, use="auto", human_vocab={"yes", "no"})
-    assert ov_yn["i0"][0] == "no" and ov_yn["i1"][0] == "yes"
 
     ep_null_exp = {
         "path": "ep_n.eval", "scorers": ["judge"],
@@ -1718,9 +1719,23 @@ def test_scorer_check_pass7_convergence_regressions(tmp_path):
     }
     assert scorer_check.load_eval_scores(ep_null_exp, use="auto")[0]["x"] == ("a", None)
 
-    bool_vs_01 = _matched([(True, 1)] * 20 + [(False, 0)] * 20)
-    _, bv_sum = scorer_check.evaluate(bool_vs_01, kind="categorical", seed=1)
-    assert bv_sum["passed"] is True and bv_sum["metrics"]["agreement"] == pytest.approx(1.0)
+    bool_1bad = _matched([(True, "unparseable")] + [(True, 1)] * 49 + [(False, 0)] * 50)
+    _, b1_sum = scorer_check.evaluate(bool_1bad, kind="categorical", seed=1)
+    assert b1_sum["passed"] is True and b1_sum["metrics"]["agreement"] == pytest.approx(0.99)
+
+    ep_bool_log = {
+        "path": "ep_b.eval", "scorers": ["j"],
+        "rows": [{"id": f"i{i}", "epoch": ep, "error": None, "scores": {"j": {"value": float(i % 2), "raw": bool(i % 2), "values": None, "answer": None, "explanation": None}}}
+                 for i in range(40) for ep in (1, 2)],
+    }
+    ep_b_sc, _, _ = scorer_check.load_eval_scores(ep_bool_log, use="auto", hinted_kind="categorical")
+    _, ep_b_sum = scorer_check.evaluate([{"id": f"i{i}", "human": i % 2, "scorer": ep_b_sc[f"i{i}"][0]} for i in range(40)], kind="categorical", seed=1)
+    assert ep_b_sum["passed"] is True and ep_b_sum["metrics"]["agreement"] == pytest.approx(1.0)
+
+    sw_bool = [{"id": f"i{i}", "human": bool(i % 2), "scorer": i % 2} for i in range(40)]
+    sw_bool_map = {f"i{i}": (i % 2, None) for i in range(40)}
+    _, sw_b_sum = scorer_check.evaluate(sw_bool, kind="categorical", swap_scores=sw_bool_map, swap_mode="canonical", seed=1)
+    assert sw_b_sum["passed"] is True and sw_b_sum["swap"]["forward_agreement"] == pytest.approx(1.0)
 
 
 
