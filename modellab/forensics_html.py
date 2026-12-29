@@ -8,6 +8,39 @@ from . import forensics as F
 _IMG_EXTS = frozenset({".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".tif", ".tiff"})
 _THINK_TAG_RE = re.compile(r"<(think|thinking|thought|reasoning)>([\s\S]*?)</\1>", re.I)
 _THINK_OPEN_RE = re.compile(r"<(?:think|thinking|thought|reasoning)>([\s\S]*)$", re.I)
+_PIL_IMAGE = False  # False=unloaded, None=unavailable, module=PIL.Image
+
+
+def _get_pil_image():
+    global _PIL_IMAGE
+    if _PIL_IMAGE is not False:
+        return _PIL_IMAGE
+    try:
+        from PIL import Image
+        _PIL_IMAGE = Image
+        return _PIL_IMAGE
+    except ImportError:
+        pass
+    # bin/modellab starts with `python3 -S` for fast CLI startup; load site-packages lazily only when encoding thumbnails.
+    try:
+        import site
+        site.main()
+        from PIL import Image
+        _PIL_IMAGE = Image
+    except Exception:
+        _PIL_IMAGE = None
+    return _PIL_IMAGE
+
+
+def _is_valid_image_bytes(raw):
+    if not raw or len(raw) < 8:
+        return False
+    return (
+        raw.startswith(b"\x89PNG\r\n\x1a\n")
+        or raw.startswith(b"\xff\xd8\xff")
+        or raw.startswith((b"GIF87a", b"GIF89a"))
+        or (len(raw) >= 12 and raw[:4] == b"RIFF" and raw[8:12] == b"WEBP")
+    )
 
 
 def _safe_json_for_script(obj):
@@ -40,14 +73,36 @@ def _split_think(reply, explicit_thinking=""):
     return think_str[:1200], vis[:1200]
 
 
+def _is_within(path, roots):
+    try:
+        rp = path.resolve(strict=True)
+    except OSError:
+        return False
+    return any(rp.is_relative_to(root) for root in roots)
+
+
 def _build_image_index(runs, gold_dir=None):
-    """Index nearby image directories (bounded depth) for bare-filename image_path refs."""
-    by_name = {}
+    """Collect trusted media roots and bounded relative/unique-basename lookup maps."""
+    trusted_roots = []
     search_roots = []
+
+    def _add_root(d, *, index_images=True):
+        try:
+            rd = Path(d).resolve(strict=True)
+        except OSError:
+            return
+        if rd.is_dir():
+            if rd not in trusted_roots:
+                trusted_roots.append(rd)
+            if index_images and rd not in search_roots:
+                search_roots.append(rd)
+
     if gold_dir is not None:
         gd = Path(gold_dir)
-        search_roots.extend([gd, gd / "media"])
-    seen_dirs = set()
+        _add_root(gd, index_images=True)
+        _add_root(gd / "media", index_images=True)
+
+    seen_anc = set()
     for run in runs:
         src = run.get("source")
         if not src or src == "<memory>":
@@ -55,25 +110,28 @@ def _build_image_index(runs, gold_dir=None):
         p = Path(src)
         if not p.exists():
             continue
-        cur = p.parent.resolve()
+        log_parent = p.parent
+        _add_root(log_parent, index_images=False)
+        cur = log_parent.resolve()
         for _ in range(4):
-            if cur not in seen_dirs:
-                seen_dirs.add(cur)
+            if cur not in seen_anc:
+                seen_anc.add(cur)
                 img_dir = cur / "images"
                 if img_dir.is_dir():
-                    search_roots.append(img_dir)
+                    _add_root(img_dir, index_images=True)
             if cur.parent == cur:
                 break
             cur = cur.parent
+
+    by_rel = {}
+    by_name = {}  # name -> Path if unique across search_roots, None if ambiguous
     indexed = 0
     for root in search_roots:
-        if not root.is_dir():
-            continue
         stack = [(root, 0)]
         while stack and indexed < 8000:
             d, depth = stack.pop()
             try:
-                entries = list(d.iterdir())
+                entries = sorted(d.iterdir(), key=lambda x: x.name)
             except OSError:
                 continue
             for ent in entries:
@@ -81,47 +139,60 @@ def _build_image_index(runs, gold_dir=None):
                     continue
                 if ent.is_dir() and depth < 3:
                     stack.append((ent, depth + 1))
-                elif ent.is_file() and ent.suffix.lower() in _IMG_EXTS:
-                    by_name.setdefault(ent.name, ent)
+                elif ent.is_file() and ent.suffix.lower() in _IMG_EXTS and _is_within(ent, trusted_roots):
+                    rp = ent.resolve()
+                    rel = rp.relative_to(root).as_posix()
+                    by_rel.setdefault(rel, rp)
+                    by_rel.setdefault(f"{root.name}/{rel}", rp)
+                    prev = by_name.get(ent.name, False)
+                    if prev is False:
+                        by_name[ent.name] = rp
+                    elif prev != rp:
+                        by_name[ent.name] = None
                     indexed += 1
-    return by_name
+    return trusted_roots, by_rel, by_name
 
 
-def _resolve_image_path(ref, *, log_dir=None, gold_dir=None, img_index=None):
+def _resolve_image_path(ref, *, log_dir=None, gold_dir=None, trusted_roots=(), by_rel=None, by_name=None):
     if not isinstance(ref, str) or not ref.strip() or ref.startswith("data:image/"):
         return None
     s = ref.strip()
     if s.startswith(("http://", "https://", "attachment://")) or "\x00" in s:
         return None
     p = Path(s)
-    if p.suffix.lower() not in _IMG_EXTS:
+    if p.suffix.lower() not in _IMG_EXTS or not trusted_roots:
         return None
     cands = []
     if p.is_absolute():
         cands.append(p)
     else:
+        rel_posix = p.as_posix().lstrip("./")
         if gold_dir is not None:
             cands.extend([Path(gold_dir) / p, Path(gold_dir) / "media" / p.name])
         if log_dir is not None:
-            cur = Path(log_dir)
-            for _ in range(4):
-                cands.append(cur / p)
-                if cur.parent == cur:
-                    break
-                cur = cur.parent
+            cands.append(Path(log_dir) / p)
+        if by_rel and rel_posix in by_rel:
+            cands.append(by_rel[rel_posix])
+        for root in trusted_roots:
+            cands.append(root / p)
     for cand in cands:
-        try:
-            if cand.is_file():
-                return cand
-        except OSError:
-            continue
-    if img_index and p.name in img_index:
-        return img_index[p.name]
+        if _is_within(cand, trusted_roots):
+            try:
+                rp = cand.resolve(strict=True)
+                if rp.is_file():
+                    return rp
+            except OSError:
+                continue
+    # Unique bare-filename fallback ONLY when ref has no directory component (or exact relative missed) and basename is unambiguous.
+    if not p.is_absolute() and len(p.parts) == 1 and by_name and by_name.get(p.name) is not None:
+        rp = by_name[p.name]
+        if _is_within(rp, trusted_roots):
+            return rp
     return None
 
 
-def _encode_thumb(ref, *, log_dir=None, gold_dir=None, img_index=None, max_px=360, cache=None):
-    """Return (thumb_id, data_uri) or (None, None) for an image ref or data URI."""
+def _encode_thumb(ref, *, log_dir=None, gold_dir=None, trusted_roots=(), by_rel=None, by_name=None, max_px=340, cache=None):
+    """Return (thumb_id, data_uri) or (None, None) for a validated image ref or data URI."""
     if not isinstance(ref, str) or not ref.strip():
         return None, None
     s = ref.strip()
@@ -139,6 +210,8 @@ def _encode_thumb(ref, *, log_dir=None, gold_dir=None, img_index=None, max_px=36
             raw_bytes = base64.b64decode(m.group(2), validate=False)
         except (ValueError, OSError):
             return None, None
+        if not _is_valid_image_bytes(raw_bytes):
+            return None, None
         if len(raw_bytes) <= 45_000 and mime in ("image/png", "image/jpeg", "image/webp", "image/gif"):
             tid = hashlib.sha256(raw_bytes).hexdigest()[:12]
             res = (tid, f"data:{mime};base64,{base64.b64encode(raw_bytes).decode('ascii')}")
@@ -146,7 +219,10 @@ def _encode_thumb(ref, *, log_dir=None, gold_dir=None, img_index=None, max_px=36
                 cache[key] = res
             return res
     else:
-        path = _resolve_image_path(s, log_dir=log_dir, gold_dir=gold_dir, img_index=img_index)
+        path = _resolve_image_path(
+            s, log_dir=log_dir, gold_dir=gold_dir,
+            trusted_roots=trusted_roots, by_rel=by_rel, by_name=by_name,
+        )
         if path is None:
             return None, None
         key = f"path:{path}"
@@ -158,32 +234,36 @@ def _encode_thumb(ref, *, log_dir=None, gold_dir=None, img_index=None, max_px=36
             raw_bytes = path.read_bytes()
         except OSError:
             return None, None
+        if not _is_valid_image_bytes(raw_bytes):
+            return None, None
         mime = mimetypes.guess_type(path.name)[0] or "image/png"
 
     tid = hashlib.sha256(raw_bytes).hexdigest()[:12]
     data_uri = None
-    try:
-        from PIL import Image
-        with Image.open(io.BytesIO(raw_bytes)) as im:
-            im.thumbnail((max_px, max_px))
-            if im.mode not in ("RGB", "L"):
-                bg = Image.new("RGB", im.size, (255, 255, 255))
-                if im.mode in ("RGBA", "LA"):
-                    bg.paste(im, mask=im.split()[-1])
-                else:
-                    bg.paste(im.convert("RGB"))
-                im = bg
-            buf = io.BytesIO()
-            try:
-                im.save(buf, format="WEBP", quality=76, method=4)
-                data_uri = "data:image/webp;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
-            except Exception:
+    PILImage = _get_pil_image()
+    if PILImage is not None:
+        try:
+            with PILImage.open(io.BytesIO(raw_bytes)) as im:
+                im.thumbnail((max_px, max_px))
+                if im.mode not in ("RGB", "L"):
+                    bg = PILImage.new("RGB", im.size, (255, 255, 255))
+                    if im.mode in ("RGBA", "LA"):
+                        bg.paste(im, mask=im.split()[-1])
+                    else:
+                        bg.paste(im.convert("RGB"))
+                    im = bg
                 buf = io.BytesIO()
-                im.save(buf, format="JPEG", quality=76, optimize=True)
-                data_uri = "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
-    except Exception:
-        if len(raw_bytes) <= 140_000 and mime in ("image/png", "image/jpeg", "image/webp", "image/gif"):
-            data_uri = f"data:{mime};base64,{base64.b64encode(raw_bytes).decode('ascii')}"
+                try:
+                    im.save(buf, format="WEBP", quality=76, method=4)
+                    data_uri = "data:image/webp;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+                except Exception:
+                    buf = io.BytesIO()
+                    im.save(buf, format="JPEG", quality=76, optimize=True)
+                    data_uri = "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+        except Exception:
+            data_uri = None
+    if data_uri is None and len(raw_bytes) <= 140_000 and mime in ("image/png", "image/jpeg", "image/webp", "image/gif"):
+        data_uri = f"data:{mime};base64,{base64.b64encode(raw_bytes).decode('ascii')}"
     res = (tid, data_uri) if data_uri else (None, None)
     if cache is not None:
         cache[key] = res
@@ -212,7 +292,28 @@ def _short_model(name):
     return s if len(s) <= 28 else s[:27] + "…"
 
 
-def _build_payload(result, runs, *, items_by_id=None, gold_dir=None, max_items=250, max_thumbs=120, max_thumb_px=360):
+def _json_key_diff(ans_raw, tgt_raw):
+    """Return [[key, val_str, status], ...] (1=eq, 0=diff, -1=missing) using forensics._scalar_eq, or None if not JSON dicts."""
+    ao = F._canon_dict(ans_raw)
+    if ao is None:
+        return None
+    to = F._canon_dict(tgt_raw)
+    out = []
+    for k, v in ao.items():
+        vs = json.dumps(v, ensure_ascii=False, sort_keys=True) if isinstance(v, (dict, list)) else str(v)
+        if to is not None and k in to:
+            st = 1 if F._scalar_eq(v, to[k], case_sensitive_strings=True) else 0
+        else:
+            st = 2  # extra / untargeted key
+        out.append([str(k), vs[:160], st])
+    if to is not None:
+        for k in to:
+            if k not in ao:
+                out.append([str(k), "missing", -1])
+    return out
+
+
+def _build_payload(result, runs, *, items_by_id=None, gold_dir=None, html_meta=None, max_items=250, max_thumbs=120, max_thumb_px=340):
     from . import forensics_compare as C
 
     seen_lb, labels = set(), []
@@ -223,92 +324,51 @@ def _build_payload(result, runs, *, items_by_id=None, gold_dir=None, max_items=2
         seen_lb.add(lb)
         labels.append(lb)
 
+    # Reuse exact CLI compare metadata when present; compute lazily if caller passed (result, runs) directly.
+    cmp_data = result.get("compare") or {}
+    if html_meta is None:
+        html_meta = {}
+        if cmp_data:
+            C.compare_runs(runs, suspects=result.get("suspect_targets"), items_by_id=items_by_id, top=max(len(cmp_data.get("universal_failures", [])), 20), html_meta=html_meta)
+
+    pair_discord = html_meta.get("pair_discord", {})
+    uf_by_key = html_meta.get("uf_by_key", {})
+    recov_by_run = html_meta.get("recov_by_run", [set() for _ in runs])
+    carry_by_run = html_meta.get("carry_by_run", [set() for _ in runs])
+
     collapsed = []
+    raw_trunc_by_run = []
+    raw_err_by_run = []
     log_dirs = []
     for run in runs:
         src = run.get("source")
         log_dirs.append(Path(src).parent if src and src != "<memory>" else None)
+        tr_keys, er_keys = set(), set()
+        for r in run["rows"]:
+            k = (r["id"] or r["display_id"], r.get("family"), r.get("split"))
+            if F._is_truncated(r):
+                tr_keys.add(k)
+            if r["error"] is not None:
+                er_keys.add(k)
+        raw_trunc_by_run.append(tr_keys)
+        raw_err_by_run.append(er_keys)
         cmap = {}
         for r in F._collapse_epochs(run["rows"]):
             key = (r["id"] or r["display_id"], r.get("family"), r.get("split"))
             cmap[key] = r
         collapsed.append(cmap)
 
-    # Identify per-run format-penalty recoverable items & counterfactual carryover items cleanly.
-    recov_by_run = [set() for _ in runs]
-    carry_by_run = [set() for _ in runs]
-    for idx, run in enumerate(runs):
-        is_ms, _ = F._detect_multi_target_mode(run["rows"])
-        for key, r in collapsed[idx].items():
-            if not F._is_truncated(r) and r["error"] is None and not F._is_refusal(r) and r["score"] is not None and r["score"] <= 0.0:
-                if (not F._has_ans(r) or F._is_raw_completion_answer(r)) and C._recover_answer(r, is_multiselect=is_ms):
-                    recov_by_run[idx].add(key)
-        cf_items = F._collapse_epochs(run["rows"])
-        by_id = {r["id"]: r for r in cf_items if r["id"]}
-        by_pid = collections.defaultdict(list)
-        for r in cf_items:
-            if r.get("pair_id"):
-                by_pid[r["pair_id"]].append(r)
-        cf_is_ms, cf_has_alt = F._detect_multi_target_mode(cf_items)
-        cf_pairs = []
-        for r in cf_items:
-            pid = r.get("pair_id")
-            if pid and pid in by_id and by_id[pid] is not r:
-                cf_pairs.append((by_id[pid], r))
-        for pid, grp in by_pid.items():
-            if pid in by_id or len(grp) < 2:
-                continue
-            cores = [x for x in grp if not C._FLIP_RE.search(f"{x.get('split') or ''} {x['id']}")]
-            flips = [x for x in grp if C._FLIP_RE.search(f"{x.get('split') or ''} {x['id']}")]
-            if len(cores) == 1 and flips:
-                for fl in flips:
-                    cf_pairs.append((cores[0], fl))
-        for core, fl in cf_pairs:
-            if core["target"] is not None and fl["target"] is not None and not C._same_target(
-                core["target"], fl["target"], a_targets=core.get("targets"), b_targets=fl.get("targets"),
-                a_row=core, b_row=fl, is_multiselect=cf_is_ms, has_alt_pos=cf_has_alt
-            ):
-                if C._is_carryover(core, fl, is_multiselect=cf_is_ms, has_alt_pos=cf_has_alt):
-                    carry_by_run[idx].add((fl["id"] or fl["display_id"], fl.get("family"), fl.get("split")))
-
+    # Exact (id, family, split) suspect lookup — never leak flags across splits or families sharing an ID.
     sus_map = {(s["id"], s.get("family"), s.get("split")): s for s in result.get("suspect_targets", [])}
-    cmp_data = result.get("compare") or {}
-    uf_map = {(u["id"], None, None): u for u in cmp_data.get("universal_failures", [])}
-    uf_by_id = {u["id"]: u for u in cmp_data.get("universal_failures", [])}
 
-    # Build discordant lookup for clickable McNemar matrix cells.
-    pair_discord = {}
-    for pair in cmp_data.get("mcnemar", []):
-        ia = labels.index(pair["model_a"]) if pair["model_a"] in labels else -1
-        ib = labels.index(pair["model_b"]) if pair["model_b"] in labels else -1
-        if ia < 0 or ib < 0:
-            continue
-        a_only_keys, b_only_keys = [], []
-        for key in sorted(set(collapsed[ia]) & set(collapsed[ib]), key=lambda k: (k[0], k[1] or "", k[2] or "")):
-            ra, rb = collapsed[ia][key], collapsed[ib][key]
-            if ra["score"] is None or rb["score"] is None or ra["error"] is not None or rb["error"] is not None:
-                continue
-            if ra.get("target_conflict") or rb.get("target_conflict") or ra.get("input_conflict") or rb.get("input_conflict"):
-                continue
-            if ra.get("input_hash") and rb.get("input_hash") and (ra.get("input_hash_kind") or "") == (rb.get("input_hash_kind") or "") and not F._inputs_compatible(ra, rb):
-                continue
-            if ra["target"] is not None and rb["target"] is not None and not C._same_target(ra["target"], rb["target"], a_targets=ra.get("targets"), b_targets=rb.get("targets"), a_row=ra, b_row=rb):
-                continue
-            if ra["score"] > rb["score"]:
-                a_only_keys.append(key)
-            elif rb["score"] > ra["score"]:
-                b_only_keys.append(key)
-        pair_discord[(ia, ib)] = (a_only_keys, b_only_keys)
-
-    # Collect union of keys prioritized for the inspector: Suspect -> Universal -> Discordant -> Flagged -> Other.
     all_keys = list(dict.fromkeys(k for cmap in collapsed for k in cmap))
-    key_priority = {}
     discord_keys = {k for a_ks, b_ks in pair_discord.values() for k in (*a_ks, *b_ks)}
+    key_priority = {}
     for k in all_keys:
         iid = k[0]
-        is_sus = (k in sus_map) or any(s["id"] == iid for s in result.get("suspect_targets", []))
-        is_uf = iid in uf_by_id
-        is_trunc = any((k in cmap) and (F._is_truncated(cmap[k]) or cmap[k]["error"] is not None) for cmap in collapsed)
+        is_sus = k in sus_map
+        is_uf = k in uf_by_key
+        is_trunc = any(k in raw_trunc_by_run[i] or k in raw_err_by_run[i] for i in range(len(runs)))
         is_recov = any(k in recov_by_run[i] for i in range(len(runs)))
         is_carry = any(k in carry_by_run[i] for i in range(len(runs)))
         is_disc = k in discord_keys
@@ -316,28 +376,33 @@ def _build_payload(result, runs, *, items_by_id=None, gold_dir=None, max_items=2
         key_priority[k] = (prio, iid, k[1] or "", k[2] or "")
 
     ordered_keys = sorted(all_keys, key=lambda k: key_priority[k])
-    selected_keys = ordered_keys[:max_items]
+    # Always preserve every discordant item so McNemar matrix counts and filter lists match 1:1; apply max_items to remaining items.
+    must_keep = [k for k in ordered_keys if (k in sus_map) or (k in uf_by_key) or (k in discord_keys)]
+    must_set = set(must_keep)
+    rest_budget = max(0, max_items - len(must_keep))
+    rest_keys = [k for k in ordered_keys if k not in must_set][:rest_budget]
+    selected_keys = sorted(must_keep + rest_keys, key=lambda k: key_priority[k])
     key_to_idx = {k: idx for idx, k in enumerate(selected_keys)}
 
-    img_index = _build_image_index(runs, gold_dir=gold_dir)
+    trusted_roots, by_rel, by_name = _build_image_index(runs, gold_dir=gold_dir)
     thumb_cache, thumbs = {}, {}
 
     items_out = []
-    for idx_it, k in enumerate(selected_keys):
+    for k in selected_keys:
         iid, fam, split = k
         ref_r = next((cmap[k] for cmap in collapsed if k in cmap), None)
         if ref_r is None:
             continue
-        sus = sus_map.get(k) or next((s for s in result.get("suspect_targets", []) if s["id"] == iid and (s.get("family") == fam or s.get("family") is None)), None)
-        uf = uf_map.get((iid, None, None)) or uf_by_id.get(iid)
-        # Resolve thumbnail once per item
+        sus = sus_map.get(k)
+        uf = uf_by_key.get(k)
         tid = None
         if len(thumbs) < max_thumbs:
             for r_idx, cmap in enumerate(collapsed):
                 if k in cmap and cmap[k].get("image_ref"):
                     cand_tid, cand_uri = _encode_thumb(
                         cmap[k]["image_ref"], log_dir=log_dirs[r_idx], gold_dir=gold_dir,
-                        img_index=img_index, max_px=max_thumb_px, cache=thumb_cache,
+                        trusted_roots=trusted_roots, by_rel=by_rel, by_name=by_name,
+                        max_px=max_thumb_px, cache=thumb_cache,
                     )
                     if cand_tid and cand_uri:
                         thumbs.setdefault(cand_tid, cand_uri)
@@ -347,14 +412,15 @@ def _build_payload(result, runs, *, items_by_id=None, gold_dir=None, max_items=2
                 gref = _gold_image_ref(items_by_id[iid])
                 if gref:
                     cand_tid, cand_uri = _encode_thumb(
-                        gref, gold_dir=gold_dir, img_index=img_index,
-                        max_px=max_thumb_px, cache=thumb_cache,
+                        gref, gold_dir=gold_dir, trusted_roots=trusted_roots,
+                        by_rel=by_rel, by_name=by_name, max_px=max_thumb_px, cache=thumb_cache,
                     )
                     if cand_tid and cand_uri:
                         thumbs.setdefault(cand_tid, cand_uri)
                         tid = cand_tid
 
         inp = ref_r["input"] or (F._preview({fk: fv for fk, fv in items_by_id[iid].items() if fk != "id"}, limit=280) if items_by_id and iid in items_by_id else "")
+        ref_tgt = "" if ref_r["target"] is None else str(ref_r["target"])
         models_out = []
         item_flags = []
         if sus:
@@ -362,12 +428,12 @@ def _build_payload(result, runs, *, items_by_id=None, gold_dir=None, max_items=2
         if uf:
             item_flags.append("uf_" + uf["bucket"])
         any_trunc = any_err = any_recov = any_carry = False
-        for r_idx, lb in enumerate(labels):
+        for r_idx in range(len(labels)):
             r = collapsed[r_idx].get(k)
             if r is None:
                 continue
-            tr = F._is_truncated(r)
-            er = r["error"] is not None
+            tr = F._is_truncated(r) or (k in raw_trunc_by_run[r_idx])
+            er = (r["error"] is not None) or (k in raw_err_by_run[r_idx])
             rf = F._is_refusal(r)
             rc = k in recov_by_run[r_idx]
             cy = k in carry_by_run[r_idx]
@@ -376,15 +442,18 @@ def _build_payload(result, runs, *, items_by_id=None, gold_dir=None, max_items=2
             any_recov = any_recov or rc
             any_carry = any_carry or cy
             think_s, vis_s = _split_think(r["reply"], r.get("thinking", ""))
-            ans_disp = r["answer"]
-            if ans_disp is None:
-                ans_disp = "<refusal>" if rf else ("<truncated>" if tr else ("<error>" if er else ("<tied>" if r.get("answer_tied") else "<unparsed>")))
-            elif isinstance(ans_disp, (dict, list)):
-                ans_disp = json.dumps(ans_disp, ensure_ascii=False)
+            ans_raw = r["answer"]
+            if ans_raw is None:
+                ans_disp = "<refusal>" if rf else ("<truncated>" if F._is_truncated(r) else ("<error>" if r["error"] is not None else ("<tied>" if r.get("answer_tied") else "<unparsed>")))
+            elif isinstance(ans_raw, (dict, list)):
+                ans_disp = json.dumps(ans_raw, ensure_ascii=False)
             else:
-                ans_disp = str(ans_disp)
+                ans_disp = str(ans_raw)
+            own_tgt = "" if r["target"] is None else str(r["target"])
+            eff_tgt = own_tgt or ref_tgt
+            kd = _json_key_diff(ans_raw, eff_tgt) if ans_raw is not None else None
             st_tag = "err" if er else ("trunc" if tr else ("refusal" if rf else ("recov" if rc else ("carry" if cy else ""))))
-            models_out.append({
+            m_rec = {
                 "m": r_idx,
                 "s": None if r["score"] is None else round(float(r["score"]), 4),
                 "a": ans_disp[:400],
@@ -393,7 +462,12 @@ def _build_payload(result, runs, *, items_by_id=None, gold_dir=None, max_items=2
                 "err": (r["error"] or "")[:200],
                 "th": think_s,
                 "rp": vis_s,
-            })
+            }
+            if kd is not None:
+                m_rec["kd"] = kd
+            if own_tgt and ref_tgt and own_tgt != ref_tgt:
+                m_rec["mt"] = own_tgt[:300]
+            models_out.append(m_rec)
         if any_trunc:
             item_flags.append("trunc")
         if any_err:
@@ -407,7 +481,7 @@ def _build_payload(result, runs, *, items_by_id=None, gold_dir=None, max_items=2
             "fam": fam or "",
             "sp": split or "",
             "inp": inp[:320],
-            "tgt": "" if ref_r["target"] is None else str(ref_r["target"])[:500],
+            "tgt": ref_tgt[:500],
             "th": tid,
             "fl": item_flags,
             "cons": sus["consensus_answer"] if sus else (uf["consensus_answer"] if uf else ""),
@@ -415,7 +489,6 @@ def _build_payload(result, runs, *, items_by_id=None, gold_dir=None, max_items=2
             "ms": models_out,
         })
 
-    # Remap discordant pair item lists to indices in items_out.
     mcnemar_out = []
     for pair in cmp_data.get("mcnemar", []):
         ia = labels.index(pair["model_a"]) if pair["model_a"] in labels else -1
@@ -469,10 +542,10 @@ def _build_payload(result, runs, *, items_by_id=None, gold_dir=None, max_items=2
             "fl": list(dict.fromkeys(r_flags)),
         })
 
-    # Executive strip summary metrics
     tot_n = sum(r["n"] for r in runs_out)
     tot_tr = sum(r["tr"] for r in runs_out)
     max_wsh = max((r["wsh"] for r in runs_out if r["wsh"] is not None), default=None)
+    bias_checked = any(rr["bias_collapse"].get("n", 0) > 0 for rr in result["runs"])
     bias_flags = [fl for fl in result["findings"] if fl["kind"] in ("choice_slot_bias", "dead_class_collapse", "constant_prediction")]
     trunc_flags = [fl for fl in result["findings"] if fl["kind"] in ("silent_truncation", "token_cap_risk", "wasted_spend", "truncated_fallback_parse", "sample_errors")]
     cf_flags = [fl for fl in result["findings"] if fl["kind"] == "counterfactual_regression"]
@@ -480,7 +553,9 @@ def _build_payload(result, runs, *, items_by_id=None, gold_dir=None, max_items=2
     worst_cf_d = min((c["d"] for c in cf_runs if c["d"] is not None), default=None)
     tot_carry = sum(c["cc"] for c in cf_runs)
     tot_shift = sum(c["cm"] for c in cf_runs)
-    n_sus = len(result.get("suspect_targets", []))
+    sus_finding = next((f for f in result["findings"] if f["kind"] == "suspect_gold_labels"), None)
+    sus_shown = len(result.get("suspect_targets", []))
+    sus_total = int(sus_finding["count"]) if sus_finding and sus_finding.get("count") is not None else sus_shown
     n_uf = cmp_data.get("universal_failure_total", len(cmp_data.get("universal_failures", [])))
 
     return {
@@ -491,9 +566,9 @@ def _build_payload(result, runs, *, items_by_id=None, gold_dir=None, max_items=2
         "has_compare": "compare" in result,
         "exec": {
             "trunc_n": tot_tr, "tot_n": tot_n, "max_wsh": max_wsh, "trunc_flags": len(trunc_flags),
-            "bias_flags": len(bias_flags),
+            "bias_flags": len(bias_flags), "bias_chk": bias_checked,
             "cf_n": len(cf_runs), "cf_flags": len(cf_flags), "cf_d": worst_cf_d, "carry": tot_carry, "shift": tot_shift,
-            "sus_n": n_sus, "uf_n": n_uf,
+            "sus_n": sus_total, "sus_shown": sus_shown, "sus_chk": len(runs) >= 2, "uf_n": n_uf,
         },
         "findings": [{"m": f.get("model") or "", "k": f["kind"], "d": f["detail"]} for f in result["findings"]],
         "runs": runs_out,
@@ -587,6 +662,7 @@ tr:last-child td{border-bottom:none}
 .kv{display:flex;flex-wrap:wrap;gap:4px}
 .kv-i{display:inline-flex;gap:3px;padding:1px 6px;border-radius:4px;font:11.5px/1.35 var(--mono);background:var(--surf);border:1px solid var(--bd);max-width:100%;overflow-wrap:anywhere}
 .kv-i.diff{background:var(--badbg);border-color:#fecaca;color:var(--bad)}
+.kv-i.miss{background:var(--badbg);border-color:#fecaca;color:var(--bad);font-style:italic}
 .kv-i.eq{background:var(--okbg);border-color:#a7f3d0;color:var(--ok)}
 .kv-k{opacity:.72}
 details{margin-top:6px}
@@ -623,27 +699,15 @@ const pretty=s=>{
   if(t.startsWith("{")&&t.endsWith("}")){try{return JSON.stringify(JSON.parse(t),null,2)}catch(_){}}
   return t;
 };
-const parseObj=s=>{
-  const t=String(s==null?"":s).trim();
-  if(t.startsWith("{")&&t.endsWith("}")){try{const o=JSON.parse(t);return o&&typeof o==="object"&&!Array.isArray(o)?o:null}catch(_){}}
-  return null;
-};
-const fmtAns=(a,tgtObj)=>{
-  const ao=parseObj(a);
-  if(!ao)return esc(a);
-  return `<div class="kv">${Object.entries(ao).map(([k,v])=>{
-    const vs=typeof v==="object"&&v!==null?JSON.stringify(v):String(v);
-    let cls="";
-    if(tgtObj&&Object.prototype.hasOwnProperty.call(tgtObj,k)){
-      const tv=tgtObj[k];
-      const eq=typeof v==="number"&&typeof tv==="number"?(Number.isInteger(tv)?v===tv:Math.abs(v-tv)<=1e-6):String(v).trim().toLowerCase()===String(tv).trim().toLowerCase();
-      cls=eq?" eq":" diff";
-    }
-    return `<span class="kv-i${cls}"><span class="kv-k">${esc(k)}:</span>${esc(vs)}</span>`;
+const fmtAns=m=>{
+  if(!m.kd)return esc(m.a);
+  return `<div class="kv">${m.kd.map(([k,v,st])=>{
+    const cls=st===1?" eq":(st===0?" diff":(st===-1?" miss":""));
+    return `<span class="kv-i${cls}"><span class="kv-k">${esc(k)}:</span>${esc(v)}</span>`;
   }).join("")}</div>`;
 };
 const S={
-  tab:D.exec.sus_n>0?"suspect":(D.exec.uf_n>0?"uf":(D.items.some(i=>i.fl.some(f=>f==="trunc"||f==="err"||f==="recov"||f==="carry"))?"flagged":"all")),
+  tab:D.exec.sus_shown>0?"suspect":(D.exec.uf_n>0?"uf":(D.items.some(i=>i.fl.some(f=>f==="trunc"||f==="err"||f==="recov"||f==="carry"))?"flagged":"all")),
   q:"",fam:"",sp:"",pair:null,pdir:"all",fsub:"all",lim:24
 };
 const pairMap=new Map();
@@ -690,24 +754,24 @@ const filtered=()=>{
 };
 const render=()=>{
   const E=D.exec;
-  const trCls=E.trunc_flags?"bad":(E.trunc_n?"warn":"ok");
-  const biCls=E.bias_flags?"bad":"ok";
+  const trCls=E.trunc_flags?"bad":(E.trunc_n?"warn":(E.tot_n?"ok":""));
+  const biCls=E.bias_flags?"bad":(E.bias_chk?"ok":"");
   const cfCls=E.cf_flags?"bad":(E.cf_n?"ok":"");
-  const suCls=E.sus_n?"bad":(E.uf_n?"warn":"ok");
+  const suCls=E.sus_n?"bad":(E.uf_n?"warn":(E.sus_chk?"ok":""));
   const pr=S.pair?pairMap.get(S.pair):null;
   const tabCnt={
-    suspect:D.items.filter(i=>hasFlag(i,"suspect")).length,
-    uf:D.items.filter(i=>hasFlag(i,"uf_likely_gt_bug")||hasFlag(i,"uf_universal_hard")).length,
-    discord:pr?(pr.ai.length+pr.bi.length):0,
-    flagged:D.items.filter(i=>hasFlag(i,"trunc")||hasFlag(i,"err")||hasFlag(i,"recov")||hasFlag(i,"carry")).length,
-    all:D.items.length
+    suspect:E.sus_n>E.sus_shown?`${E.sus_shown}/${E.sus_n}`:String(D.items.filter(i=>hasFlag(i,"suspect")).length),
+    uf:String(D.items.filter(i=>hasFlag(i,"uf_likely_gt_bug")||hasFlag(i,"uf_universal_hard")).length),
+    discord:String(pr?(pr.ai.length+pr.bi.length):0),
+    flagged:String(D.items.filter(i=>hasFlag(i,"trunc")||hasFlag(i,"err")||hasFlag(i,"recov")||hasFlag(i,"carry")).length),
+    all:String(D.items.length)
   };
   let html=`<div class="hdr"><div class="hdr-l"><h1>ModelLab Eval Forensics</h1><span class="pill ${D.passed?"ok":"bad"}">${D.passed?"CLEAN":`FLAGGED · ${D.n_findings}`}</span></div><div class="meta">${D.runs.length} run${D.runs.length===1?"":"s"} · ${D.n_total_items} item${D.n_total_items===1?"":"s"}${D.n_shown_items<D.n_total_items?` (${D.n_shown_items} indexed)`:""}</div></div>`;
   html+=`<div class="exec">
     <button class="ec ${trCls}" data-act="trunc"><div class="ec-t">Truncation &amp; Spend</div><div class="ec-v">${E.trunc_n}<span style="font-size:13px;color:var(--mut)"> / ${E.tot_n}</span></div><div class="ec-s">${E.tot_n?pct(E.trunc_n/E.tot_n):"0%"} truncated${E.max_wsh!=null?` · peak wasted ${pct(E.max_wsh)}`:""}${E.trunc_flags?` · ${E.trunc_flags} flag${E.trunc_flags>1?"s":""}`:""}</div></button>
-    <button class="ec ${biCls}" data-act="bias"><div class="ec-t">Choice &amp; Collapse Bias</div><div class="ec-v">${E.bias_flags||"Clean"}</div><div class="ec-s">${E.bias_flags?`${E.bias_flags} slot/collapse flag${E.bias_flags>1?"s":""}`:"No slot bias or dead classes"}</div></button>
+    <button class="ec ${biCls}" data-act="bias"><div class="ec-t">Choice &amp; Collapse Bias</div><div class="ec-v">${E.bias_flags?E.bias_flags:(E.bias_chk?"Clean":"Unchecked")}</div><div class="ec-s">${E.bias_flags?`${E.bias_flags} slot/collapse flag${E.bias_flags>1?"s":""}`:(E.bias_chk?"No slot bias or dead classes":"Too few items/classes to test")}</div></button>
     <button class="ec ${cfCls}" data-act="carry"><div class="ec-t">Counterfactual Carryover</div><div class="ec-v">${E.cf_n?(E.shift?`${E.carry}/${E.shift}`:sgn(E.cf_d)):"—"}</div><div class="ec-s">${E.cf_n?`worst Δ ${sgn(E.cf_d)}${E.shift?` · ${pct(E.carry/E.shift)} carryover`:""}`:"No paired counterfactuals"}</div></button>
-    <button class="ec ${suCls}" data-act="suspect"><div class="ec-t">Suspect Gold Labels</div><div class="ec-v">${E.sus_n}</div><div class="ec-s">${E.sus_n?"≥80% models agree vs gold":"0 consensus-vs-gold items"}${E.uf_n?` · ${E.uf_n} universal fail${E.uf_n>1?"s":""}`:""}</div></button>
+    <button class="ec ${suCls}" data-act="suspect"><div class="ec-t">Suspect Gold Labels</div><div class="ec-v">${E.sus_chk?E.sus_n:"—"}</div><div class="ec-s">${!E.sus_chk?"Needs ≥2 runs":(E.sus_n?(E.sus_n>E.sus_shown?`top ${E.sus_shown} of ${E.sus_n} shown`:"≥80% models agree vs gold"):"0 consensus-vs-gold items")}${E.uf_n?` · ${E.uf_n} universal fail${E.uf_n>1?"s":""}`:""}</div></button>
   </div>`;
   html+=`<section class="sec" id="sec-runs"><div class="sec-h"><h2>Models &amp; Flags</h2><span class="meta">${D.findings.length} finding${D.findings.length===1?"":"s"}</span></div><div class="scr"><table><thead><tr><th>Model</th><th class="num">n</th><th class="num">Overall</th><th class="num">Completed</th><th class="num">Trunc</th><th class="num">Spend</th>${D.has_compare?`<th class="num">Fmt Loss</th>`:""}<th>Flags</th></tr></thead><tbody>`;
   D.runs.forEach(r=>{
@@ -745,7 +809,7 @@ const render=()=>{
   html+=`</div>`;
   if(S.tab==="discord"&&pr){
     const ma=D.runs[pr.a].sh,mb=D.runs[pr.b].sh;
-    html+=`<div class="pbar"><strong>${esc(ma)} vs ${esc(mb)}</strong><span class="meta">Δ ${sgn(pr.d)} · p=${pr.p.toFixed(4)}</span>
+    html+=`<div class="pbar"><strong>${esc(ma)} vs ${esc(mb)}</strong><span class="meta">Δ ${sgn(pr.d)} · ${pr.p<0.0001?"p<1e-4":"p="+pr.p.toFixed(4)}</span>
       <button class="tab${S.pdir==="all"?" on":""}" data-pdir="all">All (${pr.ai.length+pr.bi.length})</button>
       <button class="tab${S.pdir==="a"?" on":""}" data-pdir="a">${esc(ma)}✓ ${esc(mb)}✗ (${pr.ai.length})</button>
       <button class="tab${S.pdir==="b"?" on":""}" data-pdir="b">${esc(ma)}✗ ${esc(mb)}✓ (${pr.bi.length})</button>
@@ -765,7 +829,7 @@ const render=()=>{
         if(hasFlag(it,"suspect"))badges.push(`<span class="chip bad">Suspect Gold ${esc(it.ag)}</span>`);
         if(hasFlag(it,"uf_likely_gt_bug"))badges.push(`<span class="chip bad">Likely GT Bug</span>`);
         else if(hasFlag(it,"uf_universal_hard"))badges.push(`<span class="chip warn">Universal Hard</span>`);
-        if(pr){
+        if(S.tab==="discord"&&pr){
           if(pr.ai.includes(idx))badges.push(`<span class="chip ok">${esc(D.runs[pr.a].sh)}✓ ${esc(D.runs[pr.b].sh)}✗</span>`);
           else if(pr.bi.includes(idx))badges.push(`<span class="chip bad">${esc(D.runs[pr.a].sh)}✗ ${esc(D.runs[pr.b].sh)}✓</span>`);
         }
@@ -786,7 +850,6 @@ const render=()=>{
           html+=`</div>`;
         }
         html+=`<div class="it-r">`;
-        const tgtObj=parseObj(it.tgt);
         it.ms.forEach(m=>{
           const hi=S.tab==="discord"&&pr&&(m.m===pr.a||m.m===pr.b);
           const ok=m.s!=null&&m.s>=0.999,bad=m.s!=null&&m.s<=0;
@@ -794,9 +857,9 @@ const render=()=>{
           const scTxt=m.s==null?"—":(ok?"✓ 1":(bad?"✗ 0":String(m.s)));
           const stChip=m.st==="trunc"?`<span class="chip bad">trunc:${esc(m.fr||"limit")}</span>`:(m.st==="err"?`<span class="chip bad">error</span>`:(m.st==="refusal"?`<span class="chip warn">refusal</span>`:(m.st==="recov"?`<span class="chip acc">recoverable</span>`:(m.st==="carry"?`<span class="chip warn">carryover</span>`:""))));
           const hasDet=Boolean(m.th||m.rp||m.err);
-          html+=`<div class="mr${hi?" hi":""}"><div class="mr-t"><span class="pill ${scCls}" style="padding:1px 7px;font-size:11px">${scTxt}</span><span class="mr-m" title="${esc(D.runs[m.m].lb)}">${esc(D.runs[m.m].sh)}</span>${stChip}</div><div class="mr-a">${fmtAns(m.a,tgtObj)}</div>`;
+          html+=`<div class="mr${hi?" hi":""}"><div class="mr-t"><span class="pill ${scCls}" style="padding:1px 7px;font-size:11px">${scTxt}</span><span class="mr-m" title="${esc(D.runs[m.m].lb)}">${esc(D.runs[m.m].sh)}</span>${stChip}${m.mt?`<span class="chip warn" title="${esc(m.mt)}">diff target</span>`:""}</div><div class="mr-a">${fmtAns(m)}</div>`;
           if(hasDet){
-            html+=`<details><summary>${m.th?"<think> &amp; Reply":"Raw reply / details"}</summary>${m.err?`<div class="trc" style="border-color:#fecaca;background:var(--badbg)">${esc(m.err)}</div>`:""}${m.th?`<div class="trc thk">${esc(m.th)}</div>`:""}${m.rp?`<div class="trc">${esc(m.rp)}</div>`:""}</details>`;
+            html+=`<details><summary>${m.th?"&lt;think&gt; &amp; Reply":"Raw reply / details"}</summary>${m.err?`<div class="trc" style="border-color:#fecaca;background:var(--badbg)">${esc(m.err)}</div>`:""}${m.th?`<div class="trc thk">${esc(m.th)}</div>`:""}${m.rp?`<div class="trc">${esc(m.rp)}</div>`:""}</details>`;
           }
           html+=`</div>`;
         });
@@ -820,7 +883,7 @@ document.addEventListener("click",e=>{
     const a=ec.dataset.act;
     if(a==="trunc"){S.tab="flagged";S.fsub="trunc";S.lim=24;render();$("#sec-insp").scrollIntoView({behavior:"smooth"});}
     else if(a==="carry"){S.tab="flagged";S.fsub="carry";S.lim=24;render();$("#sec-insp").scrollIntoView({behavior:"smooth"});}
-    else if(a==="suspect"){S.tab=D.exec.sus_n?"suspect":(D.exec.uf_n?"uf":"all");S.lim=24;render();$("#sec-insp").scrollIntoView({behavior:"smooth"});}
+    else if(a==="suspect"){S.tab=D.exec.sus_shown?"suspect":(D.exec.uf_n?"uf":"all");S.lim=24;render();$("#sec-insp").scrollIntoView({behavior:"smooth"});}
     else if(a==="bias"){const sr=$("#sec-runs");sr.scrollIntoView({behavior:"smooth"});sr.classList.remove("flash");void sr.offsetWidth;sr.classList.add("flash");}
     return;
   }
@@ -856,30 +919,30 @@ SHELL_OVERHEAD_BYTES = len(_HTML_TEMPLATE.replace("__DATA__", "").encode("utf-8"
 
 
 def render_html(sources=None, *, scorer=None, gold_set=None, top=20, compare=False,
-                result=None, runs=None, items_by_id=None, gold_dir=None,
-                max_items=250, max_thumbs=120, max_thumb_px=360):
+                result=None, runs=None, items_by_id=None, gold_dir=None, html_meta=None,
+                max_items=250, max_thumbs=120, max_thumb_px=340):
     """Build a self-contained, zero-CDN interactive HTML forensic workbench."""
     if result is None or runs is None:
         if sources is None:
             raise ValueError("render_html requires either sources or (result, runs)")
-        result, runs, items_by_id, gold_dir = F._audit_with_runs(
-            sources, scorer=scorer, gold_set=gold_set, top=top, compare=compare
+        result, runs, items_by_id, gold_dir, html_meta = F._audit_with_runs(
+            sources, scorer=scorer, gold_set=gold_set, top=top, compare=compare, collect_html=True
         )
     payload = _build_payload(
-        result, runs, items_by_id=items_by_id, gold_dir=gold_dir,
+        result, runs, items_by_id=items_by_id, gold_dir=gold_dir, html_meta=html_meta,
         max_items=max_items, max_thumbs=max_thumbs, max_thumb_px=max_thumb_px,
     )
     return _HTML_TEMPLATE.replace("__DATA__", _safe_json_for_script(payload))
 
 
 def write_html(path, *, sources=None, scorer=None, gold_set=None, top=20, compare=False,
-               result=None, runs=None, items_by_id=None, gold_dir=None,
-               max_items=250, max_thumbs=120, max_thumb_px=360):
+               result=None, runs=None, items_by_id=None, gold_dir=None, html_meta=None,
+               max_items=250, max_thumbs=120, max_thumb_px=340):
     out = Path(path)
     out.parent.mkdir(parents=True, exist_ok=True)
     html = render_html(
         sources=sources, scorer=scorer, gold_set=gold_set, top=top, compare=compare,
-        result=result, runs=runs, items_by_id=items_by_id, gold_dir=gold_dir,
+        result=result, runs=runs, items_by_id=items_by_id, gold_dir=gold_dir, html_meta=html_meta,
         max_items=max_items, max_thumbs=max_thumbs, max_thumb_px=max_thumb_px,
     )
     out.write_text(html, encoding="utf-8")

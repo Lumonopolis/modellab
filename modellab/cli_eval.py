@@ -509,11 +509,11 @@ def cmd_forensics(args):
         raise SystemExit("--top needs at least 1")
     if args.html:
         from . import forensics_html
-        result, runs, items_by_id, gold_dir = forensics._audit_with_runs(
-            args.logs, scorer=args.scorer, gold_set=args.gold_set, top=args.top, compare=args.compare
+        result, runs, items_by_id, gold_dir, html_meta = forensics._audit_with_runs(
+            args.logs, scorer=args.scorer, gold_set=args.gold_set, top=args.top, compare=args.compare, collect_html=True
         )
         out_path = forensics_html.write_html(
-            args.html, result=result, runs=runs, items_by_id=items_by_id, gold_dir=gold_dir
+            args.html, result=result, runs=runs, items_by_id=items_by_id, gold_dir=gold_dir, html_meta=html_meta
         )
     else:
         result = forensics.audit(args.logs, scorer=args.scorer, gold_set=args.gold_set, top=args.top, compare=args.compare)

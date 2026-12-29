@@ -2399,11 +2399,80 @@ def test_forensics_html_workbench_offline_budget_xss_and_cli(tmp_path, capsys):
     it0 = next(it for it in payload["items"] if it["id"] == "item_00")
     assert "step 0" in it0["ms"][0]["th"] and "<think>" not in it0["ms"][0]["rp"]
 
-    # 4. Non-compare --html also works cleanly on a single log
+    # 4. Non-compare --html also works cleanly on a single log (and shows Unchecked rather than Clean on tiny single runs)
     single_html = forensics_html.render_html([pa], compare=False)
     assert single_html.startswith("<!doctype html>")
     sp = json.loads(re.search(r'<script type="application/json" id="forensics-data">([\s\S]*?)</script>', single_html).group(1))
-    assert sp["has_compare"] is False and sp["mcnemar"] == []
+    assert sp["has_compare"] is False and sp["mcnemar"] == [] and sp["exec"]["sus_chk"] is False
+
+    # 5. Post-62c9d77 Codex + Claude P1 regressions:
+    # (a) Path traversal ("../../secret.png"), outside absolute path, and fake-PNG text file are NEVER embedded
+    sec_dir = tmp_path / "outside"
+    sec_dir.mkdir()
+    secret_png = sec_dir / "secret.png"
+    secret_png.write_bytes(img_path.read_bytes())
+    sub_log_dir = tmp_path / "sub" / "logs"
+    sub_log_dir.mkdir(parents=True)
+    fake_png = sub_log_dir / "fake.png"
+    fake_png.write_text("not really a png")
+    trav_log = sub_log_dir / "trav.json"
+    trav_log.write_text(json.dumps({"model": "m", "samples": [
+        {"id": "1", "image_path": "../../outside/secret.png", "score": 1},
+        {"id": "2", "image_path": str(secret_png), "score": 1},
+        {"id": "3", "image_path": "fake.png", "score": 1},
+    ]}))
+    tp = json.loads(re.search(r'<script type="application/json" id="forensics-data">([\s\S]*?)</script>', forensics_html.render_html([trav_log])).group(1))
+    assert tp["thumbs"] == {}
+    # (b) Ambiguous subdirs (images/setA/0.png vs images/setB/0.png): relative ref resolves exact file
+    im_a, im_b = sub_log_dir / "images" / "setA", sub_log_dir / "images" / "setB"
+    im_a.mkdir(parents=True); im_b.mkdir(parents=True)
+    try:
+        from PIL import Image
+        Image.new("RGB", (32, 32), (200, 10, 10)).save(im_a / "0.png")
+        Image.new("RGB", (32, 32), (10, 200, 10)).save(im_b / "0.png")
+        ab_log = sub_log_dir / "ab.json"
+        ab_log.write_text(json.dumps({"model": "m", "samples": [{"id": "a", "image_path": "setA/0.png", "score": 1}, {"id": "b", "image_path": "setB/0.png", "score": 1}]}))
+        abp = json.loads(re.search(r'<script type="application/json" id="forensics-data">([\s\S]*?)</script>', forensics_html.render_html([ab_log])).group(1))
+        assert len(abp["thumbs"]) == 2 and abp["items"][0]["th"] != abp["items"][1]["th"]
+    except ImportError:
+        pass
+    # (c) Exact Python JSON key-diff catches nested dict diff, tiny float diff, unit-case diff, missing gold key, and per-model target
+    kd = forensics_html._json_key_diff({"pt": {"x": 2}, "eps": 2.2e-7, "p": "5 mW"}, {"pt": {"x": 1}, "eps": 1e-7, "p": "5 MW", "req": 1})
+    kd_map = {k: (v, st) for k, v, st in kd}
+    assert kd_map["pt"][1] == 0 and kd_map["eps"][1] == 0 and kd_map["p"][1] == 0 and kd_map["req"] == ("missing", -1)
+    # (d) >250 discordant items ALL preserved in McNemar ai/bi matching CLI ao/bo 1:1
+    big_a = {"model": "a", "samples": [{"id": f"i{i}", "target": "A", "answer": "A", "score": 1.0} for i in range(280)]}
+    big_b = {"model": "b", "samples": [{"id": f"i{i}", "target": "A", "answer": "B", "score": 0.0} for i in range(280)]}
+    big_p = json.loads(re.search(r'<script type="application/json" id="forensics-data">([\s\S]*?)</script>', forensics_html.render_html([big_a, big_b], compare=True)).group(1))
+    assert big_p["mcnemar"][0]["ao"] == 280 and len(big_p["mcnemar"][0]["ai"]) == 280
+    # (e) Zeroed timeout errors match CLI McNemar 1:1; excluded rows excluded 1:1; multi-epoch truncated item still flagged
+    zt_a = {"model": "a", "samples": [{"id": f"z{i}", "epoch": 1, "target": "A", "answer": "A", "score": 1.0} for i in range(4)]}
+    zt_b = {"model": "b", "samples": [{"id": f"z{i}", "epoch": 1, "target": "A", "error": "timeout", "scores": {"s": {"value": 0.0, "reason": "zeroed"}}} for i in range(4)]}
+    zt_p = json.loads(re.search(r'<script type="application/json" id="forensics-data">([\s\S]*?)</script>', forensics_html.render_html([zt_a, zt_b], compare=True)).group(1))
+    assert zt_p["mcnemar"][0]["ao"] == 4 and len(zt_p["mcnemar"][0]["ai"]) == 4
+    ep_tr = {"model": "m", "samples": [{"id": "t1", "epoch": 1, "target": "A", "answer": "", "score": 0.0, "finish_reason": "length"}, {"id": "t1", "epoch": 2, "target": "A", "answer": "A", "score": 1.0, "finish_reason": "stop"}]}
+    ep_p = json.loads(re.search(r'<script type="application/json" id="forensics-data">([\s\S]*?)</script>', forensics_html.render_html([ep_tr])).group(1))
+    assert "trunc" in ep_p["items"][0]["fl"]
+    # (f) Same ID across core/flip splits does NOT leak suspect/universal flags; family-scoped carryover matches CLI
+    sp_runs = [
+        {"model": m, "samples": [
+            {"id": "1", "split": "core", "target": "A", "answer": "A", "score": 1.0},
+            {"id": "1", "split": "flip", "target": "B", "answer": "C", "score": 0.0},
+        ] + [{"id": f"ok{j}", "split": "core", "target": "ABCD"[j % 4], "answer": "ABCD"[j % 4], "score": 1.0} for j in range(12)]}
+        for m in ("m1", "m2", "m3")
+    ]
+    spp = json.loads(re.search(r'<script type="application/json" id="forensics-data">([\s\S]*?)</script>', forensics_html.render_html(sp_runs, compare=True)).group(1))
+    core_it = next(it for it in spp["items"] if it["id"] == "1" and it["sp"] == "core")
+    flip_it = next(it for it in spp["items"] if it["id"] == "1" and it["sp"] == "flip")
+    assert "suspect" not in core_it["fl"] and "uf_likely_gt_bug" not in core_it["fl"]
+    assert "suspect" in flip_it["fl"] and "uf_likely_gt_bug" in flip_it["fl"]
+    fam_cf = {"model": "m", "samples": [
+        {"id": f"{f}_{s}", "family": f, "split": s, "pair_id": "pair1", "target": t, "answer": "A", "score": int(s == "core")}
+        for f in ("math", "vision") for s, t in (("core", "A"), ("flip", "B"))
+    ]}
+    fcp = json.loads(re.search(r'<script type="application/json" id="forensics-data">([\s\S]*?)</script>', forensics_html.render_html([fam_cf], compare=True)).group(1))
+    assert sum("carry" in it["fl"] for it in fcp["items"]) == 2
+
 
 
 

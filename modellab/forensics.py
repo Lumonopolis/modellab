@@ -2118,7 +2118,7 @@ def _extract_suspect_cluster(row, wrong_e, min_models, m):
     return f"~{statistics.median(best):.12g}", len(best)
 
 
-def _audit_with_runs(sources, *, scorer=None, gold_set=None, top=20, compare=False):
+def _audit_with_runs(sources, *, scorer=None, gold_set=None, top=20, compare=False, collect_html=False):
     runs, items_by_id, gold_dir = [load_log(src, scorer=scorer) for src in sources], None, None
     if gold_set:
         try:
@@ -2145,13 +2145,13 @@ def _audit_with_runs(sources, *, scorer=None, gold_set=None, top=20, compare=Fal
     suspects = all_suspects[:top]
     if all_suspects:
         findings.append({"kind": "suspect_gold_labels", "count": len(all_suspects), "ids": [s["id"] for s in all_suspects[:10]], "detail": f"{len(all_suspects)} item(s) where >=80% of models agreed against ground truth (top: {all_suspects[0]['id']})"})
-    cmp = None
+    cmp, html_meta = None, ({} if collect_html else None)
     if compare:
         from . import forensics_compare
-        cmp = forensics_compare.compare_runs(runs, suspects=all_suspects, items_by_id=items_by_id, top=top)
+        cmp = forensics_compare.compare_runs(runs, suspects=all_suspects, items_by_id=items_by_id, top=top, html_meta=html_meta)
         findings.extend(cmp["flags"]); unchecked.extend(cmp.get("unchecked", ()))
     result = {"passed": not findings, "findings": findings, "unchecked": unchecked, "runs": run_reports, "suspect_targets": suspects, **({"compare": cmp} if cmp is not None else {})}
-    return result, runs, items_by_id, gold_dir
+    return result, runs, items_by_id, gold_dir, html_meta
 
 
 def audit(sources, *, scorer=None, gold_set=None, top=20, compare=False):
