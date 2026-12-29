@@ -311,9 +311,6 @@ def _scan_items(path):
     for no, line in enumerate(lines, 1):
         if not line.strip():
             continue
-        if len(line.splitlines()) > 1:
-            fails.append(_issue("malformed_item", f"{path.name}:{no}: raw Unicode line separator breaks JSONL line splitting; escape it in JSON", line=no))
-            continue
         try:
             item = _loads_strict(line)
         except ValueError as error:
@@ -530,9 +527,6 @@ def _audit_labels(files, task, records, label_field=None):
             lines = []
         for no, line in enumerate(lines, 1):
             if not line.strip():
-                continue
-            if len(line.splitlines()) > 1:
-                fails.append(_issue("invalid_label", f"labels.jsonl:{no}: raw Unicode line separator breaks JSONL line splitting", line=no))
                 continue
             try:
                 rec = _loads_strict(line)

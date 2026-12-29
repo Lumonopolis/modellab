@@ -2598,6 +2598,41 @@ def test_scorer_check_pass7_convergence_regressions(tmp_path):
     _, disj_sum = scorer_check.evaluate(disj_m, kind="categorical", seed=1)
     assert disj_sum["passed"] is False and "label vocabulary mismatch" in disj_sum["reason"]
 
+    # 22. Post-6890c76 audit regressions (Codex + Claude):
+    #     (a) Inspect "correct"/"incorrect" and "yes"/"no" raw scores against 0/1 human labels map cleanly in --use auto
+    #     (b) Collapsed 0/1 judge (always picks 1) under --swap-mode position resolves 0/1 with bias -1.0 (not 1/2 with +1.0)
+    #     (c) Subset recall failure reports 9/10 over attempted (not 9/9 = 1.00)
+    #     (d) Valid UTF-8 JSONL scores containing literal U+2028 load cleanly!
+    for pos_s, neg_s in (("correct", "incorrect"), ("yes", "no")):
+        b01_h = {f"i{i}": i % 2 for i in range(40)}
+        b01_log = {
+            "path": "b01.eval", "scorers": ["j"],
+            "rows": [{"id": f"i{i}", "epoch": 1, "error": None, "targets": [],
+                      "scores": {"j": {"value": float(i % 2), "raw": pos_s if i % 2 else neg_s, "values": None, "answer": None, "explanation": None}}} for i in range(40)],
+        }
+        b01_sc, _, _ = scorer_check.load_eval_scores(b01_log, use="auto", hinted_kind="categorical", human_labels=b01_h)
+        _, b01_sum = scorer_check.evaluate([{"id": k, "human": b01_h[k], "scorer": b01_sc[k][0]} for k in b01_h], kind="categorical", seed=1)
+        assert b01_sum["passed"] is True and b01_sum["metrics"]["agreement"] == pytest.approx(1.0)
+
+    col01_m = [{"id": f"i{i}", "human": i % 2, "scorer": 1} for i in range(40)]
+    col01_sw = {f"i{i}": (1, None) for i in range(40)}
+    _, col01_sum = scorer_check.evaluate(col01_m, kind="categorical", swap_scores=col01_sw, swap_mode="position", seed=1)
+    assert col01_sum["swap"]["position_pair"] == ["0", "1"] and col01_sum["swap"]["position_bias"] == pytest.approx(-1.0)
+
+    all_h40 = {f"i{i}": "a" if i < 20 else "b" for i in range(40)}
+    att20 = {f"i{i}" for i in range(10)} | {f"i{i}" for i in range(20, 30)}
+    m19 = [{"id": iid, "human": all_h40[iid], "scorer": all_h40[iid]} for iid in sorted(att20) if iid != "i0"]
+    _, sub_rec = scorer_check.evaluate(
+        m19, all_human_labels=all_h40, attempted_ids=att20, attempted_count=20, allow_subset=True, min_class_recall=0.95, seed=1
+    )
+    assert sub_rec["passed"] is False and "9/10 = 0.90" in sub_rec["reason"]
+
+    u2028_sc = tmp_path / "u2028_sc.jsonl"
+    u2028_sc.write_text('{"id": "i0", "score": "yes", "reason": "a\u2028b"}\n', encoding="utf-8")
+    loaded_u, _, _ = scorer_check.load_jsonl_scores(u2028_sc)
+    assert loaded_u["i0"][0] == "yes"
+
+
 
 
 

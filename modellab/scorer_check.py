@@ -229,8 +229,6 @@ def _validated_labels(path):
     for index, line in enumerate(lines, 1):
         if not line.strip():
             continue
-        if len(line.splitlines()) > 1:
-            raise SystemExit(f"{path}:{index}: raw Unicode line separator breaks JSONL line splitting")
         try:
             record = json.loads(line, object_pairs_hook=_no_duplicate_keys)
             _check_surrogates(record)
@@ -474,8 +472,6 @@ def _read_jsonl_scores(path, *, field=None, reason_field=None, prob_field=None, 
     for line_no, line in enumerate(raw_text.split("\n"), 1):
         if not line.strip():
             continue
-        if len(line.splitlines()) > 1:
-            raise SystemExit(f"{path}:{line_no}: raw Unicode line separator breaks JSONL line splitting")
         try:
             row = json.loads(line, object_pairs_hook=_no_duplicate_keys)
             _check_surrogates(row)
@@ -812,7 +808,8 @@ def load_eval_scores(log, *, scorer=None, use="auto", hinted_kind=None, human_vo
             return {"c": "acceptable", "i": "unacceptable", "n": "unacceptable",
                     "true": "acceptable", "false": "unacceptable", "1": "acceptable", "0": "unacceptable"}
         if hv <= {"1", "0", "0.5"}:
-            return {"c": 1, "i": 0, "p": 0.5, "n": 0, "true": 1, "false": 0}
+            return {"c": 1, "i": 0, "p": 0.5, "n": 0, "true": 1, "false": 0,
+                    "correct": 1, "incorrect": 0, "partial": 0.5, "noanswer": 0, "yes": 1, "no": 0}
         return {}
 
     targets_could_be_human = (
@@ -911,6 +908,9 @@ def load_eval_scores(log, *, scorer=None, use="auto", hinted_kind=None, human_vo
                 if not is_correctness_raw:
                     if raw_match_rate >= 0.25 and raw_match_rate > ans_match_rate:
                         prefer_grade = True
+                    elif not all_ans and not targets_could_be_human and (eff_ci := _ci_grade_map(norm_hv)) and raw_vocab <= set(eff_ci):
+                        prefer_grade = True
+                        grade_map = eff_ci
                     elif all_nums and human_is_non_numeric and all_ans:
                         raise SystemExit(
                             f"Ambiguous .eval log for {chosen!r} under --use auto: scores are numeric while human labels "
@@ -956,18 +956,19 @@ def load_eval_scores(log, *, scorer=None, use="auto", hinted_kind=None, human_vo
                         )
                 elif not targets_could_be_human:
                     # Answerless custom Inspect judge (Score.answer=None) with unrelated reference targets.
-                    if ci_map and raw_vocab <= set(ci_map) and not (raw_vocab <= norm_hv):
+                    eff_ci_map = ci_map or (_ci_grade_map(norm_hv) if raw_vocab <= set(_ci_grade_map(norm_hv)) else {})
+                    if eff_ci_map and raw_vocab <= set(eff_ci_map) and not (raw_vocab <= norm_hv):
                         prefer_grade = True
-                        grade_map = ci_map
+                        grade_map = eff_ci_map
                     elif raw_match_rate >= 0.25:
                         prefer_grade = True
                         if raw_vocab <= bool_compat and norm_hv <= bin_compat:
                             grade_map = {"true": 1, "false": 0}
                         elif raw_vocab <= bin_compat and norm_hv <= bool_compat:
                             grade_map = {"1": "true", "0": "false"}
-                    elif ci_map:
+                    elif eff_ci_map:
                         prefer_grade = True
-                        grade_map = ci_map
+                        grade_map = eff_ci_map
         elif has_letter_grades and ans_vocab and all(r in _VALID_INSPECT_STR_GRADES for r in raw_vocab):
             t_in_raw = (sum(t in raw_vocab for t in all_targets) / len(all_targets)) if all_targets else 0.0
             prose_ans = sum(1 for a in all_ans if " " in a or len(a) > 15)
@@ -1612,23 +1613,25 @@ def _evaluate_categorical(matched, seed, *, min_class_recall=None, max_ece=None,
         cls for cls in collapsed if per_cls[cls]["support"] > 0
     ]
     if non_zero_omitted_collapsed:
+        gate_counts_detail = attempted_human_counts if allow_subset else expected_human_counts
+        gate_lbl = "attempted" if allow_subset else "expected"
         def _cls_detail(cls):
             st = per_cls[cls]
-            exp = expected_human_counts.get(cls, st["support"]) if (expected_human_counts and not allow_subset) else st["support"]
+            exp = gate_counts_detail.get(cls, st["support"]) if gate_counts_detail else st["support"]
             eff = st["tp"] / exp if exp else 0.0
             if min_class_recall is not None:
                 eff_s, _ = _fmt_threshold_pair(eff, min_class_recall, min_digits=2)
             else:
                 eff_s = f"{eff:.2f}"
             if exp != st["support"]:
-                return f"{cls!r} ({st['tp']}/{exp} = {eff_s} over expected, {st['tp']}/{st['support']} scored)"
+                return f"{cls!r} ({st['tp']}/{exp} = {eff_s} over {gate_lbl}, {st['tp']}/{st['support']} scored)"
             return f"{cls!r} ({st['tp']}/{st['support']} = {eff_s})"
         detail = ", ".join(_cls_detail(cls) for cls in non_zero_omitted_collapsed)
         if min_class_recall is None:
             reasons.append(f"per-class recall collapse (0.00 recall): {detail}")
         else:
             worst = max(
-                per_cls[cls]["tp"] / (expected_human_counts.get(cls, per_cls[cls]["support"]) if (expected_human_counts and not allow_subset) else per_cls[cls]["support"])
+                per_cls[cls]["tp"] / (gate_counts_detail.get(cls, per_cls[cls]["support"]) if gate_counts_detail else per_cls[cls]["support"])
                 for cls in non_zero_omitted_collapsed
             )
             _, lim_s = _fmt_threshold_pair(worst, min_class_recall, min_digits=2)
@@ -2120,13 +2123,18 @@ def _evaluate_swap(matched, swap_scores, seed, *, swap_mode="auto", max_flip_rat
     human_allowed = set(all_human_labels)
     mirror_pairs = []
     if swap_mode == "position":
-        mirror_pairs = (
-            scorer_pairs
-            or human_pairs
-            or ([overlap_pair] if overlap_pair is not None else [])
-            or scorer_metrics.detect_position_pairs(all_scorer_labels, allow_zero_one=True)
-            or scorer_metrics.detect_position_pairs(all_human_labels, allow_zero_one=True)
-        )
+        scorer_non_ties = {t for t in all_scorer_labels if t not in scorer_metrics.TIE_LABELS}
+        human_zo_pairs = scorer_metrics.detect_position_pairs(all_human_labels, allow_zero_one=True)
+        if len(scorer_non_ties) <= 1 and (human_pairs or human_zo_pairs):
+            mirror_pairs = human_pairs or human_zo_pairs
+        else:
+            mirror_pairs = (
+                scorer_pairs
+                or human_pairs
+                or ([overlap_pair] if overlap_pair is not None else [])
+                or scorer_metrics.detect_position_pairs(all_scorer_labels, allow_zero_one=True)
+                or human_zo_pairs
+            )
         pair = mirror_pairs[0] if mirror_pairs else None
         if pair is None:
             raise SystemExit(f"--swap-mode position expects position labels such as A/B, 1/2, 0/1, left/right, or first/second "

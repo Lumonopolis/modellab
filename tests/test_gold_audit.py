@@ -456,7 +456,7 @@ def test_planted_defect_mutation_battery_gold_audit(tmp_path):
     )
     rbj = gold_audit.audit(bad_json)
     assert rbj["passed"] is False
-    assert sum(f["kind"] == "malformed_item" for f in rbj["failures"]) >= 4
+    assert sum(f["kind"] == "malformed_item" for f in rbj["failures"]) >= 3
     assert any(f["kind"] == "corrupt_media" for f in rbj["failures"])
 
     # 4. Frozen manifest omitting referenced media, deleted manifest.json under versions/<id>,
@@ -539,7 +539,7 @@ def test_gold_audit_pass3_edge_hardening(tmp_path):
     kinds = [f["kind"] for f in res["failures"]]
     assert kinds.count("missing_media") >= 2  # chat file + bare non-pane external ref
     assert "missing_field" in kinds  # null text pane
-    assert kinds.count("malformed_item") >= 2  # U+0085 + deep nesting RecursionError caught cleanly
+    assert kinds.count("malformed_item") >= 1  # deep nesting RecursionError caught cleanly
     assert "invalid_label" in kinds  # skip: 1 rejected (bool required)
     assert any("scale range span" in u for u in res["unchecked"])
 
@@ -1158,6 +1158,37 @@ def test_gold_audit_pass7_convergence_regressions(tmp_path):
     (u2028_lbl / "labels.jsonl").write_text('{"item": "u0", "labeller": "a", "revision": 1, "answers": {"note": "a\u2028b\u2029c\u0085d"}}\n')
     ver_u2 = gold.freeze(u2028_lbl)
     assert gold_audit.audit(u2028_lbl / "versions" / ver_u2)["passed"] is True
+
+    # 16. Post-6890c76 gold/gold_audit regressions (Codex + Claude):
+    #     (a) Invalid nested chat media {"type":"image","media":"photo.jpg"} rejected by gold.freeze;
+    #     (b) Nested code/provenance metadata {"edits":[{"file":"src/foo.py","type":"modified"}]} freezes cleanly & passes audit;
+    #     (c) Valid UTF-8 JSONL with literal U+2028 passes gold_audit cleanly!
+    bad_chat_m = tmp_path / "bad-chat-m"
+    bad_chat_m.mkdir()
+    (bad_chat_m / "task.toml").write_text('[[pane]]\nfield = "chat"\nshow = "chat"\n')
+    (bad_chat_m / "items.jsonl").write_text(
+        '{"id": "c0", "chat": [{"role": "user", "content": [{"type": "image", "media": "photo.jpg"}]}]}\n'
+    )
+    with pytest.raises(gold.Invalid, match="not <sha256>"):
+        gold.freeze(bad_chat_m)
+
+    swe_dir = tmp_path / "swe-meta"
+    swe_dir.mkdir()
+    (swe_dir / "task.toml").write_text('[[pane]]\nfield = "text"\nshow = "text"\n[[pane]]\nfield = "meta"\nshow = "fields"\n')
+    (swe_dir / "items.jsonl").write_text(
+        '{"id": "i1", "text": "fix bug", "meta": {"expected": {"file": "src/foo.py"}}, "edits": [{"file": "src/foo.py", "type": "modified"}]}\n'
+    )
+    assert gold.check(swe_dir) == []
+    assert gold_audit.audit(swe_dir)["passed"] is True
+    ver_swe = gold.freeze(swe_dir)
+    assert gold_audit.audit(swe_dir / "versions" / ver_swe)["passed"] is True
+
+    u2028_ok = tmp_path / "u2028-ok"
+    u2028_ok.mkdir()
+    (u2028_ok / "task.toml").write_text('[[pane]]\nfield = "text"\nshow = "text"\n')
+    (u2028_ok / "items.jsonl").write_text('{"id": "u0", "text": "a\u2028b"}\n', encoding="utf-8")
+    assert gold_audit.audit(u2028_ok)["passed"] is True
+
 
 
 

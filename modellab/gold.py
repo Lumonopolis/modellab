@@ -629,6 +629,7 @@ def freeze(folder):
     media_dict_keys = {"file", "media", "alt", "caption", "label", "title", "type", "mime", "mime_type", "role", "width", "height", "detail", "filename"}
     typed_media_types = {"image", "audio", "video", "media", "file", "document"}
     skip_arg_keys = {"arguments", "args", "function_call", "tool_calls", "tool_use"}
+    media_exts = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".tif", ".tiff", ".heic", ".avif", ".mp4", ".mov", ".webm", ".mkv", ".avi", ".mp3", ".wav", ".m4a", ".flac", ".ogg", ".opus", ".aac"}
 
     def _freeze_value(value, item_id, *, in_pane, in_chat=False, depth=0):
         if isinstance(value, dict):
@@ -641,10 +642,20 @@ def freeze(folder):
                 (in_pane and depth == 0) or is_chat_msg or is_typed_media or set(value) <= media_dict_keys
             ):
                 raise Invalid(f"item {item_id}: media dict cannot contain both 'file' and 'media'")
+            if "media" in value and value["media"] is not None and not isinstance(value["media"], list) and (
+                (in_pane and depth == 0) or is_chat_msg or is_typed_media
+            ):
+                media_path(folder, value)
             if "file" in value and isinstance(value["file"], str) and (
                 (in_pane and depth == 0) or is_chat_msg or is_typed_media or set(value) <= media_dict_keys
             ):
                 src = media_path(folder, value)
+                declared = (
+                    (in_pane and depth == 0) or is_chat_msg or is_typed_media
+                    or (depth == 0 and set(value) <= {"file", "media"})
+                )
+                if not declared and (src is None or not src.is_file()) and (src is None or src.suffix.lower() not in media_exts):
+                    return value
                 if src is None or not src.is_file():
                     raise Invalid(f"item {item_id}: missing media file {value['file']!r}")
                 stored = _store(folder, src)
