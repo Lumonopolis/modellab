@@ -762,6 +762,19 @@ def test_gold_audit_pass7_convergence_regressions(tmp_path):
     r_sib = gold_audit.audit(p_sib)
     assert r_sib["passed"] is False and any(f["kind"] == "split_media_leakage" for f in r_sib["failures"])
 
+    # 3. Nested {"media": [{"file": "shared.png"}]} array inside a fields pane still catches cross-split media leakage!
+    p_arr = tmp_path / "p-arr"
+    p_arr.mkdir()
+    for nm, b in (("a.png", b"\x89PNGa" + b"x" * 32), ("b.png", b"\x89PNGb" + b"y" * 32), ("shared.png", b"\x89PNGs" + b"z" * 32)):
+        (p_arr / nm).write_bytes(b)
+    (p_arr / "task.toml").write_text('[[pane]]\nfield = "t"\nshow = "fields"\n')
+    (p_arr / "items.jsonl").write_text(
+        '{"id": "a", "split": "train", "t": {"prompt": "one", "thumb": {"file": "a.png"}, "payload": {"media": [{"file": "shared.png"}]}}}\n'
+        '{"id": "b", "split": "test", "t": {"prompt": "two", "thumb": {"file": "b.png"}, "payload": {"media": [{"file": "shared.png"}]}}}\n'
+    )
+    r_arr = gold_audit.audit(p_arr)
+    assert r_arr["passed"] is False and any(f["kind"] == "split_media_leakage" for f in r_arr["failures"])
+
 
 
 

@@ -657,30 +657,39 @@ def load_eval_scores(log, *, scorer=None, use="auto", hinted_kind=None, human_vo
         and any(v not in (0.0, 1.0) for v in all_nums)
     )
 
-    raw_vocab = {_normal_category(r[2]) for runs in grouped.values() for r in runs if r[2] not in (None, "")}
-    ans_vocab = {_normal_category(r[3]) for runs in grouped.values() for r in runs if r[3] not in (None, "")}
+    all_raws = [_normal_category(r[2]) for runs in grouped.values() for r in runs if r[2] not in (None, "")]
+    all_ans = [_normal_category(r[3]) for runs in grouped.values() for r in runs if r[3] not in (None, "")]
+    raw_vocab = set(all_raws)
+    ans_vocab = set(all_ans)
     norm_hv = {_normal_category(v) for v in human_vocab} if human_vocab is not None else None
     grade_map = {}
     prefer_grade = False
     if use == "auto" and has_letter_grades and raw_vocab:
         if norm_hv is not None:
-            if not (ans_vocab & norm_hv):
+            ans_match_rate = (sum(a in norm_hv for a in all_ans) / len(all_ans)) if all_ans else 0.0
+            if ans_match_rate < 0.25:
                 if raw_vocab & norm_hv:
                     prefer_grade = True
                 elif raw_vocab <= {"c", "i", "p", "n"}:
                     if norm_hv <= {"correct", "incorrect", "partial", "noanswer"}:
                         prefer_grade = True
                         grade_map = {"c": "correct", "i": "incorrect", "p": "partial", "n": "noanswer"}
-                    elif norm_hv <= {"true", "false"} and raw_vocab <= {"c", "i"}:
+                    elif norm_hv <= {"true", "false"}:
                         prefer_grade = True
-                        grade_map = {"c": "true", "i": "false"}
-                    elif norm_hv <= {"1", "0"} and raw_vocab <= {"c", "i"}:
+                        grade_map = {"c": "true", "i": "false", "n": "false"}
+                    elif norm_hv <= {"1", "0", "0.5"}:
                         prefer_grade = True
-                        grade_map = {"c": 1, "i": 0}
+                        grade_map = {"c": 1, "i": 0, "p": 0.5, "n": 0}
+                    elif norm_hv <= {"yes", "no"}:
+                        prefer_grade = True
+                        grade_map = {"c": "yes", "i": "no", "n": "no"}
+                    elif norm_hv <= {"pass", "fail"}:
+                        prefer_grade = True
+                        grade_map = {"c": "pass", "i": "fail", "n": "fail"}
         elif ans_vocab and all(r in _VALID_INSPECT_STR_GRADES for r in raw_vocab):
             # Direct Python calls on stock Inspect model_graded_qa/fact carry prose replies in answer and grades in raw.
-            prose_ans = sum(1 for a in ans_vocab if " " in a or len(a) > 15)
-            if prose_ans > len(ans_vocab) / 2:
+            prose_ans = sum(1 for a in all_ans if " " in a or len(a) > 15)
+            if prose_ans > len(all_ans) / 2:
                 prefer_grade = True
 
     found = {}
@@ -706,7 +715,7 @@ def load_eval_scores(log, *, scorer=None, use="auto", hinted_kind=None, human_vo
                 if top_count <= len(nums) / 2:
                     events.append({"id": item_id, "status": "scorer_tie"})
                     continue
-                win_exp = next((exp for v, exp in num_pairs if _normal_category(v) == top_val and exp), explanation)
+                win_exp = next((exp for v, exp in num_pairs if _normal_category(v) == top_val and exp), None)
                 found[item_id] = (top_val, win_exp)
             else:
                 found[item_id] = (_exact_mean(nums), explanation)
@@ -744,7 +753,7 @@ def load_eval_scores(log, *, scorer=None, use="auto", hinted_kind=None, human_vo
                 if top_count <= len(val_pairs) / 2:
                     events.append({"id": item_id, "status": "scorer_tie"})
                     continue
-                win_exp = next((exp for v, exp in val_pairs if _normal_category(v) == top_val and exp), explanation)
+                win_exp = next((exp for v, exp in val_pairs if _normal_category(v) == top_val and exp), None)
                 found[item_id] = (top_val, win_exp)
             continue
 
@@ -780,7 +789,7 @@ def load_eval_scores(log, *, scorer=None, use="auto", hinted_kind=None, human_vo
                 if top_count <= len(val_pairs) / 2:
                     events.append({"id": item_id, "status": "scorer_tie"})
                     continue
-                win_exp = next((exp for v, exp in val_pairs if _normal_category(v) == top_val and exp), explanation)
+                win_exp = next((exp for v, exp in val_pairs if _normal_category(v) == top_val and exp), None)
                 found[item_id] = (top_val, win_exp)
 
     return found, f"{log_name}:{chosen}", events
@@ -964,6 +973,11 @@ def _evaluate_categorical(matched, seed, *, min_class_recall=None, max_ece=None,
     _check_human_label_collisions([m["human"] for m in matched])
     humans = [_normal_category(m["human"]) for m in matched]
     scorers = [_normal_category(m["scorer"]) for m in matched]
+    # Align boolean true/false with binary 1/0 when one side is purely boolean and the other is purely 0/1.
+    if all(isinstance(m["human"], bool) for m in matched) and set(scorers) <= {"0", "1"}:
+        scorers = ["true" if s == "1" else "false" for s in scorers]
+    elif all(isinstance(m["scorer"], bool) for m in matched) and set(humans) <= {"0", "1"}:
+        scorers = ["1" if s == "true" else "0" for s in scorers]
     agreement = sum(h == s for h, s in zip(humans, scorers)) / n
     bal_acc = balanced_accuracy(humans, scorers)
     kappa = cohen_kappa(humans, scorers)
@@ -1669,7 +1683,7 @@ def _evaluate_swap(matched, swap_scores, seed, *, swap_mode="auto", max_flip_rat
             )
     unexpected_item_count = 0
     if unexpected_tokens:
-        allowed = set(pair) | scorer_metrics.TIE_LABELS
+        allowed = set(pair) | scorer_metrics.TIE_LABELS | human_allowed
         unexpected_item_count = sum((f not in allowed or s not in allowed) for f, s in zip(fwds, swps_raw))
         if unexpected_item_count / n >= MAX_OOV_SWAP_RATE:
             failures.append(

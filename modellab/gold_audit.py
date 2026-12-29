@@ -183,8 +183,8 @@ def _walk_media(val, field, iid, folder, media_root, root, frozen, strict, pane_
                 if eff_strict:
                     fails.append(_issue("corrupt_media", f"item {iid} ({field}): invalid media name {raw!r}", id=iid, field=field))
                     return val
-                return {k: (v if k == "media" else _walk_media(v, field, iid, folder, media_root, root, frozen, False, pane_show, cache,
-                                                               mkeys, mshas, seen_media, fails, warns, unchecked, top_level=False, depth=depth + 1))
+                return {k: _walk_media(v, field, iid, folder, media_root, root, frozen, False, pane_show, cache,
+                                       mkeys, mshas, seen_media, fails, warns, unchecked, top_level=False, depth=depth + 1)
                         for k, v in val.items()}
             seen_media.add(raw)
             path, expected_sha = media_root / raw, raw.split(".", 1)[0]

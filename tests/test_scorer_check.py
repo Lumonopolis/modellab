@@ -1685,6 +1685,43 @@ def test_scorer_check_pass7_convergence_regressions(tmp_path):
     _, arena_sum = scorer_check.evaluate(arena_m, swap_scores=arena_sw, swap_mode="auto", seed=1)
     assert arena_sum["passed"] is True and arena_sum["swap"]["flip_rate"] == 0.0
 
+    # 8. Post-edit regressions: single stray swap output doesn't count valid Arena ties as unexpected;
+    #    single overlapping numeric answer ("1") or partial "P" grade doesn't disable --use auto grade selection;
+    #    winning epoch with explanation=None never inherits losing epoch's explanation; bool True/False matches 1/0 scorer.
+    arena_h100 = (["model_a"] * 40) + (["model_b"] * 40) + (["tie (bothbad)"] * 20)
+    arena_m100 = [{"id": f"a{i}", "human": h, "scorer": ("invalid" if i == 0 else h)} for i, h in enumerate(arena_h100)]
+    arena_sw100 = {f"a{i}": ("model_b" if h == "model_a" else ("model_a" if h == "model_b" else h), None) for i, h in enumerate(arena_h100)}
+    _, a100_sum = scorer_check.evaluate(arena_m100, swap_scores=arena_sw100, swap_mode="auto", seed=1)
+    assert a100_sum["passed"] is True
+
+    mg_overlap = {
+        "path": "mg_ov.eval", "scorers": ["model_graded_qa"],
+        "rows": [
+            {"id": f"i{i}", "epoch": 1, "error": None,
+             "scores": {"model_graded_qa": {"value": 1.0 if i % 2 else 0.0, "raw": "P" if i == 3 else ("C" if i % 2 else "I"),
+                                            "values": None, "answer": "1" if i == 1 else f"The answer is {i + 10}.", "explanation": "ok"}}}
+            for i in range(40)
+        ],
+    }
+    ov_01, _, _ = scorer_check.load_eval_scores(mg_overlap, use="auto", human_vocab={0, 1})
+    assert ov_01["i0"][0] == 0 and ov_01["i1"][0] == 1 and ov_01["i3"][0] == 0.5
+    ov_yn, _, _ = scorer_check.load_eval_scores(mg_overlap, use="auto", human_vocab={"yes", "no"})
+    assert ov_yn["i0"][0] == "no" and ov_yn["i1"][0] == "yes"
+
+    ep_null_exp = {
+        "path": "ep_n.eval", "scorers": ["judge"],
+        "rows": [
+            {"id": "x", "epoch": 1, "error": None, "scores": {"judge": {"value": 0.0, "raw": "I", "values": None, "answer": "B", "explanation": "I choose B"}}},
+            {"id": "x", "epoch": 2, "error": None, "scores": {"judge": {"value": 1.0, "raw": "C", "values": None, "answer": "A", "explanation": None}}},
+            {"id": "x", "epoch": 3, "error": None, "scores": {"judge": {"value": 1.0, "raw": "C", "values": None, "answer": "A", "explanation": None}}},
+        ],
+    }
+    assert scorer_check.load_eval_scores(ep_null_exp, use="auto")[0]["x"] == ("a", None)
+
+    bool_vs_01 = _matched([(True, 1)] * 20 + [(False, 0)] * 20)
+    _, bv_sum = scorer_check.evaluate(bool_vs_01, kind="categorical", seed=1)
+    assert bv_sum["passed"] is True and bv_sum["metrics"]["agreement"] == pytest.approx(1.0)
+
 
 
 
