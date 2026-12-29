@@ -2473,6 +2473,55 @@ def test_forensics_html_workbench_offline_budget_xss_and_cli(tmp_path, capsys):
     fcp = json.loads(re.search(r'<script type="application/json" id="forensics-data">([\s\S]*?)</script>', forensics_html.render_html([fam_cf], compare=True)).group(1))
     assert sum("carry" in it["fl"] for it in fcp["items"]) == 2
 
+    # 6. Post-6f74753 Codex + Claude P1 regressions:
+    # (a) Nonbinary sign_test scores render exact numeric score + ">" labels (never "✓ 1" for 2.0 or "A✓ B✗")
+    nb_a = {"model": "a", "samples": [{"id": f"r{i}", "target": "2", "answer": "2", "score": 2.0} for i in range(6)]}
+    nb_b = {"model": "b", "samples": [{"id": f"r{i}", "target": "2", "answer": "1", "score": 1.0} for i in range(6)]}
+    nb_html = forensics_html.render_html([nb_a, nb_b], compare=True)
+    nb_p = json.loads(re.search(r'<script type="application/json" id="forensics-data">([\s\S]*?)</script>', nb_html).group(1))
+    assert nb_p["mcnemar"][0]["test"] == "sign_test" and nb_p["items"][0]["ms"][0]["s"] == 2.0
+    assert 'm.s===1?"✓ 1"' in nb_html and " &gt; " in nb_html
+    # (b) Symlinked auto-discovered images/ dir is NEVER trusted
+    sym_dir = tmp_path / "sym_case"
+    sym_dir.mkdir()
+    (sym_dir / "images").symlink_to(sec_dir)
+    sym_log = sym_dir / "s.json"
+    sym_log.write_text(json.dumps({"model": "m", "samples": [{"id": "1", "image_path": "secret.png", "score": 1}]}))
+    sym_p = json.loads(re.search(r'<script type="application/json" id="forensics-data">([\s\S]*?)</script>', forensics_html.render_html([sym_log])).group(1))
+    assert sym_p["thumbs"] == {}
+    # (c) Separate-folder logs reusing "1.png" stay isolated per run
+    try:
+        from PIL import Image
+        dx, dy = tmp_path / "dir_x", tmp_path / "dir_y"
+        (dx / "images").mkdir(parents=True); (dy / "images").mkdir(parents=True)
+        Image.new("RGB", (24, 24), (220, 20, 20)).save(dx / "images" / "1.png")
+        Image.new("RGB", (24, 24), (20, 20, 220)).save(dy / "images" / "1.png")
+        lx, ly = dx / "l.json", dy / "l.json"
+        lx.write_text(json.dumps({"model": "x", "samples": [{"id": "ix", "image_path": "1.png", "score": 1}]}))
+        ly.write_text(json.dumps({"model": "y", "samples": [{"id": "iy", "image_path": "1.png", "score": 1}]}))
+        iso_p = json.loads(re.search(r'<script type="application/json" id="forensics-data">([\s\S]*?)</script>', forensics_html.render_html([lx, ly])).group(1))
+        by_id = {it["id"]: it["th"] for it in iso_p["items"]}
+        assert len(iso_p["thumbs"]) == 2 and by_id["ix"] != by_id["iy"]
+    except ImportError:
+        pass
+    # (d) >250 flagged items (truncated/error/recoverable/carryover) are ALL preserved above max_items
+    big_tr = {"model": "m", "samples": [{"id": f"t{i}", "target": "A", "answer": "", "score": 0.0, "finish_reason": "length"} for i in range(270)]}
+    tr_p = json.loads(re.search(r'<script type="application/json" id="forensics-data">([\s\S]*?)</script>', forensics_html.render_html([big_tr])).group(1))
+    assert len(tr_p["items"]) == 270
+    # (e) Counterfactual card explicitly reports Unchecked when --compare was omitted
+    assert "Unchecked (pass --compare)" in single_html
+    # (f) Multi-scorer universal failures on the same item ID are BOTH preserved with scorer tags
+    ms_uf = [
+        {"model": "a", "samples": [{"id": "q0", "target": "A", "scores": {"s": {"value": 0, "answer": "B"}}}] + [{"id": f"ok{j}", "target": "ABCD"[j % 4], "scores": {"s": {"value": 1, "answer": "ABCD"[j % 4]}}} for j in range(8)]},
+        {"model": "b", "samples": [{"id": "q0", "target": "A", "scores": {"s": {"value": 0, "answer": "B"}}}] + [{"id": f"ok{j}", "target": "ABCD"[j % 4], "scores": {"s": {"value": 1, "answer": "ABCD"[j % 4]}}} for j in range(8)]},
+        {"model": "c", "samples": [{"id": "q0", "target": "A", "scores": {"t": {"value": 0, "answer": "C"}}}] + [{"id": f"ok{j}", "target": "ABCD"[j % 4], "scores": {"t": {"value": 1, "answer": "ABCD"[j % 4]}}} for j in range(8)]},
+        {"model": "d", "samples": [{"id": "q0", "target": "A", "scores": {"t": {"value": 0, "answer": "D"}}}] + [{"id": f"ok{j}", "target": "ABCD"[j % 4], "scores": {"t": {"value": 1, "answer": "ABCD"[j % 4]}}} for j in range(8)]},
+    ]
+    ms_p = json.loads(re.search(r'<script type="application/json" id="forensics-data">([\s\S]*?)</script>', forensics_html.render_html(ms_uf, compare=True)).group(1))
+    q0_cards = [it for it in ms_p["items"] if it["id"] == "q0"]
+    assert len(q0_cards) == 2 and {it.get("sc") for it in q0_cards} == {"s", "t"}
+    assert ms_p["exec"]["uf_n"] == 2 and sum(any(f.startswith("uf_") for f in it["fl"]) for it in q0_cards) == 2
+
 
 
 

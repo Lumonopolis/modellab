@@ -819,7 +819,7 @@ def compare_runs(runs, *, suspects=None, items_by_id=None, top=20, html_meta=Non
                             "agreeing_models": agree_n, "total_models": len(scored), "agreement_rate": F._r4(agree_n / len(scored)), "input": inp, "model_answers": ans_map}
                 universal.append(uf_entry)
                 if html_meta is not None:
-                    html_meta["uf_by_key"][key] = uf_entry
+                    html_meta["uf_by_key"].setdefault(key, []).append((grp_sc, uf_entry))
         if uf_same_model_drops:
             unchecked.append(f"universal_failures: deduplicated {uf_same_model_drops} repeated-model vote(s) sharing the same model identity")
         if uf_prompt_diff:
