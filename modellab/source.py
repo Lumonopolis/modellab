@@ -26,7 +26,7 @@ DIFF = ["diff", "--no-color", "--no-ext-diff", "--no-textconv", "--src-prefix=a/
 
 
 def _in_git_repo(cwd):
-    if os.environ.get("GIT_DIR"):
+    if os.environ.get("GIT_DIR") or os.environ.get("GIT_WORK_TREE"):
         return True
     cur = Path(cwd).resolve()
     while True:

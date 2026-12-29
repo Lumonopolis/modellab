@@ -2,6 +2,7 @@
 
 import fcntl
 import os
+import select
 import signal
 import socket
 import subprocess
@@ -38,7 +39,8 @@ def run(root, disk_floor):
                              stdout=subprocess.PIPE,
                              env={**os.environ, "MODELLAB_RUN_ID": "probe"}, start_new_session=True)
     try:
-        child.stdout.readline()
+        if select.select([child.stdout], [], [], 10.0)[0]:
+            child.stdout.readline()
         check("process footprint", lambda: _footprint(child.pid))
         check("bytes written", lambda: _written(child.pid))
         check("run tag", lambda: _tag(child.pid))

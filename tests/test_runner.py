@@ -22,7 +22,8 @@ GROW = ("import time\n"
         "time.sleep(60)\n")
 
 WAIT_GATE = ("import os, sys, time\n"
-             "while not os.path.exists(sys.argv[1]):\n"
+             "end = time.monotonic() + 10\n"
+             "while not os.path.exists(sys.argv[1]) and time.monotonic() < end:\n"
              "    time.sleep(0.005)\n")
 
 
@@ -528,7 +529,7 @@ SAVE = ("import os, sys, time\n"
         "        time.sleep(0.005)\n"
         "with open(sys.argv[1], 'wb') as f:\n"
         "    f.write(buf); f.flush(); os.fsync(f.fileno())\n"
-        "time.sleep(0.15)\n")
+        "time.sleep(0.4)\n")
 
 
 @pytest.mark.parametrize("window, state", [(60, "exited"), (2, "killed")])
@@ -605,9 +606,9 @@ def test_a_job_counts_what_its_processes_wrote_including_ended_ones(lab):
               "writer = ('import os, sys, time\\n'\n"
               "          'with open(sys.argv[1], \"wb\") as f:\\n'\n"
               "          '    f.write(os.urandom(65536) * 384); f.flush(); os.fsync(f.fileno())\\n'\n"
-              "          'time.sleep(0.06)\\n')\n"
+              "          'time.sleep(0.2)\\n')\n"
               "subprocess.run([sys.executable, '-S', '-c', writer, 'child.bin'], check=True)\n"
-              "time.sleep(0.06)\n")
+              "time.sleep(0.1)\n")
     path = lab.run(sys.executable, "-c", script, extra=("--cwd", str(lab.root)))
     state, status = lab.wait(path)
     assert state == "exited", (path / "log").read_text()

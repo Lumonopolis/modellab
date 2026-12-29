@@ -64,36 +64,40 @@ def _align_bool_binary(humans, scorers):
     return scorers
 
 
-def _bootstrap_pool(rng, n, total):
-    """Draw `total` bit-exact uniform integers in [0, n) matching rng.randrange(n)."""
-    gb = rng.getrandbits
-    k = n.bit_length()
-    repeat = itertools.repeat
-    scale = (1 << k) / n
-    est = int(total * scale) + max(64, n)
-    pool = [r for r in map(gb, repeat(k, est)) if r < n]
-    while (missing := total - len(pool)) > 0:
-        extra = int(missing * scale) + 64
-        pool.extend(r for r in map(gb, repeat(k, extra)) if r < n)
-    return pool[:total]
+_BOOTSTRAP_CHUNK = 65536
 
 
 def _bootstrap_code_counts(rng, n, codes, n_codes, resamples):
     """Yield exact per-draw (code, weight) iterables matching [rng.randrange(n) for _ in range(n)]."""
-    total = resamples * n
-    pool = _bootstrap_pool(rng, n, total)
+    gb = rng.getrandbits
+    k = n.bit_length()
+    repeat = itertools.repeat
+    scale = (1 << k) / n
     get_code = codes.__getitem__
-    if n_codes <= 16:
-        mapped = bytes(map(get_code, pool))
-        code_ids = tuple(range(n_codes))
-        for off in range(0, total, n):
-            cnt = mapped[off:off + n].count
-            yield [(c, w) for c in code_ids if (w := cnt(c))]
-    else:
-        mapped = list(map(get_code, pool))
-        counter = collections.Counter
-        for off in range(0, total, n):
-            yield counter(mapped[off:off + n]).items()
+    use_bytes = n_codes <= 16
+    code_ids = tuple(range(n_codes)) if use_bytes else None
+    counter = collections.Counter
+    batch = max(1, min(resamples, _BOOTSTRAP_CHUNK // max(n, 1)))
+    buf = []
+    remaining = resamples
+    while remaining > 0:
+        take = batch if remaining >= batch else remaining
+        need_total = take * n
+        while (missing := need_total - len(buf)) > 0:
+            est = int(missing * scale) + max(64, n)
+            buf.extend(r for r in map(gb, repeat(k, est)) if r < n)
+        chunk = buf[:need_total]
+        buf = buf[need_total:]
+        if use_bytes:
+            mapped = bytes(map(get_code, chunk))
+            for off in range(0, need_total, n):
+                cnt = mapped[off:off + n].count
+                yield [(c, w) for c in code_ids if (w := cnt(c))]
+        else:
+            mapped = list(map(get_code, chunk))
+            for off in range(0, need_total, n):
+                yield counter(mapped[off:off + n]).items()
+        remaining -= take
 
 
 def _bootstrap_categorical(humans, scorers, human_classes, best, seed, resamples=RESAMPLES):
