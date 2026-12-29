@@ -288,3 +288,19 @@ def test_post_d276ce5_codex_regressions(tmp_path):
     }])
     assert not any(f["kind"] == "memory_ceiling_risk" for f in dec_gb["findings"])
     assert dec_gb["runs"][0]["peak_budget_ratio"] == pytest.approx(0.848, abs=0.002)
+
+    # 10. Post-eba8fa5 Codex regressions: -nan, duplicate alias NaN, prefixed JSONL, mixed epoch+step+val JSONL,
+    #     HF train_runtime summary, sub-second step_s throttling, and HTML metric direction parity (val_wer).
+    assert any(f["kind"] == "nan_or_inf_loss" for f in train_forensics.audit([{"log": "Iter 1: Train loss -nan\n"}])["findings"])
+    assert any(f["kind"] == "nan_or_inf_loss" for f in train_forensics.audit([{"log": '{"step":1,"loss":1,"train_loss":"NaN"}\n'}])["findings"])
+    assert any(f["kind"] == "nan_or_inf_loss" for f in train_forensics.audit([{"log": 'INFO {"step":1,"loss":"NaN"}\n'}])["findings"])
+    mix_ep_st = "\n".join(json.dumps({"epoch": 1, "step": i, "loss": v}) for i, v in enumerate([1, 1, 1, 1, 1, 100], 1)) + '\n{"epoch":1,"val_loss":1}\n'
+    assert any(f["kind"] == "loss_spike" for f in train_forensics.audit([{"log": mix_ep_st}])["findings"])
+    hf_sum = "\n".join(f"{{'epoch':{i},'loss':{v}}}" for i, v in enumerate([1, 1, 1, 1, 1, 7], 1)) + "\n{'train_runtime':100,'train_loss':2,'epoch':6}\n"
+    assert any(f["kind"] == "loss_spike" for f in train_forensics.audit([{"log": hf_sum}])["findings"])
+    sub_sec = "\n".join(f"Step {i} loss={1.0 / i:.4f} step_s={0.1 if i <= 4 else 1.0}" for i in range(1, 9))
+    assert any(f["kind"] == "step_time_throttling" for f in train_forensics.audit([{"log": sub_sec}])["findings"])
+    wer_log = "\n".join(json.dumps({"epoch": e, "train_loss": 1.0 - 0.1 * e, "val_loss": 1.0 - 0.08 * e, "val_wer": 0.6 - 0.1 * e}) for e in range(1, 6))
+    wer_html = train_forensics_html.render_html([{"log": wer_log}])
+    wer_p = json.loads(re.search(r'<script type="application/json" id="train-forensics-data">([\s\S]*?)</script>', wer_html).group(1))
+    assert wer_p["m_hib"]["val_wer"] is False

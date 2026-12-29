@@ -11,9 +11,9 @@ from pathlib import Path
 _INF_NAN_RE = re.compile(r"(?<![A-Za-z0-9_])([+-]?(?:nan|inf|infinity))(?![A-Za-z0-9_])", re.I)
 _MLX_VLM_START_RE = re.compile(r"Starting training\.\.\.,\s*iterations:\s*(\d+)", re.I)
 _MLX_VLM_ITER_RE = re.compile(r"^\s*Training\s*\(\s*iteration\s+(\d+)\s*\)\s*:", re.I)
-_MLX_VLM_MEASURE_RE = re.compile(r"^\s*Step\s+(\d+)\s*:\s*measure\s+([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?|nan|[+-]?inf)\b", re.I)
+_MLX_VLM_MEASURE_RE = re.compile(r"^\s*Step\s+(\d+)\s*:\s*measure\s+([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?|[+-]?nan|[+-]?inf)\b", re.I)
 _MLX_LM_TRAIN_RE = re.compile(
-    r"^\s*Iter\s+(\d+)\s*:\s*Train\s+loss\s+([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?|nan|[+-]?inf)"
+    r"^\s*Iter\s+(\d+)\s*:\s*Train\s+loss\s+([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?|[+-]?nan|[+-]?inf)"
     r"(?:.*?Learning\s+Rate\s+([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?))?"
     r"(?:.*?It/sec\s+([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?))?"
     r"(?:.*?Tokens/sec\s+([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?))?"
@@ -21,7 +21,7 @@ _MLX_LM_TRAIN_RE = re.compile(
     re.I,
 )
 _MLX_LM_VAL_RE = re.compile(
-    r"^\s*Iter\s+(\d+)\s*:\s*Val\s+loss\s+([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?|nan|[+-]?inf)"
+    r"^\s*Iter\s+(\d+)\s*:\s*Val\s+loss\s+([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?|[+-]?nan|[+-]?inf)"
     r"(?:.*?Val\s+took\s+([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)s)?",
     re.I,
 )
@@ -178,6 +178,9 @@ def _extract_kv_from_dict(d):
         "sec": None, "elapsed_s": None, "it_s": None, "tok_s": None, "mem_gb": None,
         "metrics": {}, "best_marked": False, "phase": None,
     }
+    if "train_runtime" in lower_map or "train_samples_per_second" in lower_map:
+        # HuggingFace final run summary dict reports whole-run average train_loss; do not overwrite final epoch loss.
+        return None
     has_signal = False
     for lk, (orig_k, raw_v) in lower_map.items():
         if lk in _AXIS_KEYS:
@@ -188,11 +191,13 @@ def _extract_kv_from_dict(d):
         v = _to_float(raw_v)
         if v is None:
             continue
-        if lk in _TRAIN_LOSS_KEYS and rec["train_loss"] is None:
-            rec["train_loss"] = v
+        if lk in _TRAIN_LOSS_KEYS:
+            if rec["train_loss"] is None or not math.isfinite(v):
+                rec["train_loss"] = v
             has_signal = True
-        elif lk in _VAL_LOSS_KEYS and rec["val_loss"] is None:
-            rec["val_loss"] = v
+        elif lk in _VAL_LOSS_KEYS:
+            if rec["val_loss"] is None or not math.isfinite(v):
+                rec["val_loss"] = v
             has_signal = True
         elif lk in _LR_KEYS and rec["lr"] is None:
             rec["lr"] = v
@@ -208,8 +213,9 @@ def _extract_kv_from_dict(d):
             rec["mem_gb"] = v
         elif lk not in _NON_METRIC_KEYS:
             if (
-                lk.startswith(("val_", "eval_", "valid_", "train_", "test_"))
-                or any(tok in lk for tok in ("loss", "acc", "f1", "iou", "mae", "rmse", "map", "auc", "ppl", "perplexity", "grad_norm", "measure"))
+                not math.isfinite(v)
+                or lk.startswith(("val_", "eval_", "valid_", "train_", "test_"))
+                or any(tok in lk for tok in ("loss", "acc", "f1", "iou", "mae", "rmse", "mse", "wer", "cer", "brier", "ece", "map", "auc", "ppl", "perplexity", "grad_norm", "measure"))
             ):
                 rec["metrics"][orig_k] = v
                 has_signal = True
@@ -363,22 +369,24 @@ def _parse_log_text(text, *, train_json=None):
             })
             continue
 
-        # 5. Standalone JSONL or HuggingFace Python-dict line
-        if line.startswith("{") and line.endswith("}"):
-            obj = _safe_parse_dict(line)
-            if isinstance(obj, dict):
-                rec = _extract_kv_from_dict(obj)
-                if rec is not None:
-                    # Skip standalone summary blobs with no axis unless they look like HF trainer logs
-                    if rec["x_kind"] == "epoch":
-                        epoch_pts.append(rec)
-                    elif rec["x_kind"] == "step":
-                        step_pts.append(rec)
-                    elif rec["train_loss"] is not None or rec["val_loss"] is not None:
-                        rec["x"] = float(len(step_pts) + 1)
-                        rec["x_kind"] = "step"
-                        step_pts.append(rec)
-                continue
+        # 5. Standalone or log-prefixed JSONL / HuggingFace Python-dict line (e.g. `INFO {"step": 1, "loss": ...}`)
+        if line.endswith("}") and "{" in line:
+            br = line.find("{")
+            prefix = line[:br].strip()
+            if br == 0 or (not _EP_PREFIX_RE.search(prefix) and not _STEP_PREFIX_RE.search(prefix)):
+                obj = _safe_parse_dict(line[br:])
+                if isinstance(obj, dict):
+                    rec = _extract_kv_from_dict(obj)
+                    if rec is not None:
+                        if rec["x_kind"] == "epoch":
+                            epoch_pts.append(rec)
+                        elif rec["x_kind"] == "step":
+                            step_pts.append(rec)
+                        elif rec["train_loss"] is not None or rec["val_loss"] is not None or any(not math.isfinite(mv) for mv in rec["metrics"].values()):
+                            rec["x"] = float(len(step_pts) + 1)
+                            rec["x_kind"] = "step"
+                            step_pts.append(rec)
+                    continue
 
         # 6. Generic PyTorch / custom epoch or step KV line
         ep_m = _EP_PREFIX_RE.search(line)
@@ -500,18 +508,29 @@ def _parse_log_text(text, *, train_json=None):
         if not math.isfinite(mv):
             all_nonfinite.append((mx, "step", "measure", str(mv)))
 
-    # If epoch records contain multiple distinct steps per epoch (e.g. JSONL logging both epoch and step), use step axis.
+    # If epoch records contain multiple distinct steps per epoch (e.g. JSONL logging both epoch and step, with optional stepless epoch-end val_loss), use step axis.
     if epoch_pts:
         steps_by_ep = {}
         for pt in epoch_pts:
             st_v = pt.get("_step")
             if st_v is not None:
                 steps_by_ep.setdefault((pt.get("phase"), pt["x"]), set()).add(st_v)
-        if any(len(s) > 1 for s in steps_by_ep.values()) and all(pt.get("_step") is not None for pt in epoch_pts):
+        if any(len(s) > 1 for s in steps_by_ep.values()):
+            last_step = 0.0
+            converted = []
             for pt in epoch_pts:
-                pt["x"] = pt["_step"]
-                pt["x_kind"] = "step"
-            step_pts = epoch_pts + step_pts
+                st_v = pt.get("_step")
+                if st_v is not None:
+                    pt["x"] = st_v
+                    pt["x_kind"] = "step"
+                    last_step = st_v
+                    converted.append(pt)
+                else:
+                    ep_steps = steps_by_ep.get((pt.get("phase"), pt["x"]))
+                    pt["x"] = max(ep_steps) if ep_steps else (last_step if last_step > 0 else pt["x"])
+                    pt["x_kind"] = "step"
+                    converted.append(pt)
+            step_pts = converted + step_pts
             epoch_pts = []
 
     # Choose primary series: prefer epoch summaries when available (>=2 epochs or no step series), else step series.
@@ -876,10 +895,11 @@ def _analyze_run(loaded, *, metric=None):
         baseline = min(early_med, p25) if early_med > 0 and p25 > 0 else max(early_med, p25)
         tail_k = max(3, len(post_warm) // 4)
         tail_med = statistics.median(v for _, v in post_warm[-tail_k:])
+        min_delta = 2.0 if (x_kind == "epoch" and dur_unit == "s" and baseline >= 1.0) else 0.05
         # Also detect any >=3 consecutive slow steps at >= 1.5x baseline (catching mid-run throttling/contention)
         consec_run, best_consec = [], []
         for sx, sv in post_warm:
-            if baseline > 0 and sv >= 1.5 * baseline and (sv - baseline >= 2.0 or dur_unit == "s/it"):
+            if baseline > 0 and sv >= 1.5 * baseline and (sv - baseline >= min_delta or dur_unit == "s/it"):
                 consec_run.append((sx, sv))
                 if len(consec_run) > len(best_consec):
                     best_consec = list(consec_run)
@@ -888,7 +908,7 @@ def _analyze_run(loaded, *, metric=None):
         ratio_tail = (tail_med / baseline) if baseline > 0 else 1.0
         ratio_consec = (statistics.median(v for _, v in best_consec) / baseline) if (len(best_consec) >= 3 and baseline > 0) else 1.0
         slowdown_ratio = max(ratio_tail, ratio_consec)
-        tail_hit = ratio_tail >= 1.5 and (tail_med - baseline >= 2.0 or dur_unit == "s/it")
+        tail_hit = ratio_tail >= 1.5 and (tail_med - baseline >= min_delta or dur_unit == "s/it")
         consec_hit = len(best_consec) >= 3 and ratio_consec >= 1.5
         if tail_hit or consec_hit:
             onset_x = best_consec[0][0] if consec_hit else post_warm[-tail_k][0]

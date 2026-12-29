@@ -113,11 +113,17 @@ def _build_payload(result, analyses):
     worst_slow = max((r["slow"] for r in runs_out if r["slow"] is not None), default=None)
     med_steps = [r["med_s"] for r in runs_out if r["med_s"] is not None]
 
+    m_hib = {}
+    for mk in all_metrics:
+        vals = [p[1] for r in runs_out for p in r["ms"].get(mk, ())]
+        m_hib[mk] = False if mk in ("val_loss", "train_loss") else TF._metric_higher_is_better(mk, vals)
+
     return {
         "passed": bool(result["passed"]),
         "n_findings": len(result["findings"]),
         "runs": runs_out,
         "metrics": all_metrics,
+        "m_hib": m_hib,
         "def_m": default_metric,
         "ranking": (result.get("comparison") or {}).get("ranking") or [],
         "findings": [{"r": f["run"], "k": f["kind"], "s": f["severity"], "d": f["detail"]} for f in result["findings"]],
@@ -322,7 +328,7 @@ function render(){
     vr.forEach(r=>{
       const pts=r.ms[S.metric];
       if(pts&&pts.length){
-        const hib=r.pm&&r.pm.name===S.metric?r.pm.higher_is_better:!/loss|mae|rmse|err|ppl|fp|bias/i.test(S.metric);
+        const hib=D.m_hib&&S.metric in D.m_hib?D.m_hib[S.metric]:(r.pm&&r.pm.name===S.metric?r.pm.higher_is_better:true);
         const bp=pts.reduce((b,c)=>(hib?c[1]>b[1]:c[1]<b[1])?c:b,pts[0]);
         mSeries.push({ri:r.i,name:r.name,col:r.col,dash:false,pts,pin:bp,anoms:r.an.filter(a=>a.k==="best_checkpoint_mismatch")});
       }
