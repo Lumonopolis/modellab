@@ -558,6 +558,8 @@ def check(spec, outputs=()):
             for field in [pane["field"]] + ([pane["against"]] if pane["show"] == "diff" else []):
                 if field not in item:
                     problems.append(f"item {item['id']}: no field {field!r} for its pane")
+                elif item[field] is None and pane["show"] in ("text", "markdown", "diff"):
+                    problems.append(f"item {item['id']}: pane field {field!r} is null")
                 else:
                     try:
                         path = media_path(folder, item[field])
@@ -646,6 +648,10 @@ def freeze(folder):
                 (in_pane and depth == 0) or is_chat_msg or in_chat_media or is_typed_media or set(value) <= media_dict_keys
             ):
                 raise Invalid(f"item {item_id}: media dict cannot contain both 'file' and 'media'")
+            if (in_chat_media or is_typed_media) and "file" in value and not isinstance(value["file"], str):
+                raise Invalid(f"item {item_id}: invalid media file path {value['file']!r}")
+            if (in_chat_media or is_typed_media) and "media" in value and not isinstance(value["media"], str):
+                raise Invalid(f"item {item_id}: invalid media name {value['media']!r}")
             if "media" in value and value["media"] is not None and not isinstance(value["media"], list) and (
                 (in_pane and depth == 0) or is_chat_msg or in_chat_media or is_typed_media
             ):

@@ -2677,25 +2677,29 @@ def test_scorer_check_pass7_convergence_regressions(tmp_path):
     _, ext_sum = scorer_check.evaluate(ext_m, swap_scores=ext_sw, swap_mode="auto", seed=1)
     assert ext_sum["passed"] is True and ext_sum["swap"]["unexpected_items"] == 1 and ext_sum["swap"]["flip_rate"] == pytest.approx(0.01)
 
+    # 25. Post-afcb5e5 P1 regressions (Codex):
+    #     (a) model_graded_qa with 40% yes/no answers + 60% prose and constant C grade refuses --use auto (never false PASSes)
+    #     (b) 3-class canonical A/B/C (or 1/2/3) under --swap-mode auto aborts as ambiguous rather than swapping A<->B and false-FAILing
+    mg_gap_h = {f"i{i}": ("yes" if i < 80 else "no") for i in range(100)}
+    mg_gap_log = {
+        "path": "mg_gap.eval", "scorers": ["model_graded_qa"],
+        "rows": [{
+            "id": f"i{i}", "epoch": 1, "error": None, "targets": [f"ref {i}"],
+            "scores": {"model_graded_qa": {
+                "value": 1.0, "raw": "C", "values": None,
+                "answer": ("yes" if i < 20 else ("Yes, based on the evidence." if i < 80 else "no")),
+                "explanation": None,
+            }},
+        } for i in range(100)],
+    }
+    with pytest.raises(SystemExit, match="Ambiguous .eval log"):
+        scorer_check.load_eval_scores(mg_gap_log, use="auto", hinted_kind="categorical", human_labels=mg_gap_h)
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+    abc_h = [("A", "B", "C")[i % 3] for i in range(60)]
+    abc_m = [{"id": f"i{i}", "human": h, "scorer": h} for i, h in enumerate(abc_h)]
+    abc_sw = {f"i{i}": (h, None) for i, h in enumerate(abc_h)}
+    with pytest.raises(SystemExit, match="Ambiguous --swap labels"):
+        scorer_check.evaluate(abc_m, kind="categorical", swap_scores=abc_sw, swap_mode="auto", seed=1)
+    _, abc_can = scorer_check.evaluate(abc_m, kind="categorical", swap_scores=abc_sw, swap_mode="canonical", seed=1)
+    assert abc_can["passed"] is True and abc_can["swap"]["flip_rate"] == 0.0
 

@@ -1242,19 +1242,23 @@ def test_gold_audit_pass7_convergence_regressions(tmp_path):
     (chat_sz_miss / "items.jsonl").write_text('{"id": "x", "chat": [{"role": "user", "content": "Read", "media": [{"file": "gone.pdf", "size": 123}]}]}\n')
     assert gold_audit.audit(chat_sz_miss)["passed"] is False
 
+    # 19. Post-afcb5e5 P1 regressions (Codex):
+    #     (a) Chat attachment with null file {"type": "image", "file": null} fails both gold_audit and gold.freeze
+    #     (b) Null text pane fails gold.check/gold.freeze just like gold_audit
+    chat_null = tmp_path / "chat-null"
+    chat_null.mkdir()
+    (chat_null / "task.toml").write_text('[[pane]]\nfield = "chat"\nshow = "chat"\n')
+    (chat_null / "items.jsonl").write_text('{"id": "a", "chat": [{"role": "user", "content": "describe", "media": [{"type": "image", "file": null}]}]}\n')
+    assert gold_audit.audit(chat_null)["passed"] is False
+    with pytest.raises(gold.Invalid):
+        gold.freeze(chat_null)
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+    null_txt = tmp_path / "null-txt"
+    null_txt.mkdir()
+    (null_txt / "task.toml").write_text('[[pane]]\nfield = "prompt"\nshow = "text"\n')
+    (null_txt / "items.jsonl").write_text('{"id": "a", "prompt": null}\n')
+    assert gold_audit.audit(null_txt)["passed"] is False
+    assert gold.check(null_txt)
+    with pytest.raises(gold.Invalid):
+        gold.freeze(null_txt)
 

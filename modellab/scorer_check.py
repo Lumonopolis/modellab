@@ -852,7 +852,7 @@ def load_eval_scores(log, *, scorer=None, use="auto", hinted_kind=None, human_vo
             )
             raw_match_rate = (raw_hits / len(all_raws)) if all_raws else 0.0
             ci_map = _ci_grade_map(norm_hv) if is_grade_or_bin else {}
-            if is_model_graded and is_grade_or_bin and ans_match_rate >= 0.50 and (raw_match_rate >= 0.25 or ci_map):
+            if is_model_graded and is_grade_or_bin and (ans_match_rate >= 0.50 or (not human_is_explicit_grade and ans_match_rate >= 0.25)) and (raw_match_rate >= 0.25 or ci_map):
                 raise SystemExit(
                     f"Ambiguous .eval log for {chosen!r} under --use auto: {name!r} stores the model completion in answer "
                     "and the grader verdict in score, and both match the human label vocabulary; "
@@ -2152,6 +2152,7 @@ def _evaluate_swap(matched, swap_scores, seed, *, swap_mode="auto", max_flip_rat
         resolved_mode, pair = "canonical", None
     else:
         all_swap_toks = set(all_scorer_labels) | human_allowed
+        non_tie_toks = all_swap_toks - scorer_metrics.TIE_LABELS
         human_multiclass = (
             ({"a", "b", "c"} <= human_allowed or {"1", "2", "3"} <= human_allowed)
             and len(human_allowed - scorer_metrics.TIE_LABELS) >= 4
@@ -2161,6 +2162,12 @@ def _evaluate_swap(matched, swap_scores, seed, *, swap_mode="auto", max_flip_rat
                 f"Ambiguous --swap labels {sorted(all_swap_toks)[:6]} under --swap-mode auto: "
                 "if one code represents a tie, relabel the tie as 'tie' (e.g. 1/2/tie or A/B/tie); "
                 "otherwise pass --swap-mode canonical if 0/1/2 are content classes"
+            )
+        if not human_multiclass and not human_pairs and len(non_tie_toks) == 3 and ({"a", "b", "c"} <= non_tie_toks or {"1", "2", "3"} <= non_tie_toks):
+            raise SystemExit(
+                f"Ambiguous --swap labels {sorted(all_swap_toks)[:6]} under --swap-mode auto: "
+                "pass --swap-mode canonical (if A/B/C or 1/2/3 are three content classes) "
+                "or --swap-mode position (if the third label represents a tie and A/B or 1/2 are slot positions)"
             )
         if human_multiclass:
             resolved_mode, pair = "canonical", None

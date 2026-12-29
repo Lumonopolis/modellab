@@ -170,14 +170,18 @@ def _walk_media(val, field, iid, folder, media_root, root, frozen, strict, pane_
     if isinstance(val, dict) and str(val.get("type") or "").lower() == "tool_use":
         in_tool_arg = True
     if isinstance(val, dict) and ("media" in val or "file" in val):
-        # Chat messages may carry "media": null or "media": [...] (attachment list); nested tool args at depth >= 2 stay non-strict.
-        if pane_show == "chat" and ("media" in val and (val["media"] is None or isinstance(val["media"], list)) and "file" not in val):
+        # Chat message containers (depth <= 1, not inside attachment lists or typed media blocks) may carry nullable "media"/"file" or "media": [...].
+        is_chat_msg_container = (
+            pane_show == "chat" and depth <= 1 and not strict
+            and str(val.get("type") or "").strip().lower() not in _TYPED_MEDIA_TYPES
+        )
+        if is_chat_msg_container and ("media" in val and (val["media"] is None or isinstance(val["media"], list)) and "file" not in val):
             return {k: _walk_media(v, field, iid, folder, media_root, root, frozen,
                                    (k == "media" and isinstance(v, list) and bool(v)), pane_show, cache,
                                    mkeys, mshas, seen_media, fails, warns, unchecked, top_level=False, depth=depth + 1,
                                    in_tool_arg=in_tool_arg or (k in _TOOL_ARG_KEYS))
                     for k, v in val.items()}
-        if pane_show == "chat" and ("file" in val and val["file"] is None and "media" not in val):
+        if is_chat_msg_container and ("file" in val and val["file"] is None and "media" not in val):
             return {k: _walk_media(v, field, iid, folder, media_root, root, frozen, False, pane_show, cache,
                                    mkeys, mshas, seen_media, fails, warns, unchecked, top_level=False, depth=depth + 1,
                                    in_tool_arg=in_tool_arg or (k in _TOOL_ARG_KEYS))
@@ -185,7 +189,7 @@ def _walk_media(val, field, iid, folder, media_root, root, frozen, strict, pane_
         # Top-level declared pane dicts (matching gold.media_path), direct chat message dicts, typed media blocks (e.g. {"type": "image", "file": ...}), and top-level bare refs are checked strictly.
         bare_ref = set(val) <= {"file", "media"} and isinstance(val.get("file", val.get("media")), str)
         top_pane_media = top_level and depth == 0 and pane_show is not None and isinstance(val.get("file", val.get("media")), str)
-        typed_media = (not in_tool_arg) and str(val.get("type") or "").strip().lower() in _TYPED_MEDIA_TYPES and isinstance(val.get("file", val.get("media")), str)
+        typed_media = (not in_tool_arg) and str(val.get("type") or "").strip().lower() in _TYPED_MEDIA_TYPES
         eff_strict = strict or (pane_show == "chat" and depth <= 1) or top_pane_media or typed_media or (top_level and (pane_show not in (None, "fields", "chat") or (pane_show != "chat" and bare_ref)))
         if in_tool_arg and not eff_strict:
             raw_arg = val.get("file") if isinstance(val.get("file"), str) else None
