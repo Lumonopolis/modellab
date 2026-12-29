@@ -70,7 +70,8 @@ def register(commands, Parser):
                                    "or items.jsonl field (prefix with labels: or item: if ambiguous)")
     scorer_check.add_argument("--field", help="JSONL source: column holding the scorer's prediction or score")
     scorer_check.add_argument("--reason-field", help="JSONL source: column holding the scorer's explanation")
-    scorer_check.add_argument("--prob-field", help="JSONL source: column holding predicted confidence/probability in [0, 1] for ECE/Brier calibration")
+    scorer_check.add_argument("--prob-field",
+                              help="JSONL source: column holding predicted confidence in the scorer's chosen label in [0, 1] for ECE/Brier calibration")
     scorer_check.add_argument("--scorer", help=".eval source: which scorer to check (default: the log's first)")
     scorer_check.add_argument("--use", choices=("auto", "score", "answer"), default="auto",
                               help=".eval source: compare the scorer's numeric score or parsed answer (default: auto)")
@@ -89,6 +90,8 @@ def register(commands, Parser):
                               help="fail closed if any human class with >=5 items has recall below this threshold (default: fail on 0.0 collapse)")
     scorer_check.add_argument("--max-ece", type=float,
                               help="fail closed if calibration ECE exceeds this threshold")
+    scorer_check.add_argument("--allow-subset", action="store_true",
+                              help="allow checking a subset of human-labeled items instead of requiring >=90%% coverage of all human labels")
     scorer_check.add_argument("--sample", type=int, default=24, help="items per sheet set (default 24)")
     scorer_check.add_argument("--seed", type=int, help="for the sample and bootstrap intervals (default: new, recorded)")
     scorer_check.add_argument("--to", help="a new folder (default: ./scorer-check-<source>)")
@@ -234,16 +237,21 @@ def _load_scorer_source(host, source_path, args, hinted_kind, *, is_swap=False):
         scores, scorer_source, score_events = scorer_check.load_eval_scores(
             log, scorer=args.scorer, use=args.use,
             hinted_kind=hinted_kind if args.kind == "auto" else args.kind)
-        return scores, {}, scorer_source, score_events
+        epoch_totals = {}
+        for row in log.get("rows", []):
+            iid = str(row["id"])
+            epoch_totals[iid] = epoch_totals.get(iid, 0) + 1
+        return scores, {}, scorer_source, score_events, epoch_totals
     if not is_swap and (args.scorer or args.use != "auto"):
         raise SystemExit("--scorer and --use apply to Inspect AI .eval logs, not JSONL files")
     if not is_swap and args.prob_field is not None:
-        return scorer_check.load_jsonl_scores(
+        scores, probs, scorer_source, score_events = scorer_check.load_jsonl_scores(
             source_path, field=args.field, reason_field=args.reason_field, prob_field=args.prob_field)
+        return scores, probs, scorer_source, score_events, None
     ignore = (args.prob_field,) if args.prob_field else ()
     scores, scorer_source, score_events = scorer_check.load_jsonl_scores(
         source_path, field=args.field, reason_field=args.reason_field, ignore_fields=ignore)
-    return scores, {}, scorer_source, score_events
+    return scores, {}, scorer_source, score_events, None
 
 
 def cmd_scorer_check(args):
@@ -278,16 +286,21 @@ def cmd_scorer_check(args):
         raise SystemExit(f"Invalid gold set {args.set}: {error}")
 
     host = cli.local_host()
-    scores, probs, scorer_source, score_events = _load_scorer_source(host, source_path, args, hinted_kind, is_swap=False)
+    scores, probs, scorer_source, score_events, epoch_totals = _load_scorer_source(
+        host, source_path, args, hinted_kind, is_swap=False)
     scored_or_noted = set(scores) | {event["id"] for event in score_events}
     if unknown := sorted(scored_or_noted - set(known)):
         raise SystemExit(f"{len(unknown)} items in {source_path.name} are not in {args.set}, e.g. {unknown[:5]}.")
 
     swap_scores = None
+    swap_source = None
     swap_events = []
     if args.swap:
         swap_path = Path(args.swap).resolve()
-        swap_scores, _, _, raw_swap_events = _load_scorer_source(host, swap_path, args, hinted_kind, is_swap=True)
+        if swap_path.exists() and source_path.exists() and os.path.samefile(source_path, swap_path):
+            raise SystemExit("--swap must point to a different scorer file from the primary source")
+        swap_scores, _, swap_source, raw_swap_events, _ = _load_scorer_source(
+            host, swap_path, args, hinted_kind, is_swap=True)
         swap_events = [{**event, "source": "swap"} for event in raw_swap_events]
         swap_ids = set(swap_scores) | {event["id"] for event in swap_events}
         if unknown_swap := sorted(swap_ids - set(known)):
@@ -309,24 +322,38 @@ def cmd_scorer_check(args):
             entry["prob"] = probs[item_id]
         matched.append(entry)
 
-    failed_human_ids = {event["id"] for event in score_events if event["id"] in humans and event["id"] not in scores}
-    attempted_count = len(matched) + len(failed_human_ids)
+    failed_human_ids = {
+        event["id"] for event in score_events
+        if event["id"] in humans and event["id"] not in scores
+    }
+    attempted_count = (len(matched) + len(failed_human_ids)) if args.allow_subset else len(humans)
+    epoch_coverage = None
+    if epoch_totals is not None and matched:
+        matched_ids = {m["id"] for m in matched}
+        total_ep = sum(epoch_totals.get(iid, 0) for iid in matched_ids)
+        failed_ep = sum(1 for ev in score_events if ev["id"] in matched_ids and "epoch" in ev)
+        if total_ep > len(matched_ids):
+            epoch_coverage = (max(0, total_ep - failed_ep), total_ep)
+
     seed = args.seed if args.seed is not None else random.randrange(2**31)
     evaluated, summary = scorer_check.evaluate(
         matched, kind=args.kind, hinted_kind=hinted_kind, seed=seed,
         min_class_recall=args.min_class_recall, max_ece=args.max_ece,
         slices_spec=args.slice_by, items_by_id=known,
         swap_scores=swap_scores, swap_mode=args.swap_mode, max_flip_rate=args.max_flip_rate,
-        attempted_count=attempted_count,
+        attempted_count=attempted_count, allow_subset=args.allow_subset,
+        total_human_count=len(humans), prob_requested=args.prob_field is not None,
+        epoch_coverage=epoch_coverage,
     )
     all_events = [*human_events, *score_events, *swap_events, *match_events]
     recorded = str(folder.resolve()) + (f"@{files.name}" if files != folder else "")
-    disagreed_ids = [item["id"] for item in evaluated if item["disagreement"] > 0]
+    disagreed_ids = [item["id"] for item in evaluated if item.get("sheet_disagreement", item["disagreement"]) > 0]
     sheets = []
     if disagreed_ids:
         shown_d = min(args.sample, len(disagreed_ids))
+        label_what = "disagreed with people or flipped on swap" if args.swap else "disagreed with people"
         sheets.append(("disagreements", {"ids": disagreed_ids, "highest": "scorer_disagreement"},
-                       f"{shown_d} of the {len(disagreed_ids)} items where the scorer disagreed with people, worst first"))
+                       f"{shown_d} of the {len(disagreed_ids)} items where the scorer {label_what}, worst first"))
     shown_s = min(args.sample, len(evaluated))
     sheets.append(("sample", {"ids": [item["id"] for item in evaluated]},
                    f"a random sample of {shown_s} of the {len(evaluated)} compared items"))
@@ -347,7 +374,7 @@ def cmd_scorer_check(args):
             sheet_meta.append((name, how, bool(rendered.get("sheets"))))
         verdict = scorer_check.write(
             partial,
-            {"set": recorded, "human_source": human_source, "scorer_source": scorer_source},
+            {"set": recorded, "human_source": human_source, "scorer_source": scorer_source, "swap_source": swap_source},
             summary, all_events, sheet_meta,
         )
         for index in partial.glob("*/sheets.md"):
@@ -367,8 +394,9 @@ def cmd_scorer_check(args):
         headline = (f"agreement {metrics['agreement']:.3f}, kappa {metrics['cohen_kappa']:.3f}, alpha {metrics['krippendorff_alpha']:.3f}"
                     if verdict["kind"] == "categorical"
                     else f"Spearman {metrics['spearman']:.3f}, Kendall {metrics['kendall_tau_b']:.3f}, wkappa {metrics['weighted_kappa']:.3f}")
+        unchecked_tail = f" [{len(verdict['unchecked'])} unchecked — see report.md]" if verdict.get("unchecked") else ""
         print(f"{to / 'report.md'}: {headline} over {verdict['n']} items ({verdict['disagreements']} disagreements), "
-              f"{status_text}")
+              f"{status_text}{unchecked_tail}")
     return 0 if verdict["passed"] else 1
 
 

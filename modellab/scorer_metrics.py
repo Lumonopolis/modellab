@@ -91,16 +91,26 @@ def cohen_kappa(humans, scorers):
     return (observed - expected) / (1.0 - expected)
 
 
+def _center_scale(humans, scorers):
+    """Center around pooled mean before scaling so large offsets (e.g. 1e15) never lose precision."""
+    n = len(humans)
+    pooled_mean = (sum(humans) + sum(scorers)) / (2 * n)
+    hc = [h - pooled_mean for h in humans]
+    sc = [s - pooled_mean for s in scorers]
+    scale = max(max(abs(v) for v in hc), max(abs(v) for v in sc))
+    if scale == 0.0 or not math.isfinite(scale):
+        return None, None
+    return [v / scale for v in hc], [v / scale for v in sc]
+
+
 def weighted_kappa(humans, scorers):
     """Quadratic weighted Cohen's kappa for paired numeric/ordinal values (exact O(n))."""
     n = len(humans)
     if n == 0:
         return 0.0
-    scale = max(max(abs(h) for h in humans), max(abs(s) for s in scorers))
-    if scale == 0.0 or not math.isfinite(scale):
+    hs, ss = _center_scale(humans, scorers)
+    if hs is None:
         return 0.0
-    hs = [h / scale for h in humans]
-    ss = [s / scale for s in scorers]
     mh = sum(hs) / n
     ms = sum(ss) / n
     obs = sum((h - s) ** 2 for h, s in zip(hs, ss)) / n
@@ -132,11 +142,9 @@ def krippendorff_alpha_interval(humans, scorers):
     n = len(humans)
     if n == 0:
         return 0.0
-    scale = max(max(abs(h) for h in humans), max(abs(s) for s in scorers))
-    if scale == 0.0 or not math.isfinite(scale):
+    hs, ss = _center_scale(humans, scorers)
+    if hs is None:
         return 0.0
-    hs = [h / scale for h in humans]
-    ss = [s / scale for s in scorers]
     d_o = sum((h - s) ** 2 for h, s in zip(hs, ss)) / n
     pooled = [*hs, *ss]
     m = 2 * n
@@ -156,22 +164,25 @@ def krippendorff_alpha_ordinal(humans, scorers):
     return krippendorff_alpha_interval(ranks[:n], ranks[n:])
 
 
-def balanced_accuracy(humans, scorers):
-    """Macro recall across human classes present in `humans`."""
-    classes = sorted(set(humans))
-    if not classes:
+def balanced_accuracy(humans, scorers, *, classes=None):
+    """Macro recall across human classes (fixed `classes` prevents bootstrap rare-class dropout inflation)."""
+    target_classes = sorted(set(humans)) if classes is None else list(classes)
+    if not target_classes:
         return 0.0
     recalls = []
-    for cls in classes:
+    for cls in target_classes:
         total = sum(h == cls for h in humans)
+        if total == 0:
+            recalls.append(0.0)
+            continue
         hits = sum(h == cls and s == cls for h, s in zip(humans, scorers))
         recalls.append(hits / total)
     return sum(recalls) / len(recalls)
 
 
 def per_class_metrics(humans, scorers):
-    """Per-class support, predicted count, TP, recall, precision, F1, and macro F1."""
-    classes = sorted(set(humans))
+    """Per-class support, predicted count, TP, recall, precision, F1, and macro F1 across all observed classes."""
+    classes = sorted(set(humans) | set(scorers))
     h_counts = collections.Counter(humans)
     s_counts = collections.Counter(scorers)
     tp_counts = collections.Counter(h for h, s in zip(humans, scorers) if h == s)
@@ -199,13 +210,19 @@ def per_class_metrics(humans, scorers):
 
 def calibration_metrics(targets, probs, *, n_bins=10):
     """ECE, MCE, Brier score, base-rate Brier, Brier skill score, and overconfidence on [0, 1]."""
+    if len(targets) != len(probs):
+        raise ValueError(f"calibration_metrics requires equal lengths (got {len(targets)} targets vs {len(probs)} probs)")
     n = len(targets)
     if n == 0:
         return None
     brier = sum((p - y) ** 2 for y, p in zip(targets, probs)) / n
     mean_y = sum(targets) / n
     baseline_brier = sum((mean_y - y) ** 2 for y in targets) / n
-    brier_skill = (1.0 - brier / baseline_brier) if baseline_brier > 0.0 else None
+    if len(set(targets)) < 2 or baseline_brier <= 1e-15:
+        baseline_brier = 0.0
+        brier_skill = None
+    else:
+        brier_skill = 1.0 - brier / baseline_brier
     overconfidence = sum(p - y for y, p in zip(targets, probs)) / n
 
     bin_probs = [[] for _ in range(n_bins)]
@@ -289,12 +306,12 @@ def detect_position_pair(labels):
 
 
 def overlapping_position_pair(labels):
-    """Return a canonical position pair (bare or prefixed) if non-tie labels partially match one alongside extra tokens."""
+    """Return a canonical position pair if BOTH pair tokens appear alongside extra tokens (avoids 0/1 -> 1/2 trap)."""
     non_ties = {label for label in labels if label not in TIE_LABELS}
     if not non_ties:
         return None
     for pair in POSITION_PAIRS:
-        if non_ties & set(pair) and not (non_ties <= set(pair)):
+        if set(pair) <= non_ties and not (non_ties <= set(pair)):
             return pair
     by_prefix = collections.defaultdict(set)
     for tok in non_ties:
@@ -303,7 +320,7 @@ def overlapping_position_pair(labels):
             by_prefix[prefix].add(suffix)
     for prefix, suffixes in by_prefix.items():
         for p0, p1 in POSITION_PAIRS:
-            if suffixes & {p0, p1}:
+            if {p0, p1} <= suffixes:
                 pair = (prefix + p0, prefix + p1)
                 if not (non_ties <= set(pair)):
                     return pair

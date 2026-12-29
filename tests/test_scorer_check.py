@@ -1011,5 +1011,152 @@ def test_false_positive_audit_realistic_messy_good_judges_pass():
     assert ep3_scores["i0"][0] == "a" and len(ep3_events) == 1
 
 
+def test_adversarial_scorer_check_traps_coverage_metrics_slices_swap_and_calibration(lab, tmp_path):
+    _link_python_env(lab, "mlx")
+    # 1. Omitted rows fail closed by default; --allow-subset opts in and records unchecked warning
+    n = 30
+    labels = {f"item-{i:02d}": ("pass" if i < 15 else "fail") for i in range(n)}
+    set_dir = _make_image_set(tmp_path / "cov-set", n, labels_by_id=labels, question_kind="choice")
+    subset_scores = tmp_path / "subset.jsonl"
+    # Keep only 12/30 (40%) items -> default must FAIL CLOSED; --allow-subset passes with unchecked note!
+    subset_scores.write_text("".join(
+        json.dumps({"id": f"item-{i:02d}", "answer": labels[f"item-{i:02d}"]}) + "\n"
+        for i in list(range(6)) + list(range(15, 21))
+    ))
+    out_def = tmp_path / "cov-default"
+    r_def = subprocess.run(
+        [sys.executable, "-S", CLI, "scorer", "check", str(subset_scores), "--set", str(set_dir),
+         "--human", "verdict", "--sample", "2", "--seed", "1", "--json", "--to", str(out_def)],
+        capture_output=True, text=True,
+    )
+    assert r_def.returncode == 1
+    v_def = json.loads(r_def.stdout)
+    assert v_def["passed"] is False and v_def["attempted"] == n and v_def["coverage"] == pytest.approx(12 / 30)
+    assert "primary scorer coverage incomplete" in v_def["reason"]
+
+    out_sub = tmp_path / "cov-subset"
+    r_sub = subprocess.run(
+        [sys.executable, "-S", CLI, "scorer", "check", str(subset_scores), "--set", str(set_dir),
+         "--human", "verdict", "--allow-subset", "--sample", "2", "--seed", "1", "--json", "--to", str(out_sub)],
+        capture_output=True, text=True,
+    )
+    assert r_sub.returncode == 0, r_sub.stdout + r_sub.stderr
+    v_sub = json.loads(r_sub.stdout)
+    assert v_sub["passed"] is True and v_sub["subset_mode"] is True
+    assert any("subset mode" in u for u in v_sub["unchecked"])
+
+    # 2. Same-file --swap rejected cleanly by CLI
+    full_scores = tmp_path / "full.jsonl"
+    full_scores.write_text("".join(json.dumps({"id": f"item-{i:02d}", "answer": labels[f"item-{i:02d}"]}) + "\n" for i in range(n)))
+    r_same = subprocess.run(
+        [sys.executable, "-S", CLI, "scorer", "check", str(full_scores), "--swap", str(full_scores),
+         "--set", str(set_dir), "--human", "verdict", "--to", str(tmp_path / "same-swap")],
+        capture_output=True, text=True,
+    )
+    assert r_same.returncode != 0 and "different scorer file" in r_same.stderr
+
+    # 3. --min-class-recall refused in ordinal mode (never silently ignored)
+    ord_pairs = _matched([(1, 2), (2, 3), (3, 4), (4, 5), (5, 6), (1, 2), (2, 3), (3, 4)])
+    with pytest.raises(SystemExit, match="--min-class-recall applies to categorical"):
+        scorer_check.evaluate(ord_pairs, kind="ordinal", min_class_recall=0.5, seed=1)
+
+    # 4. Epoch survival gate fails closed when 9/10 epochs crash
+    good_cat = _matched([("a", "a")] * 10 + [("b", "b")] * 10)
+    _, ep_fail = scorer_check.evaluate(good_cat, seed=1, epoch_coverage=(20, 200))
+    assert ep_fail["passed"] is False and "epoch coverage incomplete" in ep_fail["reason"]
+
+    # 5. --prob-field NaN emits invalid_prob event and enforces coverage even without --max-ece;
+    #    ECE boundary tolerance avoids 0.30000000000000004 > 0.3 false failures
+    prob_path = tmp_path / "nan_prob.jsonl"
+    prob_path.write_text(
+        '{"id": "i0", "answer": "a", "p": 0.9}\n'
+        '{"id": "i1", "answer": "b", "p": NaN}\n'
+        '{"id": "i2", "answer": "a"}\n'
+    )
+    _, probs, _, pevents = scorer_check.load_jsonl_scores(prob_path, field="answer", prob_field="p")
+    assert probs == {"i0": 0.9}
+    assert {(e["id"], e["status"]) for e in pevents} == {("i1", "invalid_prob"), ("i2", "missing_prob")}
+    part_prob = [{**m, **({"prob": 0.9} if idx < 5 else {})} for idx, m in enumerate(good_cat)]
+    _, prob_cov_fail = scorer_check.evaluate(part_prob, prob_requested=True, seed=1)
+    assert prob_cov_fail["passed"] is False and "valid probabilities on at least 90%" in prob_cov_fail["reason"]
+    edge_ece = _matched([(1, 0.7)] * 10 + [(0, 0.3)] * 10)
+    _, ece_ok = scorer_check.evaluate(edge_ece, kind="ordinal", max_ece=0.3, seed=1)
+    assert ece_ok["passed"] is True
+
+    # 6. Metric numerical & statistical traps: 1e15 offset stability, constant calibration target,
+    #    fixed-class balanced accuracy, OOV hallucinated classes penalize macro_f1, and 0/1 not matched to 1/2
+    base = 1e15
+    assert scorer_check.weighted_kappa([base + 1, base + 1, base + 2, base + 3],
+                                       [base + 1, base + 2, base + 2, base + 3]) == pytest.approx(0.8, abs=1e-6)
+    assert scorer_check.krippendorff_alpha_interval([base + 1, base + 1, base + 5, base + 5],
+                                                    [base + 1, base + 5, base + 5, base + 5]) == pytest.approx(8 / 15, abs=1e-6)
+    cal_const = scorer_check.calibration_metrics([0.1] * 10, [0.5] * 10)
+    assert cal_const["baseline_brier"] == 0.0 and cal_const["brier_skill"] is None
+    with pytest.raises(ValueError):
+        scorer_check.calibration_metrics([0.0, 1.0], [0.5])
+    per_cls, mf1 = scorer_check.per_class_metrics(["a", "b"], ["a", "junk"])
+    assert "junk" in per_cls and mf1 < 0.5
+    assert scorer_check.scorer_metrics.overlapping_position_pair(["0", "1"]) is None
+
+    # 7. Subgroup slice traps: passed=None on untested, all-single-class fails closed,
+    #    constant judge on underpowered slice fails closed, None vs "<missing>" kept distinct
+    all_sc_items = [{"id": f"k{i}", "human": "a" if i < 10 else "b", "scorer": "a" if i < 10 else "b", "reason": None}
+                    for i in range(20)]
+    all_sc_meta = {f"k{i}": {"lbl": "a" if i < 10 else "b"} for i in range(20)}
+    _, r_all_sc = scorer_check.evaluate(all_sc_items, slices_spec=["lbl"], items_by_id=all_sc_meta, seed=1)
+    assert r_all_sc["passed"] is False and r_all_sc["slices"]["lbl"]["a"]["passed"] is None
+    assert "class diversity" in r_all_sc["reason"]
+
+    under_const = (
+        [{"id": f"b{i}", "human": "pass" if i < 10 else "fail", "scorer": "pass" if i < 10 else "fail", "reason": None} for i in range(20)]
+        + [{"id": f"u{i}", "human": "pass" if i < 11 else "fail", "scorer": "pass", "reason": None} for i in range(15)]
+    )
+    under_meta = {**{f"b{i}": {"g": "bal"} for i in range(20)}, **{f"u{i}": {"g": None if i < 14 else "<missing>"} for i in range(15)}}
+    _, r_uconst = scorer_check.evaluate(under_const, slices_spec=["g"], items_by_id=under_meta, seed=1)
+    assert r_uconst["passed"] is False and r_uconst["slices"]["g"]["<missing>"]["status"] == "fail"
+    assert "str:<missing>" in r_uconst["slices"]["g"]
+
+    # 8. Invalid human labels in labels.jsonl excluded as invalid_human; load_eval_scores --use answer strictness;
+    #    skewed PASS reason stays accurate; canonical swap records unchecked & preserves human disagreements count
+    bad_lbl_set = tmp_path / "bad-lbl"
+    bad_lbl_set.mkdir()
+    (bad_lbl_set / "task.toml").write_text(
+        '[[pane]]\nfield = "x"\nshow = "text"\n'
+        '[[question]]\nid = "q"\nkind = "choice"\noptions = ["yes", "no"]\n'
+    )
+    bl_items = [{"id": "i0", "x": "a"}, {"id": "i1", "x": "b"}]
+    (bad_lbl_set / "labels.jsonl").write_text(
+        '{"item": "i0", "labeller": "u", "revision": 1, "at": "t", "skip": false, "answers": {"q": "yes"}}\n'
+        '{"item": "i1", "labeller": "u", "revision": 1, "at": "t", "skip": false, "answers": {"q": "BOGUS"}}\n'
+    )
+    hl, _, _, hev = scorer_check.load_human_labels(bad_lbl_set, gold.load_task(bad_lbl_set), bl_items, "q")
+    assert hl == {"i0": "yes"} and any(e["id"] == "i1" and e["status"] == "invalid_human" for e in hev)
+
+    strict_log = {
+        "path": "s.eval", "scorers": ["judge"],
+        "rows": [{"id": "i0", "epoch": 1, "targets": ["a"], "target": "a", "reply": "", "error": None,
+                  "scores": {"judge": {"value": 1.0, "values": None, "raw": "C", "answer": None, "explanation": None, "reason": None}}}],
+    }
+    st_scores, _, st_events = scorer_check.load_eval_scores(strict_log, use="answer")
+    assert st_scores == {} and st_events[0]["status"] == "missing_scorer"
+    with pytest.raises(SystemExit, match="sub-metric key"):
+        scorer_check.load_eval_scores(strict_log, scorer="judge:sub", use="answer")
+
+    # Skewed dataset PASS reason must NOT claim difference_vs_trivial > 0 when interval includes <= 0
+    safety = [("ok", "ok")] * 160 + [("ok", "defect")] * 20 + [("defect", "defect")] * 19 + [("defect", "ok")]
+    _, safety_ok = scorer_check.evaluate(_matched(safety), seed=1)
+    assert safety_ok["passed"] is True and safety_ok["metrics"]["difference_vs_trivial"][0] <= 0
+    assert "raw agreement interval vs constant includes <= 0" in safety_ok["reason"]
+
+    # Canonical swap emits position_bias unchecked and keeps summary["disagreements"] strictly human-vs-scorer
+    canon_m = [{"id": f"c{i}", "human": "yes" if i < 10 else "no", "scorer": "yes" if i < 10 else "no", "reason": None}
+               for i in range(20)]
+    canon_swp = {f"c{i}": ("no" if i == 0 else ("yes" if i < 10 else "no"), None) for i in range(20)}
+    _, canon_sum = scorer_check.evaluate(canon_m, swap_scores=canon_swp, seed=1)
+    assert canon_sum["passed"] is True and canon_sum["disagreements"] == 0 and canon_sum["swap"]["flips"] == 1
+    assert any("position_bias: unchecked" in u for u in canon_sum["unchecked"])
+
+
+
 
 

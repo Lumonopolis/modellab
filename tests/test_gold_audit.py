@@ -53,7 +53,7 @@ def test_clean_set_with_vendor_media_and_splits_passes_zero_false_positives(tmp_
     assert res["failures"] == [] and res["warnings"] == []
     assert res["split_field"] == "split"
     assert res["hash_fields"] == ["image", "text"]
-    assert res["media_checks"] == ["exists", "readable", "non_empty", "sha256_manifest"]
+    assert res["media_checks"] == ["exists", "readable", "non_empty"]
     assert res["summary"] == {"items": 6, "splits": {"train": 4, "val": 2}, "media_files": 6, "failures": 0, "warnings": 0}
     assert "format decoding not run" in gold_audit.format_report(res)
 
@@ -131,7 +131,7 @@ def test_false_positive_and_silent_leakage_edge_cases(tmp_path):
     v = gold.freeze(fp)
     assert gold_audit.audit(f"{fp}@{v}")["passed"] is True
 
-    # 2. Empty-string split treated as missing (not a fake '' split), and missing --key-fields never collide on {}
+    # 2. Empty-string split treated as missing (not a fake '' split), and missing --key-fields fails closed!
     es = tmp_path / "empty-split"
     (es / "src").mkdir(parents=True)
     (es / "src" / "x.png").write_bytes(b"x")
@@ -141,9 +141,18 @@ def test_false_positive_and_silent_leakage_edge_cases(tmp_path):
         {"id": "i1", "split": "", "image": {"file": "src/y.png"}, "text": "two"},
         {"id": "i2", "split": "val", "image": {"file": "src/y.png"}, "text": "three"},
     ])
+    es_miss = gold_audit.audit(es, key_fields=["doc_id"], shared_media_fields=["image"])
+    assert es_miss["passed"] is False and any(f["kind"] == "missing_key_fields" for f in es_miss["failures"])
+    assert "" not in es_miss["summary"]["splits"]
+    assert gold_audit.audit(es, key_fields=["split"])["passed"] is False
+    # When all items carry doc_id and no content leaks, audit passes and "" is excluded from splits
+    _make_set(es, [
+        {"id": "i0", "split": "train", "image": {"file": "src/x.png"}, "text": "one", "doc_id": "d1"},
+        {"id": "i1", "split": "", "image": {"file": "src/y.png"}, "text": "two", "doc_id": "d2"},
+        {"id": "i2", "split": "val", "image": {"file": "src/y.png"}, "text": "three", "doc_id": "d3"},
+    ])
     es_res = gold_audit.audit(es, key_fields=["doc_id"], shared_media_fields=["image"])
     assert es_res["passed"] is True and "" not in es_res["summary"]["splits"]
-    assert gold_audit.audit(es, key_fields=["split"])["passed"] is False
 
     # 3. --against with renamed pane ('text' vs 'prompt') STILL catches leaked content via value hash!
     s1, s2 = tmp_path / "s1", tmp_path / "s2"
@@ -312,3 +321,101 @@ def test_malformed_items_duplicate_ids_empty_missing_media_and_skew_warnings(tmp
     assert eq.returncode == 0 and json.loads(eq.stdout)["hash_fields"] == ["text"]
     assert subprocess.run([sys.executable, "-S", CLI, "gold", "audit", str(skew_dir), "--against", "--json"],
                           capture_output=True).returncode == cli.USAGE
+
+
+def test_adversarial_audit_traps_key_fields_media_manifest_and_unicode(tmp_path):
+    # 1. --key-fields id, empty --split-field, all-invalid split column, and empty set all fail closed
+    base = tmp_path / "base"
+    (base / "src").mkdir(parents=True)
+    (base / "src" / "a.png").write_bytes(b"img-a")
+    _make_set(base, [{"id": "i0", "split": "", "image": {"file": "src/a.png"}, "text": "hello"}])
+    r_bad_split = gold_audit.audit(base)
+    assert r_bad_split["passed"] is False and any(f["kind"] == "invalid_split_field" for f in r_bad_split["failures"])
+    assert gold_audit.audit(base, split_field="")["passed"] is False
+    assert gold_audit.audit(base, key_fields=["id"])["passed"] is False
+
+    empty_set = tmp_path / "empty"
+    _make_set(empty_set, [])
+    r_empty = gold_audit.audit(empty_set)
+    assert r_empty["passed"] is False and any(f["kind"] == "empty_set" for f in r_empty["failures"])
+
+    # 2. Multi-pane role swap across mismatched --against schemas does NOT false-match; emits explicit unchecked note
+    p1, p2 = tmp_path / "p1", tmp_path / "p2"
+    _make_set(p1, [{"id": "a1", "q": "alpha", "a": "beta"}],
+              task='[[pane]]\nfield = "q"\nshow = "text"\n[[pane]]\nfield = "a"\nshow = "text"\n')
+    _make_set(p2, [{"id": "b1", "prompt": "beta", "answer": "alpha"}],
+              task='[[pane]]\nfield = "prompt"\nshow = "text"\n[[pane]]\nfield = "answer"\nshow = "text"\n')
+    r_swap = gold_audit.audit(p1, against=[p2])
+    assert r_swap["passed"] is True
+    assert any("skipping text content hash" in u for u in r_swap["unchecked"])
+
+    # 3. Media dict with extra keys, nested list in media pane, null media, shared->non-shared media leak,
+    #    and --against secondary media leak when content also leaks
+    mset = tmp_path / "media-traps"
+    (mset / "src").mkdir(parents=True)
+    (mset / "src" / "shared.png").write_bytes(b"shared-bytes")
+    (mset / "src" / "ok.png").write_bytes(b"ok-bytes")
+    mtask = (
+        '[[pane]]\nfield = "style_ref"\nshow = "image"\n'
+        '[[pane]]\nfield = "target"\nshow = "image"\n'
+    )
+    _make_set(mset, [
+        {"id": "i0", "split": "train", "style_ref": {"file": "src/shared.png"}, "target": {"file": "src/ok.png"}},
+        {"id": "i1", "split": "val", "style_ref": {"file": "src/ok.png"}, "target": {"file": "src/shared.png"}},
+        {"id": "i2", "split": "val", "style_ref": {"file": "src/missing.png", "alt": "cap"}, "target": [{"file": "src/missing2.png"}]},
+        {"id": "i3", "split": "val", "style_ref": None, "target": {"file": "src/ok.png"}},
+    ], task=mtask)
+    rm = gold_audit.audit(mset, shared_media_fields=["style_ref"])
+    assert rm["passed"] is False
+    kinds = [f["kind"] for f in rm["failures"]]
+    # shared_ref in train leaked into non-shared target in val!
+    assert "split_media_leakage" in kinds
+    assert kinds.count("missing_media") == 2
+    assert "corrupt_media" in kinds
+
+    # 4. Frozen manifest hardening: direct versions/<id> path, unlisted file, bad manifest id, missing manifest media
+    fset = tmp_path / "frozen-hard"
+    (fset / "src").mkdir(parents=True)
+    (fset / "src" / "a.png").write_bytes(b"bytes-a")
+    _make_set(fset, [{"id": "i0", "image": {"file": "src/a.png"}, "text": "hello"}])
+    ver = gold.freeze(fset)
+    ver_dir = fset / "versions" / ver
+    ok_frozen = gold_audit.audit(ver_dir)
+    assert ok_frozen["passed"] is True and "sha256_manifest" in ok_frozen["media_checks"]
+    (ver_dir / "extra.txt").write_text("unlisted")
+    bad_unlisted = gold_audit.audit(ver_dir)
+    assert bad_unlisted["passed"] is False and any("unlisted file" in f["detail"] for f in bad_unlisted["failures"])
+    (ver_dir / "extra.txt").unlink()
+    mpath = ver_dir / "manifest.json"
+    mdata = json.loads(mpath.read_text())
+    mdata["files"]["../escape.txt"] = "0" * 64
+    mpath.write_text(json.dumps(mdata))
+    bad_esc = gold_audit.audit(f"{fset}@{ver}")
+    assert bad_esc["passed"] is False and any("escapes" in f["detail"] for f in bad_esc["failures"])
+
+    # 5. Unicode NFC normalization, U+2028 in text, NaN rejection, missing-split duplicate leakage, and absent classes
+    uset = tmp_path / "unicode-traps"
+    (uset / "src").mkdir(parents=True)
+    (uset / "src" / "a.png").write_bytes(b"u-a")
+    (uset / "src" / "b.png").write_bytes(b"u-b")
+    utask = (
+        '[[pane]]\nfield = "text"\nshow = "text"\n'
+        '[[question]]\nid = "cls"\nkind = "choice"\noptions = ["a", "b", "c"]\n'
+    )
+    _make_set(uset, [
+        {"id": "t1", "split": "train", "text": "caf\u00e9\u2028line"},
+        {"id": "v1", "split": "val", "text": "cafe\u0301\u2028line"},
+        {"id": "u1", "text": "caf\u00e9\u2028line"},
+    ], labels=[
+        {"item": "t1", "labeller": "a", "revision": 1, "at": "t", "skip": False, "answers": {"cls": "a"}},
+        {"item": "v1", "labeller": "a", "revision": 1, "at": "t", "skip": False, "answers": {"cls": "b"}},
+    ], task=utask)
+    ru = gold_audit.audit(uset)
+    assert ru["passed"] is False
+    assert any(f["kind"] == "split_content_leakage" and {"t1", "v1", "u1"} <= set(f["ids"]) for f in ru["failures"])
+    assert any(w["kind"] == "absent_label_classes" and w["classes"] == ["c"] for w in ru["warnings"])
+    with open(uset / "items.jsonl", "a") as handle:
+        handle.write('{"id": "nan1", "split": "train", "text": "ok", "score": NaN}\n')
+    rnan = gold_audit.audit(uset)
+    assert any(f["kind"] == "malformed_item" for f in rnan["failures"])
+
