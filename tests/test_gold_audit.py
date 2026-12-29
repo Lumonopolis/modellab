@@ -419,3 +419,99 @@ def test_adversarial_audit_traps_key_fields_media_manifest_and_unicode(tmp_path)
     rnan = gold_audit.audit(uset)
     assert any(f["kind"] == "malformed_item" for f in rnan["failures"])
 
+
+def test_planted_defect_mutation_battery_gold_audit(tmp_path):
+    # Systematic planted-defect mutations against a clean frozen + unfrozen baseline:
+    # every single planted defect must fail closed or raise explicit unchecked/warning without crashing!
+    # 1. Empty nested media objects ([{}], [[]]) inside strict image pane fail closed
+    m_nested = tmp_path / "nested-empty"
+    (m_nested / "src").mkdir(parents=True)
+    (m_nested / "src" / "ok.png").write_bytes(b"png")
+    _make_set(m_nested, [
+        {"id": "a", "split": "train", "image": [{}], "text": "t1"},
+        {"id": "b", "split": "val", "image": [[]], "text": "t2"},
+    ])
+    rn = gold_audit.audit(m_nested)
+    assert rn["passed"] is False and sum(f["kind"] == "corrupt_media" for f in rn["failures"]) >= 2
+
+    # 2. Incomplete composite --key-fields on primary set fails closed
+    ck = tmp_path / "comp-key"
+    _make_set(ck, [
+        {"id": "a", "split": "train", "text": "same", "x": "same", "y": 1},
+        {"id": "b", "split": "val", "text": "diff", "x": "same"},
+    ], task='[[pane]]\nfield = "text"\nshow = "text"\n')
+    rck = gold_audit.audit(ck, key_fields=["x,y"])
+    assert rck["passed"] is False and any(f["kind"] == "missing_key_fields" for f in rck["failures"])
+
+    # 3. Duplicate JSON keys, 1e999 overflow float, lone surrogate, embedded NUL media path, raw U+2028 -> fail closed (no crash!)
+    bad_json = tmp_path / "bad-json"
+    (bad_json / "src").mkdir(parents=True)
+    (bad_json / "task.toml").write_text('[[pane]]\nfield = "image"\nshow = "image"\n[[pane]]\nfield = "text"\nshow = "text"\n')
+    (bad_json / "items.jsonl").write_text(
+        '{"id": "d1", "split": "train", "image": {"file": "src/a.png"}, "text": "same", "text": "other"}\n'
+        '{"id": "d2", "split": "train", "image": {"file": "src/a.png"}, "text": "ok", "num": 1e999}\n'
+        '{"id": "d3", "split": "train", "image": {"file": "src/a.png"}, "text": "\\ud800"}\n'
+        '{"id": "d4", "split": "train", "image": {"file": "a\\u0000b"}, "text": "ok"}\n'
+        + '{"id": "d5", "split": "train", "image": {"file": "src/a.png"}, "text": "raw\u2028sep"}\n'
+    )
+    rbj = gold_audit.audit(bad_json)
+    assert rbj["passed"] is False
+    assert sum(f["kind"] == "malformed_item" for f in rbj["failures"]) >= 4
+    assert any(f["kind"] == "corrupt_media" for f in rbj["failures"])
+
+    # 4. Frozen manifest omitting referenced media, deleted manifest.json under versions/<id>,
+    #    and unfrozen file reference inside chat pane in frozen version -> ALL fail closed!
+    fz = tmp_path / "frozen-mut"
+    (fz / "src").mkdir(parents=True)
+    (fz / "src" / "a.png").write_bytes(b"img-a")
+    _make_set(fz, [{"id": "i0", "image": {"file": "src/a.png"}, "text": "ok"}])
+    ver = gold.freeze(fz)
+    vdir = fz / "versions" / ver
+    # 4a. Omit referenced media from manifest.json (even with recomputed id!)
+    mpath = vdir / "manifest.json"
+    mdata = json.loads(mpath.read_text())
+    mdata["media"] = []
+    mdata["id"] = hashlib.sha256(json.dumps({"format": 1, "files": mdata["files"], "media": []}, sort_keys=True).encode()).hexdigest()[:16]
+    mpath.write_text(json.dumps(mdata))
+    rm_omit = gold_audit.audit(vdir)
+    assert rm_omit["passed"] is False and any("omitted from manifest" in f["detail"] for f in rm_omit["failures"])
+    # 4b. Delete manifest.json inside versions/<id> -> still treated as frozen and fails closed!
+    mpath.unlink()
+    rm_del = gold_audit.audit(vdir)
+    assert rm_del["passed"] is False and any(f["kind"] == "corrupt_manifest" for f in rm_del["failures"])
+
+    # 5. Text pane with missing {"file": "gone.png"}, conflicting duplicate label revision, 0-labeled warning,
+    #    malformed task.toml (plugins=[]), and valid text plugin display (no false corrupt_media!)
+    tp = tmp_path / "text-media-and-labels"
+    _make_set(tp, [{"id": "i0", "text": {"file": "gone.png"}}],
+              task='[[pane]]\nfield = "text"\nshow = "text"\n[[question]]\nid = "q"\nkind = "choice"\noptions = ["a", "b"]\n')
+    (tp / "labels.jsonl").write_text(
+        '{"item": "i0", "labeller": "u", "revision": 1, "at": "t", "skip": false, "answers": {"q": "a"}}\n'
+        '{"item": "i0", "labeller": "u", "revision": 1, "at": "t", "skip": false, "answers": {"q": "b"}}\n'
+    )
+    rtp = gold_audit.audit(tp)
+    assert rtp["passed"] is False
+    assert any(f["kind"] == "missing_media" for f in rtp["failures"])
+    assert any("conflicting duplicate revision" in f["detail"] for f in rtp["failures"])
+
+    bad_task = tmp_path / "bad-task"
+    bad_task.mkdir()
+    (bad_task / "task.toml").write_text("plugins = []\n")
+    (bad_task / "items.jsonl").write_text('{"id": "i0", "x": "ok"}\n')
+    assert gold_audit.audit(bad_task)["passed"] is False
+
+    # Symlink / hardlink cross-split media leak caught identically
+    sym = tmp_path / "symlink-leak"
+    (sym / "src").mkdir(parents=True)
+    orig = sym / "src" / "orig.png"
+    orig.write_bytes(b"real-bytes")
+    link = sym / "src" / "link.png"
+    link.symlink_to(orig)
+    _make_set(sym, [
+        {"id": "t0", "split": "train", "image": {"file": "src/orig.png"}, "text": "one"},
+        {"id": "v0", "split": "val", "image": {"file": "src/link.png"}, "text": "two"},
+    ])
+    rsym = gold_audit.audit(sym)
+    assert rsym["passed"] is False and any(f["kind"] == "split_media_leakage" for f in rsym["failures"])
+
+

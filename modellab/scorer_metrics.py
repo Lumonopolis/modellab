@@ -1,4 +1,8 @@
-"""Pure-stdlib agreement, calibration, per-class, and order-swap metrics for scorer checks."""
+"""Statistical agreement, calibration, and pairwise swap-bias helpers for `modellab scorer check`.
+
+Standard library only. Separated from orchestration/CLI so metric formulas stay easy to audit
+and reuse independently.
+"""
 
 import collections
 import math
@@ -10,6 +14,20 @@ POSITION_PAIRS = (
     ("first", "second"),
 )
 TIE_LABELS = frozenset({"tie", "draw", "equal", "neither", "both"})
+
+
+def _check_equal_lengths(xs, ys, name):
+    if len(xs) != len(ys):
+        raise ValueError(f"{name} requires equal lengths (got {len(xs)} vs {len(ys)})")
+
+
+def _finite_real(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        return math.isfinite(float(value))
+    except OverflowError:
+        return False
 
 
 def rank_average(values):
@@ -30,6 +48,7 @@ def rank_average(values):
 
 
 def _pearson(xs, ys):
+    _check_equal_lengths(xs, ys, "_pearson")
     n = len(xs)
     if n < 2:
         return 0.0
@@ -45,6 +64,7 @@ def _pearson(xs, ys):
 
 def spearman(xs, ys):
     """Spearman rank correlation; 0.0 when either side is constant or fewer than 2 items."""
+    _check_equal_lengths(xs, ys, "spearman")
     if len(xs) < 2:
         return 0.0
     return _pearson(rank_average(xs), rank_average(ys))
@@ -52,6 +72,7 @@ def spearman(xs, ys):
 
 def kendall_tau_b(xs, ys):
     """Tie-adjusted Kendall's tau-b; 0.0 when either side is constant or fewer than 2 items."""
+    _check_equal_lengths(xs, ys, "kendall_tau_b")
     n = len(xs)
     if n < 2:
         return 0.0
@@ -79,6 +100,7 @@ def kendall_tau_b(xs, ys):
 
 def cohen_kappa(humans, scorers):
     """Unweighted Cohen's kappa; 0.0 when expected agreement is 1.0 (single class)."""
+    _check_equal_lengths(humans, scorers, "cohen_kappa")
     n = len(humans)
     if n == 0:
         return 0.0
@@ -92,11 +114,25 @@ def cohen_kappa(humans, scorers):
 
 
 def _center_scale(humans, scorers):
-    """Center around pooled mean before scaling so large offsets (e.g. 1e15) never lose precision."""
+    """Center around pooled mean before scaling without overflowing near +/-1e308 or losing precision at 1e15."""
     n = len(humans)
-    pooled_mean = (sum(humans) + sum(scorers)) / (2 * n)
-    hc = [h - pooled_mean for h in humans]
-    sc = [s - pooled_mean for s in scorers]
+    if not all(_finite_real(v) for v in humans) or not all(_finite_real(v) for v in scorers):
+        return None, None
+    # Exact power-of-two pre-scale prevents overflow on values near 1e308 without mantissa rounding.
+    max_abs = max(max(abs(float(h)) for h in humans), max(abs(float(s)) for s in scorers))
+    if max_abs == 0.0 or not math.isfinite(max_abs):
+        return None, None
+    if max_abs > 1e150:
+        shift = math.ldexp(1.0, -512)
+        h_work = [float(h) * shift for h in humans]
+        s_work = [float(s) * shift for s in scorers]
+    else:
+        h_work = [float(h) for h in humans]
+        s_work = [float(s) for s in scorers]
+    denom = 2.0 * n
+    pooled_mean = sum(v / denom for v in h_work) + sum(v / denom for v in s_work)
+    hc = [h - pooled_mean for h in h_work]
+    sc = [s - pooled_mean for s in s_work]
     scale = max(max(abs(v) for v in hc), max(abs(v) for v in sc))
     if scale == 0.0 or not math.isfinite(scale):
         return None, None
@@ -105,6 +141,7 @@ def _center_scale(humans, scorers):
 
 def weighted_kappa(humans, scorers):
     """Quadratic weighted Cohen's kappa for paired numeric/ordinal values (exact O(n))."""
+    _check_equal_lengths(humans, scorers, "weighted_kappa")
     n = len(humans)
     if n == 0:
         return 0.0
@@ -124,6 +161,7 @@ def weighted_kappa(humans, scorers):
 
 def krippendorff_alpha_nominal(humans, scorers):
     """Exact nominal Krippendorff's alpha for two paired coders (O(n))."""
+    _check_equal_lengths(humans, scorers, "krippendorff_alpha_nominal")
     n = len(humans)
     if n == 0:
         return 0.0
@@ -139,6 +177,7 @@ def krippendorff_alpha_nominal(humans, scorers):
 
 def krippendorff_alpha_interval(humans, scorers):
     """Exact interval Krippendorff's alpha for two paired numeric coders (O(n))."""
+    _check_equal_lengths(humans, scorers, "krippendorff_alpha_interval")
     n = len(humans)
     if n == 0:
         return 0.0
@@ -157,6 +196,7 @@ def krippendorff_alpha_interval(humans, scorers):
 
 def krippendorff_alpha_ordinal(humans, scorers):
     """Exact ordinal Krippendorff's alpha for two paired numeric coders (O(n log n))."""
+    _check_equal_lengths(humans, scorers, "krippendorff_alpha_ordinal")
     n = len(humans)
     if n == 0:
         return 0.0
@@ -166,6 +206,7 @@ def krippendorff_alpha_ordinal(humans, scorers):
 
 def balanced_accuracy(humans, scorers, *, classes=None):
     """Macro recall across human classes (fixed `classes` prevents bootstrap rare-class dropout inflation)."""
+    _check_equal_lengths(humans, scorers, "balanced_accuracy")
     target_classes = sorted(set(humans)) if classes is None else list(classes)
     if not target_classes:
         return 0.0
@@ -182,6 +223,7 @@ def balanced_accuracy(humans, scorers, *, classes=None):
 
 def per_class_metrics(humans, scorers):
     """Per-class support, predicted count, TP, recall, precision, F1, and macro F1 across all observed classes."""
+    _check_equal_lengths(humans, scorers, "per_class_metrics")
     classes = sorted(set(humans) | set(scorers))
     h_counts = collections.Counter(humans)
     s_counts = collections.Counter(scorers)
@@ -210,15 +252,23 @@ def per_class_metrics(humans, scorers):
 
 def calibration_metrics(targets, probs, *, n_bins=10):
     """ECE, MCE, Brier score, base-rate Brier, Brier skill score, and overconfidence on [0, 1]."""
-    if len(targets) != len(probs):
-        raise ValueError(f"calibration_metrics requires equal lengths (got {len(targets)} targets vs {len(probs)} probs)")
+    _check_equal_lengths(targets, probs, "calibration_metrics")
+    if not isinstance(n_bins, int) or isinstance(n_bins, bool) or n_bins < 1:
+        raise ValueError(f"n_bins must be a positive integer (got {n_bins!r})")
     n = len(targets)
     if n == 0:
         return None
+    for idx, (y, p) in enumerate(zip(targets, probs)):
+        if not _finite_real(y):
+            raise ValueError(f"calibration_metrics target[{idx}] is not a finite number: {y!r}")
+        if not _finite_real(p) or not (0.0 <= float(p) <= 1.0):
+            raise ValueError(f"calibration_metrics prob[{idx}] must be finite in [0, 1]: {p!r}")
+    targets = [float(y) for y in targets]
+    probs = [float(p) for p in probs]
     brier = sum((p - y) ** 2 for y, p in zip(targets, probs)) / n
     mean_y = sum(targets) / n
     baseline_brier = sum((mean_y - y) ** 2 for y in targets) / n
-    if len(set(targets)) < 2 or baseline_brier <= 1e-15:
+    if len(set(targets)) < 2 or baseline_brier <= 0.0:
         baseline_brier = 0.0
         brier_skill = None
     else:

@@ -1157,6 +1157,133 @@ def test_adversarial_scorer_check_traps_coverage_metrics_slices_swap_and_calibra
     assert any("position_bias: unchecked" in u for u in canon_sum["unchecked"])
 
 
+def test_planted_defect_mutation_battery_scorer_check_and_metrics(lab, tmp_path):
+    _link_python_env(lab, "mlx")
+    sm = scorer_check.scorer_metrics
+
+    # 1. Unequal lengths raise ValueError across every metric API
+    for fn in (sm.spearman, sm.kendall_tau_b, sm.cohen_kappa, sm.weighted_kappa,
+               sm.krippendorff_alpha_nominal, sm.krippendorff_alpha_interval,
+               sm.krippendorff_alpha_ordinal, sm.balanced_accuracy, sm.per_class_metrics,
+               sm.calibration_metrics):
+        with pytest.raises(ValueError, match="equal lengths"):
+            fn([0, 1], [0, 1, 2])
+
+    # 2. Large 1e307 scale stability, 2**53 exact int preservation, small nonconstant calibration baseline, NaN rejection
+    big = [1e307, 2e307] * 10
+    assert sm.weighted_kappa(big, big) == pytest.approx(1.0)
+    assert sm.krippendorff_alpha_interval(big, big) == pytest.approx(1.0)
+    b = 2**53
+    hi_h = [b, b + 1, b + 4, b + 8] * 10
+    hi_s = [b + 1, b, b + 4, b + 8] * 10
+    _, hi_sum = scorer_check.evaluate(
+        [{"id": f"i{k}", "human": h, "scorer": s, "reason": None} for k, (h, s) in enumerate(zip(hi_h, hi_s))],
+        kind="ordinal", seed=1,
+    )
+    assert hi_sum["disagreements"] == 20 and hi_sum["metrics"]["mae"] == pytest.approx(0.5)
+    small_cal = sm.calibration_metrics([0.0, 1e-8], [0.0, 1e-8])
+    assert small_cal["baseline_brier"] > 0 and small_cal["brier_skill"] == pytest.approx(1.0)
+    with pytest.raises(ValueError):
+        sm.calibration_metrics([1.0], [float("nan")])
+
+    # 3. Duplicated (id, epoch) and empty values table fail cleanly in load_eval_scores
+    dup_ep_log = {
+        "path": "dup.eval", "scorers": ["s"],
+        "rows": [
+            {"id": "0", "epoch": 1, "error": None, "scores": {"s": {"value": 1.0, "values": None, "answer": "a"}}},
+            {"id": "0", "epoch": 1, "error": None, "scores": {"s": {"value": 1.0, "values": None, "answer": "a"}}},
+        ],
+    }
+    with pytest.raises(SystemExit, match="duplicate"):
+        scorer_check.load_eval_scores(dup_ep_log, use="answer")
+    empty_vals_log = {
+        "path": "ev.eval", "scorers": ["s"],
+        "rows": [{"id": "0", "epoch": 1, "error": None, "scores": {"s": {"value": None, "values": {}}}}],
+    }
+    with pytest.raises(SystemExit, match="empty values"):
+        scorer_check.load_eval_scores(empty_vals_log)
+
+    # 4. --prob-field score without --field does NOT evaluate confidence as the prediction; huge int prob rejected; duplicate JSON keys rejected
+    pf_path = tmp_path / "pf.jsonl"
+    pf_path.write_text("".join(json.dumps({"id": f"i{k}", "score": k % 2, "answer": 1 - (k % 2)}) + "\n" for k in range(20)))
+    sc_pf, pr_pf, src_pf, _ = scorer_check.load_jsonl_scores(pf_path, prob_field="score")
+    assert src_pf.endswith(":answer") and sc_pf["i0"][0] == 1 and pr_pf["i0"] == 0.0
+    huge_p = tmp_path / "huge_p.jsonl"
+    huge_p.write_text('{"id": "i0", "answer": "a", "p": ' + ("9" * 310) + "}\n")
+    with pytest.raises(SystemExit, match="invalid probability"):
+        scorer_check.load_jsonl_scores(huge_p, field="answer", prob_field="p")
+    dup_k = tmp_path / "dupk.jsonl"
+    dup_k.write_text('{"id": "i0", "answer": "a", "answer": "b"}\n')
+    with pytest.raises(SystemExit, match="duplicate JSON key"):
+        scorer_check.load_jsonl_scores(dup_k)
+
+    # 5. Blank categorical labels fail closed; selectively missing probs emit unchecked; ECE precision never prints 0.000 > 0.000
+    blank_m = _matched([("a", "a")] * 10 + [("b", "b")] * 10 + [("", "")] * 10)
+    _, blank_sum = scorer_check.evaluate(blank_m, seed=1)
+    assert blank_sum["passed"] is False and "blank/empty" in blank_sum["reason"]
+
+    sel_prob = [{"id": f"p{k}", "human": "a" if k % 2 == 0 else "b",
+                 "scorer": ("a" if k % 2 == 0 else "b") if k < 90 else "x",
+                 "reason": None, **({"prob": 1.0} if k < 90 else {})} for k in range(100)]
+    _, sel_sum = scorer_check.evaluate(sel_prob, prob_requested=True, max_ece=0.0, seed=1)
+    assert any("10/100 matched item(s) lacked valid probabilities" in u and "10 disagreement" in u for u in sel_sum["unchecked"])
+
+    tiny_ece = [{"id": f"e{k}", "human": "a" if k % 2 == 0 else "b",
+                 "scorer": "a" if k % 2 == 0 else "b", "reason": None, "prob": 0.9999} for k in range(20)]
+    _, tiny_sum = scorer_check.evaluate(tiny_ece, prob_requested=True, max_ece=0.0, seed=1)
+    assert tiny_sum["passed"] is False and "0.000100 exceeds --max-ece 0.000000" in tiny_sum["reason"]
+
+    # 6. Disappearing subgroup (0/10 scored on g=True) fails closed; inner slice & swap unchecked notes propagate;
+    #    _slice_key_map separates [1, "1", "int:1"] with 0 collisions; integer auto-ordinal emits unchecked note
+    all_100 = [f"i{k}" for k in range(100)]
+    m90 = [{"id": f"i{k}", "human": "a" if k % 2 == 0 else "b", "scorer": "a" if k % 2 == 0 else "b", "reason": None} for k in range(90)]
+    meta100 = {f"i{k}": {"g": k >= 90} for k in range(100)}
+    _, van_sum = scorer_check.evaluate(m90, slices_spec=["g"], items_by_id=meta100, all_human_ids=all_100, attempted_count=100, seed=1)
+    assert van_sum["passed"] is False and "True" in van_sum["slices"]["g"] and van_sum["slices"]["g"]["True"]["status"] == "fail"
+
+    km = scorer_check._slice_key_map(["0", "1", "2"], {"0": {"v": 1}, "1": {"v": "1"}, "2": {"v": "int:1"}}, "v")
+    assert len(set(km.values())) == 3
+
+    sw_m = _matched([("a", "a")] * 30 + [("b", "b")] * 30 + [("tie", "tie")] * 5)
+    sw_drop = {f"i{k}": ("b" if k < 30 else ("a" if k < 60 else "a"), None) for k in range(64)}
+    _, sw_u = scorer_check.evaluate(sw_m, swap_scores=sw_drop, min_class_recall=1.0, seed=1)
+    assert any("swap: per-class recall for 'tie': unchecked" in u for u in sw_u["unchecked"])
+
+    int_cls = _matched([(k % 3, 2 if (k % 3) == 1 else (k % 3)) for k in range(60)])
+    _, int_auto = scorer_check.evaluate(int_cls, seed=1)
+    assert any("auto-inferred as ordinal" in u for u in int_auto["unchecked"])
+
+    # 7. CLI: invalid human labels fail closed; tampered frozen gold set refused by scorer check!
+    n = 20
+    labels = {f"item-{i:02d}": ("pass" if i < 10 else "fail") for i in range(n)}
+    fdir = _make_image_set(tmp_path / "frozen-check", n, labels_by_id=labels, question_kind="choice")
+    ver = gold.freeze(fdir)
+    # Tamper frozen labels.jsonl
+    (fdir / "versions" / ver / "labels.jsonl").write_text((fdir / "versions" / ver / "labels.jsonl").read_text().replace('"pass"', '"fail"'))
+    sc_path = tmp_path / "fscores.jsonl"
+    sc_path.write_text("".join(json.dumps({"id": f"item-{i:02d}", "answer": labels[f"item-{i:02d}"]}) + "\n" for i in range(n)))
+    tampered_cli = subprocess.run(
+        [sys.executable, "-S", CLI, "scorer", "check", str(sc_path), "--set", f"{fdir}@{ver}",
+         "--human", "verdict", "--to", str(tmp_path / "t-out")],
+        capture_output=True, text=True,
+    )
+    assert tampered_cli.returncode != 0 and "manifest verification" in tampered_cli.stderr
+
+    # Invalid human labels on 10/20 items -> CLI fails closed (does NOT claim 100% coverage PASS!)
+    bad_h = _make_image_set(tmp_path / "bad-h", n, labels_by_id={f"item-{i:02d}": ("pass" if i < 5 else ("fail" if i < 10 else "BOGUS")) for i in range(n)})
+    sc_10 = tmp_path / "sc10.jsonl"
+    sc_10.write_text("".join(json.dumps({"id": f"item-{i:02d}", "answer": "pass" if i < 5 else "fail"}) + "\n" for i in range(10)))
+    r_bad_h = subprocess.run(
+        [sys.executable, "-S", CLI, "scorer", "check", str(sc_10), "--set", str(bad_h),
+         "--human", "verdict", "--sample", "2", "--seed", "1", "--json", "--to", str(tmp_path / "bh-out")],
+        capture_output=True, text=True,
+    )
+    assert r_bad_h.returncode == 1
+    v_bh = json.loads(r_bad_h.stdout)
+    assert v_bh["passed"] is False and "failed task schema validation" in v_bh["reason"]
+
+
+
 
 
 

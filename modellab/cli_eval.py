@@ -268,7 +268,15 @@ def cmd_scorer_check(args):
     if args.sample < 1:
         raise SystemExit("--sample needs at least 1")
     try:
+        from . import gold_audit
         folder, files = gold.open_set(args.set)
+        is_version_dir = files == folder and files.parent.name == "versions"
+        if (files != folder) or (files / "manifest.json").is_file() or is_version_dir:
+            base_folder = files.parent.parent if is_version_dir else folder
+            mf_fails = []
+            gold_audit._verify_manifest(files, base_folder / "media", {}, mf_fails)
+            if mf_fails:
+                raise SystemExit(f"Frozen gold set {args.set} failed manifest verification: {mf_fails[0]['detail']}")
         task = gold.load_task(files)
         gold_items = gold.read_items(files / "items.jsonl")
         known = {item["id"]: item for item in gold_items}
@@ -281,7 +289,7 @@ def cmd_scorer_check(args):
             raise SystemExit(f"The gold set has fields {clash}, which the scorer check's outputs would replace")
 
         humans, human_source, hinted_kind, human_events = scorer_check.load_human_labels(
-            files, task, gold_items, args.human, labeller=args.labeller)
+            files, task, gold_items, args.human, labeller=args.labeller, requested_kind=args.kind)
     except (gold.Invalid, FileNotFoundError) as error:
         raise SystemExit(f"Invalid gold set {args.set}: {error}")
 
@@ -295,11 +303,13 @@ def cmd_scorer_check(args):
     swap_scores = None
     swap_source = None
     swap_events = []
+    swap_epoch_totals = None
+    raw_swap_events = []
     if args.swap:
         swap_path = Path(args.swap).resolve()
         if swap_path.exists() and source_path.exists() and os.path.samefile(source_path, swap_path):
             raise SystemExit("--swap must point to a different scorer file from the primary source")
-        swap_scores, _, swap_source, raw_swap_events, _ = _load_scorer_source(
+        swap_scores, _, swap_source, raw_swap_events, swap_epoch_totals = _load_scorer_source(
             host, swap_path, args, hinted_kind, is_swap=True)
         swap_events = [{**event, "source": "swap"} for event in raw_swap_events]
         swap_ids = set(swap_scores) | {event["id"] for event in swap_events}
@@ -326,7 +336,11 @@ def cmd_scorer_check(args):
         event["id"] for event in score_events
         if event["id"] in humans and event["id"] not in scores
     }
-    attempted_count = (len(matched) + len(failed_human_ids)) if args.allow_subset else len(humans)
+    invalid_human_count = sum(1 for ev in human_events if ev["status"] == "invalid_human")
+    human_tie_count = sum(1 for ev in human_events if ev["status"] == "human_tie")
+    missing_human_count = sum(1 for ev in human_events if ev["status"] == "missing_human")
+    total_labeled_or_corrupt = len(humans) + invalid_human_count + human_tie_count
+    attempted_count = (len(matched) + len(failed_human_ids)) if args.allow_subset else total_labeled_or_corrupt
     epoch_coverage = None
     if epoch_totals is not None and matched:
         matched_ids = {m["id"] for m in matched}
@@ -334,6 +348,13 @@ def cmd_scorer_check(args):
         failed_ep = sum(1 for ev in score_events if ev["id"] in matched_ids and "epoch" in ev)
         if total_ep > len(matched_ids):
             epoch_coverage = (max(0, total_ep - failed_ep), total_ep)
+    swap_epoch_coverage = None
+    if swap_epoch_totals is not None and swap_scores is not None and matched:
+        paired_ids = {m["id"] for m in matched if m["id"] in swap_scores}
+        total_sw_ep = sum(swap_epoch_totals.get(iid, 0) for iid in paired_ids)
+        failed_sw_ep = sum(1 for ev in raw_swap_events if ev["id"] in paired_ids and "epoch" in ev)
+        if total_sw_ep > len(paired_ids):
+            swap_epoch_coverage = (max(0, total_sw_ep - failed_sw_ep), total_sw_ep)
 
     seed = args.seed if args.seed is not None else random.randrange(2**31)
     evaluated, summary = scorer_check.evaluate(
@@ -343,7 +364,9 @@ def cmd_scorer_check(args):
         swap_scores=swap_scores, swap_mode=args.swap_mode, max_flip_rate=args.max_flip_rate,
         attempted_count=attempted_count, allow_subset=args.allow_subset,
         total_human_count=len(humans), prob_requested=args.prob_field is not None,
-        epoch_coverage=epoch_coverage,
+        epoch_coverage=epoch_coverage, swap_epoch_coverage=swap_epoch_coverage,
+        all_human_ids=set(humans), invalid_human_count=invalid_human_count,
+        human_tie_count=human_tie_count, missing_human_count=missing_human_count,
     )
     all_events = [*human_events, *score_events, *swap_events, *match_events]
     recorded = str(folder.resolve()) + (f"@{files.name}" if files != folder else "")

@@ -137,9 +137,10 @@ Agreement checks fail closed (exit code `1`, `passed: false`, report still writt
   tied best constant class. Fails closed if fewer than 8 items, fewer than two human classes,
   primary coverage over all human-labeled items (or attempted items under `--allow-subset`) or
   multi-epoch survival falls below `90%`, Cohen's kappa 95% CI does not lie strictly above `0` or
-  balanced accuracy 95% CI does not lie strictly above chance `1/K` (blocking all constant and
-  random scorers without falsely rejecting high-recall judges on skewed datasets), or any human
-  class with at least 5 items collapses to zero recall (or below `--min-class-recall`).
+  balanced accuracy 95% CI does not lie strictly above chance `1/K` (blocking all constant scorers
+  and rejecting random scorers at 95% confidence without falsely rejecting high-recall judges on
+  skewed datasets), or any human class with at least 5 items collapses to zero recall (or below
+  `--min-class-recall`).
 - **Ordinal / graded**: Spearman rank correlation (with 95% bootstrap interval against a constant
   scorer's `0.0`), tie-adjusted Kendall tau-b, quadratic weighted Cohen's kappa, exact ordinal and
   interval Krippendorff's alpha, MAE alongside constant-median MAE, and automatic ECE/Brier
