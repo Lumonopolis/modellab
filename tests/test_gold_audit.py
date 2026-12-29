@@ -813,7 +813,7 @@ def test_gold_audit_pass7_convergence_regressions(tmp_path):
     assert gold_audit.audit(alp_a, against=[alp_b])["passed"] is True
     assert gold_audit.audit(alp_a, against=[alp_b], key_fields=["images"])["passed"] is True
 
-    # 6. --against schema mismatch ignores constant template shared fields (e.g. identical instruction across all items)
+    # 6. --against divergent multi-pane schemas report overlap in unchecked (1-item or multi-template) and gate when --key-fields is passed
     tpl_a, tpl_b = tmp_path / "tpl-a", tmp_path / "tpl-b"
     tpl_a.mkdir(); tpl_b.mkdir()
     (tpl_a / "task.toml").write_text('[[pane]]\nfield = "instruction"\nshow = "text"\n[[pane]]\nfield = "article"\nshow = "text"\n')
@@ -824,31 +824,15 @@ def test_gold_audit_pass7_convergence_regressions(tmp_path):
     )
     (tpl_b / "items.jsonl").write_text(
         '{"id": "b0", "instruction": "Summarize the article.", "text": "Third doc"}\n'
-        '{"id": "b1", "instruction": "Summarize the article.", "text": "Fourth doc"}\n'
     )
     r_tpl = gold_audit.audit(tpl_a, against=[tpl_b])
-    assert r_tpl["passed"] is True and any("constant shared template fields" in u for u in r_tpl["unchecked"])
+    assert r_tpl["passed"] is True and any("divergent schemas" in u and "overlap on ['instruction']" in u for u in r_tpl["unchecked"])
 
-    # 7. Post-1332f32 regressions:
-    #    (a) Multi-value repeated questions under schema mismatch FAIL closed on split_content_leakage (never dismissed as templates);
-    #    (b) Single prompt repeated in primary leaking into a varied --against set STILL fails split_content_leakage;
+    # 7. Post-84001be regressions:
+    #    (a) Divergent schemas with repeated questions report overlap explicitly and fail when --key-fields is passed;
+    #    (b) Undeclared provenance metadata source={"file": "raw/c.csv", "line": 12} does NOT false-flag split_media_leakage;
     #    (c) Nested tool_calls[].arguments.file naming local README.md stays CLEAN with unchecked note,
     #        while tool_result screenshots STILL catch split_media_leakage!
-    rub_a, rub_b = tmp_path / "rub-a", tmp_path / "rub-b"
-    rub_a.mkdir(); rub_b.mkdir()
-    (rub_a / "task.toml").write_text('[[pane]]\nfield = "question"\nshow = "text"\n[[pane]]\nfield = "response"\nshow = "text"\n')
-    (rub_b / "task.toml").write_text('[[pane]]\nfield = "question"\nshow = "text"\n[[pane]]\nfield = "answer"\nshow = "text"\n')
-    (rub_a / "items.jsonl").write_text(
-        '{"id": "a0", "question": "Q1", "response": "R1"}\n{"id": "a1", "question": "Q1", "response": "R2"}\n'
-        '{"id": "a2", "question": "Q2", "response": "R3"}\n{"id": "a3", "question": "Q2", "response": "R4"}\n'
-    )
-    (rub_b / "items.jsonl").write_text(
-        '{"id": "b0", "question": "Q1", "answer": "A1"}\n{"id": "b1", "question": "Q1", "answer": "A2"}\n'
-        '{"id": "b2", "question": "Q2", "answer": "A3"}\n{"id": "b3", "question": "Q2", "answer": "A4"}\n'
-    )
-    r_rub = gold_audit.audit(rub_a, against=[rub_b])
-    assert r_rub["passed"] is False and any(f["kind"] == "split_content_leakage" for f in r_rub["failures"])
-
     lk_a, lk_b = tmp_path / "lk-a", tmp_path / "lk-b"
     lk_a.mkdir(); lk_b.mkdir()
     (lk_a / "task.toml").write_text('[[pane]]\nfield = "prompt"\nshow = "text"\n[[pane]]\nfield = "response"\nshow = "text"\n')
@@ -859,8 +843,21 @@ def test_gold_audit_pass7_convergence_regressions(tmp_path):
     (lk_b / "items.jsonl").write_text(
         '{"id": "b0", "prompt": "Solve X", "reference": "Ref1"}\n{"id": "b1", "prompt": "Solve Y", "reference": "Ref2"}\n'
     )
-    r_lk = gold_audit.audit(lk_a, against=[lk_b])
-    assert r_lk["passed"] is False and any(f["kind"] == "split_content_leakage" for f in r_lk["failures"])
+    r_lk_div = gold_audit.audit(lk_a, against=[lk_b])
+    assert any("1 shared-field value(s) overlap on ['prompt']" in u for u in r_lk_div["unchecked"])
+    r_lk_kf = gold_audit.audit(lk_a, against=[lk_b], key_fields=["prompt"])
+    assert r_lk_kf["passed"] is False and any(f["kind"] == "split_content_leakage" for f in r_lk_kf["failures"])
+
+    prov_dir = tmp_path / "prov-meta"
+    (prov_dir / "raw").mkdir(parents=True)
+    (prov_dir / "raw" / "c.csv").write_text("col\n1\n")
+    (prov_dir / "task.toml").write_text('[[pane]]\nfield = "text"\nshow = "text"\n')
+    (prov_dir / "items.jsonl").write_text(
+        '{"id": "t0", "split": "train", "text": "one", "source": {"file": "raw/c.csv", "line": 1}}\n'
+        '{"id": "v0", "split": "val", "text": "two", "source": {"file": "raw/c.csv", "line": 2}}\n'
+    )
+    r_prov = gold_audit.audit(prov_dir)
+    assert r_prov["passed"] is True and any("provenance_file" in u for u in r_prov["unchecked"])
 
     tc_dir = tmp_path / "tc-media"
     tc_dir.mkdir()

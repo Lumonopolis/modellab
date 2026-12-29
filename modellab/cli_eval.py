@@ -365,17 +365,18 @@ def cmd_scorer_check(args):
         )
     epoch_coverage = None
     if epoch_totals is not None and matched:
-        matched_ids = {m["id"] for m in matched}
-        total_ep = sum(epoch_totals.get(iid, 0) for iid in matched_ids)
-        failed_ep = sum(1 for ev in score_events if ev["id"] in matched_ids and "epoch" in ev)
-        if total_ep > len(matched_ids):
+        ep_ids = attempted_ids if attempted_ids else {m["id"] for m in matched}
+        total_ep = sum(epoch_totals.get(iid, 0) for iid in ep_ids)
+        failed_ep = sum(1 for ev in score_events if ev["id"] in ep_ids and "epoch" in ev)
+        if total_ep > len(ep_ids):
             epoch_coverage = (max(0, total_ep - failed_ep), total_ep)
     swap_epoch_coverage = None
     if swap_epoch_totals is not None and swap_scores is not None and matched:
-        paired_ids = {m["id"] for m in matched if m["id"] in swap_scores}
-        total_sw_ep = sum(swap_epoch_totals.get(iid, 0) for iid in paired_ids)
-        failed_sw_ep = sum(1 for ev in raw_swap_events if ev["id"] in paired_ids and "epoch" in ev)
-        if total_sw_ep > len(paired_ids):
+        matched_ids = {m["id"] for m in matched}
+        sw_ep_ids = {iid for iid in matched_ids if swap_epoch_totals.get(iid, 0) > 0}
+        total_sw_ep = sum(swap_epoch_totals.get(iid, 0) for iid in sw_ep_ids)
+        failed_sw_ep = sum(1 for ev in raw_swap_events if ev["id"] in sw_ep_ids and "epoch" in ev)
+        if total_sw_ep > len(sw_ep_ids):
             swap_epoch_coverage = (max(0, total_sw_ep - failed_sw_ep), total_sw_ep)
 
     seed = args.seed if args.seed is not None else random.randrange(2**31)

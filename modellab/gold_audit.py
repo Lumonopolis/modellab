@@ -159,6 +159,7 @@ def _inspect_media(path, cache, expected_sha=None):
 
 _TOOL_ARG_KEYS = frozenset({"tool_calls", "function_call", "tool_use", "arguments"})
 _SET_META_FILES = frozenset({"task.toml", "items.jsonl", "labels.jsonl", "manifest.json"})
+_MEDIA_DICT_KEYS = frozenset({"file", "media", "alt", "caption", "label", "title", "type", "mime", "mime_type", "role", "width", "height"})
 
 
 def _walk_media(val, field, iid, folder, media_root, root, frozen, strict, pane_show, cache,
@@ -225,8 +226,12 @@ def _walk_media(val, field, iid, folder, media_root, root, frozen, strict, pane_
             p = Path(raw)
             path = p if p.is_absolute() else folder / p
             if not eff_strict:
+                # Undeclared provenance dicts (e.g. source={"file": "raw/c.csv", "line": 12}) with non-media keys are metadata, not attached media.
+                is_provenance_meta = (pane_show is None and not (set(val) <= _MEDIA_DICT_KEYS))
                 try:
-                    if not path.is_file() or (path.resolve().parent == root and path.name in _SET_META_FILES):
+                    if is_provenance_meta or not path.is_file() or (path.resolve().parent == root and path.name in _SET_META_FILES):
+                        if is_provenance_meta and path.is_file():
+                            unchecked.append(f"provenance_file({iid}.{field}): skipped metadata file reference {raw!r} in undeclared field")
                         return {k: _walk_media(v, field, iid, folder, media_root, root, frozen, False, pane_show, cache,
                                                mkeys, mshas, seen_media, fails, warns, unchecked, top_level=False, depth=depth + 1,
                                                in_tool_arg=in_tool_arg or (k in _TOOL_ARG_KEYS))
@@ -717,49 +722,45 @@ def audit(spec, *, against=(), split_field=None, label_field=None, key_fields=()
         o_hfields = [k for k in other["hash_fields"] if k not in ({"id"} | ({active_split} if active_split else set()))]
         same_schema = set(p_hfields) == set(o_hfields)
         single_renamed = (not norm_keys and not same_schema and len(p_hfields) == 1 and len(o_hfields) == 1)
-        common_fields = [k for k in p_hfields if k in set(o_hfields) and k not in shared_media] if (not norm_keys and not same_schema) else []
+        subset_schema = (not norm_keys and not same_schema and bool(p_hfields) and bool(o_hfields)
+                         and (set(p_hfields) < set(o_hfields) or set(o_hfields) < set(p_hfields)))
+        all_shared = [k for k in p_hfields if k in set(o_hfields) and k not in shared_media] if (not norm_keys and not same_schema) else []
+        # Gate shared-field text leakage only when one schema is a strict subset of the other;
+        # divergent multi-pane schemas ([A, B] vs [A, C]) cannot distinguish shared templates/rubrics from leaked prompts without --key-fields.
+        common_fields = all_shared if subset_schema else []
         single_map = collections.defaultdict(list)
         if single_renamed:
             for r in records:
                 if p_hfields[0] in r["norm"] and not _is_blank_val(r["norm"][p_hfields[0]]):
                     single_map[_hash_json([r["norm"][p_hfields[0]]])].append(r["id"])
         common_map = collections.defaultdict(list)
-        common_full_hashes = collections.defaultdict(set)
-        o_common_full_hashes = collections.defaultdict(set)
         if common_fields:
             for r in records:
                 sub_p = {k: r["norm"][k] for k in common_fields if k in r["norm"]}
                 if sub_p and not all(_is_blank_val(v) for v in sub_p.values()):
                     if (ch := _hash_json(sub_p)):
                         common_map[ch].append(r["id"])
-                        if r["content_hash"]:
-                            common_full_hashes[ch].add(r["content_hash"])
-            for rec in other["records"]:
-                sub_o = {k: rec["norm"][k] for k in common_fields if k in rec["norm"]}
-                if sub_o and not all(_is_blank_val(v) for v in sub_o.values()):
-                    if (ch := _hash_json(sub_o)):
-                        if rec["content_hash"]:
-                            o_common_full_hashes[ch].add(rec["content_hash"])
-        # Under schema mismatch, skip shared-field leakage ONLY when the shared field is a single dataset-wide constant template
-        # in BOTH sets (multiple distinct items in each set all carrying that exact same value); multi-value repeats fail closed.
-        skipped_constant_common = []
-        if (
-            common_fields
-            and len(common_map) == 1
-            and len(o_common_full_hashes) == 1
-            and set(common_map) == set(o_common_full_hashes)
-        ):
-            sole_ch = next(iter(common_map))
-            if len(common_full_hashes[sole_ch]) >= 2 and len(o_common_full_hashes[sole_ch]) >= 2:
-                skipped_constant_common = list(common_fields)
-                common_fields = []
-                common_map.clear()
+        divergent_overlap = 0
+        if not norm_keys and not same_schema and not single_renamed and not subset_schema and all_shared:
+            p_div = {
+                ch for r in records
+                if (sub_p := {k: r["norm"][k] for k in all_shared if k in r["norm"]})
+                and not all(_is_blank_val(v) for v in sub_p.values())
+                and (ch := _hash_json(sub_p))
+            }
+            o_div = {
+                ch for rec in other["records"]
+                if (sub_o := {k: rec["norm"][k] for k in all_shared if k in rec["norm"]})
+                and not all(_is_blank_val(v) for v in sub_o.values())
+                and (ch := _hash_json(sub_o))
+            }
+            divergent_overlap = len(p_div & o_div)
         if not norm_keys and not same_schema and p_hfields and o_hfields:
             mode_note = (
                 "comparing sole pane value" if single_renamed else
-                (f"comparing shared fields {common_fields}" if common_fields else
-                 (f"skipping constant shared template fields {skipped_constant_common} (pass --key-fields to align)" if skipped_constant_common
-                  else "skipping text content hash (pass --key-fields to align)"))
+                (f"comparing subset schema fields {common_fields}" if common_fields else
+                 (f"divergent schemas; {divergent_overlap} shared-field value(s) overlap on {all_shared} (pass --key-fields to gate)"
+                  if divergent_overlap else "skipping text content hash (pass --key-fields to align)"))
             )
             warns.append(_issue("against_schema_mismatch", f"--against {oname} pane fields {o_hfields} differ from {p_hfields}; {mode_note}", against=oname))
             if not single_renamed:

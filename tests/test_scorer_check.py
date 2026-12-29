@@ -1974,6 +1974,89 @@ def test_scorer_check_pass7_convergence_regressions(tmp_path):
     _, cs_sum = scorer_check.evaluate(cal_small_m, kind="categorical", max_ece=0.15, prob_requested=True, items_by_id=cal_small_it, slices_spec=["g"], seed=1)
     assert cs_sum["passed"] is True and any("calibration ECE unchecked on small slice" in u for u in cs_sum["unchecked"])
 
+    # 13. Post-84001be regressions:
+    #     (a) Binary 0/1 partial-credit (0.25/1.0) with constant answer="1" FAILS closed
+    #     (b) Multi-epoch binary 1/2 majority-votes (catches collapsed class 2 instead of ordinal 1.333)
+    #     (c) Annotator disagreement (16% between yes/no target and 0/1 human) still blocks constant judge
+    #     (d) Ordinal 30% parseable answers on human targets ABORTS instead of grading match scores
+    #     (e) Multi-epoch string class IDs ("0".."3") stay categorical and PASS
+    #     (f) Skewed 95% independent yes/no + T/F independent correctness PASS via Bergsma Cramér's V
+    #     (g) --use score maps C/I to correct/incorrect; mixed false/"1" aligns cleanly
+    bin_pc_h = {f"i{i}": i % 2 for i in range(40)}
+    bin_pc_log = {
+        "path": "bpc.eval", "scorers": ["pc"],
+        "rows": [{"id": f"i{i}", "epoch": 1, "error": None, "targets": [str(i % 2)],
+                  "scores": {"pc": {"value": 1.0 if i % 2 == 1 else 0.25, "raw": 1.0 if i % 2 == 1 else 0.25,
+                                    "values": None, "answer": "1", "explanation": None}}} for i in range(40)],
+    }
+    bpc_sc, _, _ = scorer_check.load_eval_scores(bin_pc_log, use="auto", hinted_kind=None, human_labels=bin_pc_h)
+    _, bpc_sum = scorer_check.evaluate([{"id": k, "human": bin_pc_h[k], "scorer": bpc_sc[k][0]} for k in bin_pc_h], kind="auto", seed=1)
+    assert bpc_sum["passed"] is False
+
+    ep12_h = {f"i{i}": 1 if i < 20 else 2 for i in range(40)}
+    ep12_log = {
+        "path": "ep12.eval", "scorers": ["s"],
+        "rows": [{"id": f"i{i}", "epoch": ep, "error": None, "scores": {"s": {"value": 2.0 if (i >= 20 and ep == 3) else 1.0,
+                 "raw": 2 if (i >= 20 and ep == 3) else 1, "values": None, "answer": None, "explanation": None}}}
+                 for i in range(40) for ep in (1, 2, 3)],
+    }
+    for um in ("auto", "score"):
+        e12_sc, _, _ = scorer_check.load_eval_scores(ep12_log, use=um, hinted_kind=None, human_labels=ep12_h)
+        _, e12_sum = scorer_check.evaluate([{"id": k, "human": ep12_h[k], "scorer": e12_sc[k][0]} for k in ep12_h], kind="auto", seed=1)
+        assert e12_sum["passed"] is False
+
+    dis_h = {f"i{i}": (1 if i < 100 else 0) if i % 6 != 0 else (0 if i < 100 else 1) for i in range(200)}
+    dis_log = {
+        "path": "dis.eval", "scorers": ["m"],
+        "rows": [{"id": f"i{i}", "epoch": 1, "error": None, "targets": ["yes" if i < 100 else "no"],
+                  "scores": {"m": {"value": 1.0 if i < 100 else 0.0, "raw": "C" if i < 100 else "I",
+                                   "values": None, "answer": "yes", "explanation": None}}} for i in range(200)],
+    }
+    dis_sc, _, _ = scorer_check.load_eval_scores(dis_log, use="auto", hinted_kind="categorical", human_labels=dis_h)
+    _, dis_sum = scorer_check.evaluate([{"id": k, "human": dis_h[k], "scorer": dis_sc[k][0]} for k in dis_h], kind="categorical", seed=1)
+    assert dis_sum["passed"] is False
+
+    part_ord = {
+        "path": "po.eval", "scorers": ["m"],
+        "rows": [{"id": f"i{i}", "epoch": 1, "error": None, "targets": [str((i % 5) + 1)],
+                  "scores": {"m": {"value": 1.0 if (i % 5) + 1 == 5 else 0.0, "raw": 1.0 if (i % 5) + 1 == 5 else 0.0,
+                                   "values": None, "answer": "5" if i < 12 else "Rating: 5", "explanation": None}}} for i in range(40)],
+    }
+    with pytest.raises(SystemExit, match="fewer than half"):
+        scorer_check.load_eval_scores(part_ord, use="auto", hinted_kind=None, human_labels={f"i{i}": (i % 5) + 1 for i in range(40)})
+
+    str_cls_h = {f"i{i}": str(i % 4) for i in range(40)}
+    str_cls_log = {
+        "path": "sc.eval", "scorers": ["s"],
+        "rows": [{"id": f"i{i}", "epoch": ep, "error": None, "scores": {"s": {"value": 1.0, "raw": "C",
+                 "values": None, "answer": str(i % 4) if ep < 3 else str((i + 1) % 4), "explanation": None}}}
+                 for i in range(40) for ep in (1, 2, 3)],
+    }
+    sc_out, _, _ = scorer_check.load_eval_scores(str_cls_log, use="auto", hinted_kind=None, human_labels=str_cls_h)
+    _, sc_sum = scorer_check.evaluate([{"id": k, "human": str_cls_h[k], "scorer": sc_out[k][0]} for k in str_cls_h], kind="auto", seed=1)
+    assert sc_sum["passed"] is True and sc_sum["kind"] == "categorical"
+
+    tf_h = {f"i{i}": True if i % 2 == 0 else False for i in range(40)}
+    tf_log = {
+        "path": "tf.eval", "scorers": ["j"],
+        "rows": [{"id": f"i{i}", "epoch": 1, "error": None, "targets": ["true" if (i // 2) % 2 == 0 else "false"],
+                  "scores": {"j": {"value": 1.0 if i % 2 == 0 else 0.0, "raw": "C" if i % 2 == 0 else "I",
+                                   "values": None, "answer": f"Model explanation {i}", "explanation": None}}} for i in range(40)],
+    }
+    tf_sc, _, _ = scorer_check.load_eval_scores(tf_log, use="auto", hinted_kind="categorical", human_labels=tf_h)
+    _, tf_sum = scorer_check.evaluate([{"id": k, "human": tf_h[k], "scorer": tf_sc[k][0]} for k in tf_h], kind="categorical", seed=1)
+    assert tf_sum["passed"] is True
+
+    ci_h = {f"i{i}": "correct" if i % 2 == 0 else "incorrect" for i in range(40)}
+    ci_sc, _, _ = scorer_check.load_eval_scores(tf_log, use="score", hinted_kind="categorical", human_labels=ci_h)
+    _, ci_sum = scorer_check.evaluate([{"id": k, "human": ci_h[k], "scorer": ci_sc[k][0]} for k in ci_h], kind="categorical", seed=1)
+    assert ci_sum["passed"] is True
+
+    mix_bf = [{"id": f"i{i}", "human": i % 2, "scorer": "1" if i % 2 else False, "reason": None} for i in range(40)]
+    _, mb_sum = scorer_check.evaluate(mix_bf, kind="categorical", seed=1)
+    assert mb_sum["passed"] is True
+
+
 
 
 
