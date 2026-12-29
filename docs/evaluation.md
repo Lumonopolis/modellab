@@ -171,8 +171,8 @@ exports), or `.jsonl` logs (pure standard library — works even without the `ev
 installed):
 
 ```sh
-modellab forensics logs/model_a.eval [logs/model_b.run.json ...] [--compare] [--scorer NAME[:KEY]] \
-  [--set <gold set>] [--top 20] [--json]
+modellab forensics logs/model_a.eval [logs/model_b.run.json ...] [--compare] [--html report.html] \
+  [--scorer NAME[:KEY]] [--set <gold set>] [--top 20] [--json]
 ```
 
 Exits `0` when clean and `1` when any detector raises a finding; any detector skipped due to
@@ -194,6 +194,8 @@ With `--compare`, `modellab forensics` adds four cross-model differential analys
 - **Universal-failure GT audit queue:** ranks every item missed by `0/K` evaluated models into `likely_gt_bug` (tight cross-model consensus against ground truth) before `universal_hard` (divergent model answers).
 - **Paired counterfactual / convention-flip analyzer (`counterfactual_regression`):** auto-detects paired items (`paired_source_id`, `pair_id`, `source_item_id`, `base_id`) — including 1-core-to-multi-flip groups — to report core-to-flip regression, exact McNemar p-value, shifted-target unshifted carry-over rate (scalar and numeric JSON), and invariant-target retention — failing closed on severe regression (`n >= 6, delta <= -0.15, p < 0.05`) or carry-over (`n >= 5, >= 50%`).
 - **Format-penalty vs reasoning-failure detector (`format_penalty`):** separates completed replies that produced valid target-schema JSON or boxed/final scalar answers dropped by a strict prefix parser from genuine reasoning and truncation failures, quantifying recoverable score loss over scored items.
+
+With `--html report.html`, `modellab forensics` writes a self-contained, zero-CDN interactive forensic workbench (executive signal strip, clickable McNemar head-to-head matrix filtering exact discordant pairs, and side-by-side suspect-gold / universal-failure inspector with embedded multimodal thumbnails and expandable `<think>` / reply excerpts) that opens offline in desktop and mobile browsers.
 
 ## Known to work
 

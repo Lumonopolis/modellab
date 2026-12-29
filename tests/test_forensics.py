@@ -2336,5 +2336,76 @@ def test_forensics_pass6_convergence_regressions(tmp_path):
     assert forensics.audit(ep_tie_sus)["suspect_targets"] == []
 
 
+def test_forensics_html_workbench_offline_budget_xss_and_cli(tmp_path, capsys):
+    from modellab import cli, forensics_html
+    import re
+
+    # 1. Pure-stdlib zero-CDN shell overhead strictly < 40 KB
+    assert forensics_html.SHELL_OVERHEAD_BYTES < 40_000
+    assert "http://" not in forensics_html._HTML_TEMPLATE and "https://" not in forensics_html._HTML_TEMPLATE
+
+    # 2. Build realistic 2-model multimodal + <think> + XSS-probe logs with shared PNG image
+    img_dir = tmp_path / "images"
+    img_dir.mkdir()
+    img_path = img_dir / "chart_0.png"
+    try:
+        from PIL import Image
+        Image.new("RGB", (64, 48), (20, 90, 160)).save(img_path)
+    except ImportError:
+        import base64
+        img_path.write_bytes(base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="))
+
+    xss = "</script><img src=x onerror=alert(1)>"
+    def _mk(name, pass_ids):
+        rows = []
+        for i in range(10):
+            ok = i in pass_ids
+            tgt = "ABCD"[i % 4]
+            ans = tgt if ok else "ABCD"[(i + 1) % 4]
+            rows.append({
+                "id": f"item_{i:02d}", "family": "chart" if i < 5 else "text", "split": "test",
+                "input": f"Read item {i} {xss if i == 0 else ''}", "image_path": "chart_0.png" if i < 3 else None,
+                "target": tgt, "answer": ans, "score": 1.0 if ok else 0.0,
+                "reply": f"<think>step {i} {xss}</think>\nFinal answer: {ans}",
+                "finish_reason": "length" if (name == "m-b" and i == 9) else "stop",
+            })
+        p = tmp_path / f"{name}.json"
+        p.write_text(json.dumps({"model": name, "samples": rows}))
+        return p
+
+    pa = _mk("m-a", {0, 1, 2, 3, 4, 5, 6, 7})
+    pb = _mk("m-b", {0, 1, 2, 8})
+
+    # 3. Single-pass CLI with --compare --html --json keeps stdout pure JSON and writes standalone HTML
+    out_html = tmp_path / "out" / "workbench.html"
+    rc = cli.main(["forensics", str(pa), str(pb), "--compare", "--json", "--html", str(out_html)])
+    captured = capsys.readouterr()
+    assert rc in (0, 1)
+    cli_json = json.loads(captured.out)
+    assert cli_json["compare"]["mcnemar"][0]["a_only"] == 5 and cli_json["compare"]["mcnemar"][0]["b_only"] == 1
+    assert out_html.is_file()
+
+    html = out_html.read_text(encoding="utf-8")
+    # Strict XSS escaping: raw </script> inside user data must NEVER appear inside the JSON script tag
+    assert html.count("</script>") == 2
+    assert "<img src=x onerror=alert(1)>" not in html
+    m_data = re.search(r'<script type="application/json" id="forensics-data">([\s\S]*?)</script>', html)
+    assert m_data is not None
+    payload = json.loads(m_data.group(1))
+    assert len(payload["thumbs"]) == 1  # deduplicated across item_00..02
+    assert payload["mcnemar"][0]["ao"] == 5 and len(payload["mcnemar"][0]["ai"]) == 5
+    assert payload["mcnemar"][0]["bo"] == 1 and len(payload["mcnemar"][0]["bi"]) == 1
+    # <think> cleanly separated from visible completion
+    it0 = next(it for it in payload["items"] if it["id"] == "item_00")
+    assert "step 0" in it0["ms"][0]["th"] and "<think>" not in it0["ms"][0]["rp"]
+
+    # 4. Non-compare --html also works cleanly on a single log
+    single_html = forensics_html.render_html([pa], compare=False)
+    assert single_html.startswith("<!doctype html>")
+    sp = json.loads(re.search(r'<script type="application/json" id="forensics-data">([\s\S]*?)</script>', single_html).group(1))
+    assert sp["has_compare"] is False and sp["mcnemar"] == []
+
+
+
 
 
