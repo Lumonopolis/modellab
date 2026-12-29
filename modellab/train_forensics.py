@@ -59,6 +59,25 @@ _LOWER_BETTER_TOKENS = ("loss", "mae", "rmse", "mse", "err", "error", "wer", "ce
 _HIGHER_BETTER_TOKENS = ("acc", "accuracy", "f1", "iou", "map", "fmap", "auroc", "auc", "ap", "r2", "pearson", "spearman", "kendall", "kappa", "score", "recall", "precision", "measure", "exact")
 
 
+_GB_TO_GIB = 1e9 / (1024**3)
+_UNQUOTED_NONFINITE_RE = re.compile(r"(?<=[:\[,\s])([+-]?(?:nan|inf|infinity))(?=\s*[,}\]])", re.I)
+
+
+def _safe_parse_dict(chunk):
+    """Parse JSON or Python-literal dict safely, preserving unquoted nan/inf tokens."""
+    try:
+        obj = json.loads(chunk)
+        return obj if isinstance(obj, dict) else None
+    except json.JSONDecodeError:
+        pass
+    sanitized = _UNQUOTED_NONFINITE_RE.sub(lambda m: f"'{m.group(1)}'", chunk)
+    try:
+        obj = ast.literal_eval(sanitized)
+        return obj if isinstance(obj, dict) else None
+    except (ValueError, SyntaxError):
+        return None
+
+
 def _to_float(val):
     if isinstance(val, bool) or val is None:
         return None
@@ -137,24 +156,24 @@ def _extract_kv_from_dict(d):
     if not isinstance(d, dict):
         return None
     lower_map = {str(k).strip().lower(): (str(k).strip(), v) for k, v in d.items()}
-    x = None
-    x_kind = None
+    ep_v = None
     for ak in ("epoch", "ep"):
         if ak in lower_map:
             v = _to_float(lower_map[ak][1])
             if v is not None and math.isfinite(v):
-                x, x_kind = v, "epoch"
+                ep_v = v
                 break
-    if x is None:
-        for ak in ("step", "global_step", "iter", "iteration"):
-            if ak in lower_map:
-                v = _to_float(lower_map[ak][1])
-                if v is not None and math.isfinite(v):
-                    x, x_kind = v, "step"
-                    break
+    st_v = None
+    for ak in ("step", "global_step", "iter", "iteration"):
+        if ak in lower_map:
+            v = _to_float(lower_map[ak][1])
+            if v is not None and math.isfinite(v):
+                st_v = v
+                break
+    x, x_kind = (ep_v, "epoch") if ep_v is not None else ((st_v, "step") if st_v is not None else (None, None))
 
     rec = {
-        "x": x, "x_kind": x_kind,
+        "x": x, "x_kind": x_kind, "_step": st_v,
         "train_loss": None, "val_loss": None, "lr": None,
         "sec": None, "elapsed_s": None, "it_s": None, "tok_s": None, "mem_gb": None,
         "metrics": {}, "best_marked": False, "phase": None,
@@ -211,16 +230,8 @@ def _parse_trailing_dict(line):
     ridx = line.rfind("}")
     if idx < 0 or ridx <= idx:
         return None, line
-    chunk = line[idx:ridx + 1]
-    obj = None
-    try:
-        obj = json.loads(chunk)
-    except json.JSONDecodeError:
-        try:
-            obj = ast.literal_eval(chunk)
-        except (ValueError, SyntaxError):
-            return None, line
-    if not isinstance(obj, dict):
+    obj = _safe_parse_dict(line[idx:ridx + 1])
+    if obj is None:
         return None, line
     return obj, (line[:idx] + " " + line[ridx + 1:]).strip()
 
@@ -234,8 +245,11 @@ def _parse_log_text(text, *, train_json=None):
     nan_mentions = []
     last_error_line = None
 
-    # MLX-VLM multi-line segment state
-    seg_offset = 0
+    # MLX-VLM multi-line segment state (honor out/train.json resumed_from step offset)
+    resumed_from = 0
+    if isinstance(train_json, dict) and isinstance(train_json.get("resumed_from"), (int, float)) and not isinstance(train_json.get("resumed_from"), bool) and train_json["resumed_from"] > 0:
+        resumed_from = int(train_json["resumed_from"])
+    seg_offset = resumed_from
     seg_last_iter = 0
     in_mlx_block = None  # current dict being populated for Training (iteration N):
     in_mlx_lines_left = 0
@@ -305,7 +319,7 @@ def _parse_log_text(text, *, train_json=None):
                         if lk == "processed_tokens_per_second" or in_mlx_block["tok_s"] is None:
                             in_mlx_block["tok_s"] = v
                     elif lk in _MEM_KEYS:
-                        in_mlx_block["mem_gb"] = v
+                        in_mlx_block["mem_gb"] = v * _GB_TO_GIB if math.isfinite(v) else v
                     elif lk not in _NON_METRIC_KEYS:
                         in_mlx_block["metrics"][k] = v
                 in_mlx_lines_left -= 1
@@ -323,8 +337,14 @@ def _parse_log_text(text, *, train_json=None):
         # 4. MLX-LM single-line Train / Val
         if (m := _MLX_LM_TRAIN_RE.match(line)):
             mem_v = _to_float(m.group(6))
-            if mem_v is not None and (m.group(7) or "").lower() in ("mb", "mib"):
-                mem_v /= 1024.0
+            unit = (m.group(7) or "").lower()
+            if mem_v is not None and math.isfinite(mem_v):
+                if unit == "mib":
+                    mem_v /= 1024.0
+                elif unit == "mb":
+                    mem_v = (mem_v * 1e6) / (1024**3)
+                elif unit in ("", "gb"):
+                    mem_v *= _GB_TO_GIB
             step_pts.append({
                 "x": float(int(m.group(1))), "x_kind": "step",
                 "train_loss": _to_float(m.group(2)), "val_loss": None,
@@ -337,7 +357,7 @@ def _parse_log_text(text, *, train_json=None):
             step_pts.append({
                 "x": float(int(m.group(1))), "x_kind": "step",
                 "train_loss": None, "val_loss": _to_float(m.group(2)),
-                "lr": None, "sec": _to_float(m.group(3)), "elapsed_s": None,
+                "lr": None, "sec": None, "elapsed_s": None,
                 "it_s": None, "tok_s": None, "mem_gb": None,
                 "metrics": {}, "best_marked": False, "phase": None,
             })
@@ -345,14 +365,7 @@ def _parse_log_text(text, *, train_json=None):
 
         # 5. Standalone JSONL or HuggingFace Python-dict line
         if line.startswith("{") and line.endswith("}"):
-            obj = None
-            try:
-                obj = json.loads(line)
-            except json.JSONDecodeError:
-                try:
-                    obj = ast.literal_eval(line)
-                except (ValueError, SyntaxError):
-                    obj = None
+            obj = _safe_parse_dict(line)
             if isinstance(obj, dict):
                 rec = _extract_kv_from_dict(obj)
                 if rec is not None:
@@ -474,6 +487,33 @@ def _parse_log_text(text, *, train_json=None):
                         if key is not None:
                             seen_m.add(key)
 
+    # Capture non-finite values across ALL parsed points (both epoch and step series, before any series/phase selection).
+    all_nonfinite = []
+    for pt in (*epoch_pts, *step_pts):
+        for fld in ("train_loss", "val_loss"):
+            if pt[fld] is not None and not math.isfinite(pt[fld]):
+                all_nonfinite.append((pt["x"], pt["x_kind"] or "step", fld, str(pt[fld])))
+        for mk, mv in pt["metrics"].items():
+            if not math.isfinite(mv):
+                all_nonfinite.append((pt["x"], pt["x_kind"] or "step", mk, str(mv)))
+    for mx, mv in measures:
+        if not math.isfinite(mv):
+            all_nonfinite.append((mx, "step", "measure", str(mv)))
+
+    # If epoch records contain multiple distinct steps per epoch (e.g. JSONL logging both epoch and step), use step axis.
+    if epoch_pts:
+        steps_by_ep = {}
+        for pt in epoch_pts:
+            st_v = pt.get("_step")
+            if st_v is not None:
+                steps_by_ep.setdefault((pt.get("phase"), pt["x"]), set()).add(st_v)
+        if any(len(s) > 1 for s in steps_by_ep.values()) and all(pt.get("_step") is not None for pt in epoch_pts):
+            for pt in epoch_pts:
+                pt["x"] = pt["_step"]
+                pt["x_kind"] = "step"
+            step_pts = epoch_pts + step_pts
+            epoch_pts = []
+
     # Choose primary series: prefer epoch summaries when available (>=2 epochs or no step series), else step series.
     if epoch_pts and (len(epoch_pts) >= 2 or not step_pts):
         raw_series = epoch_pts
@@ -488,7 +528,7 @@ def _parse_log_text(text, *, train_json=None):
         if merged and merged[-1]["x"] == pt["x"] and merged[-1]["phase"] == pt["phase"]:
             prev = merged[-1]
             for fld in ("train_loss", "val_loss", "lr", "sec", "elapsed_s", "it_s", "tok_s", "mem_gb"):
-                if prev[fld] is None and pt[fld] is not None:
+                if pt[fld] is not None and (prev[fld] is None or not math.isfinite(pt[fld]) or (math.isfinite(prev[fld]) and fld in ("train_loss", "val_loss", "lr", "mem_gb", "elapsed_s"))):
                     prev[fld] = pt[fld]
             prev["best_marked"] = prev["best_marked"] or pt["best_marked"]
             prev["metrics"].update(pt["metrics"])
@@ -521,23 +561,26 @@ def _parse_log_text(text, *, train_json=None):
         active_phase = max(uniq_phases, key=lambda ph: (counts[ph], uniq_phases.index(ph)))
         merged = [pt for pt in merged if pt.get("phase") == active_phase]
 
-    # Derive per-step duration from cumulative elapsed_s when explicit `sec` is absent
-    prev_el = None
+    # Derive per-unit duration from cumulative elapsed_s (normalized by step/epoch delta dx so changing log frequency never fakes throttling).
+    prev_el, prev_x = None, None
     for pt in merged:
         if pt["sec"] is None and pt["elapsed_s"] is not None and math.isfinite(pt["elapsed_s"]):
             if prev_el is None:
-                pt["sec"] = pt["elapsed_s"] if pt["elapsed_s"] > 0 else None
+                dx = pt["x"] if (pt["x"] is not None and pt["x"] > 0) else 1.0
+                pt["sec"] = (pt["elapsed_s"] / dx) if pt["elapsed_s"] > 0 else None
             else:
                 dt = pt["elapsed_s"] - prev_el
-                if dt > 0:
-                    pt["sec"] = dt
-            prev_el = pt["elapsed_s"]
+                dx = (pt["x"] - prev_x) if (prev_x is not None and pt["x"] is not None) else 1.0
+                if dt > 0 and dx > 0:
+                    pt["sec"] = dt / dx
+            prev_el, prev_x = pt["elapsed_s"], pt["x"]
         elif pt["elapsed_s"] is not None and math.isfinite(pt["elapsed_s"]):
-            prev_el = pt["elapsed_s"]
+            prev_el, prev_x = pt["elapsed_s"], pt["x"]
 
     return {
         "x_kind": x_kind,
         "points": merged,
+        "all_nonfinite": all_nonfinite,
         "nan_mentions": nan_mentions,
         "last_error": last_error_line,
         "phases": uniq_phases,
@@ -735,7 +778,8 @@ def _analyze_run(loaded, *, metric=None):
         log_peak_gb = max(v for _, v in log_mems)
         peak_gb = max(peak_gb, log_peak_gb) if peak_gb is not None else log_peak_gb
     if peak_gb is None and isinstance(train_json, dict) and isinstance(train_json.get("peak_memory_gb"), (int, float)):
-        peak_gb = float(train_json["peak_memory_gb"])
+        # modellab.recipe reports decimal GB (bytes / 1e9); convert to GiB to match budget_bytes / 1024**3.
+        peak_gb = float(train_json["peak_memory_gb"]) * _GB_TO_GIB
     budget_gb = (budget_bytes / (1024**3)) if isinstance(budget_bytes, (int, float)) and budget_bytes > 0 else None
     peak_budget_ratio = (peak_gb / budget_gb) if (peak_gb is not None and budget_gb is not None and budget_gb > 0) else None
     shared_gpu = status.get("shared_gpu") if isinstance(status.get("shared_gpu"), dict) else None
@@ -760,20 +804,21 @@ def _analyze_run(loaded, *, metric=None):
             "detail": f"state={state or 'exited'} exit_code={exit_code}" + (f" ({reason})" if reason else "") + err_tail,
         })
 
-    # 2. NaN / Inf loss or metric
-    nonfinite_hits = []
-    for pt in pts:
-        for fld in ("train_loss", "val_loss"):
-            if pt[fld] is not None and not math.isfinite(pt[fld]):
-                nonfinite_hits.append((pt["x"], fld, str(pt[fld])))
-        for mk, mv in pt["metrics"].items():
-            if not math.isfinite(mv):
-                nonfinite_hits.append((pt["x"], mk, str(mv)))
+    # 2. NaN / Inf loss or metric (check both all parsed series and final points so step-level NaNs are never dropped)
+    nonfinite_hits = list(parsed.get("all_nonfinite") or [])
+    if not nonfinite_hits:
+        for pt in pts:
+            for fld in ("train_loss", "val_loss"):
+                if pt[fld] is not None and not math.isfinite(pt[fld]):
+                    nonfinite_hits.append((pt["x"], x_kind, fld, str(pt[fld])))
+            for mk, mv in pt["metrics"].items():
+                if not math.isfinite(mv):
+                    nonfinite_hits.append((pt["x"], x_kind, mk, str(mv)))
     if nonfinite_hits or parsed["nan_mentions"]:
         if nonfinite_hits:
-            fx, ff, fv = nonfinite_hits[0]
-            anomalies.append({"x": fx, "kind": "nan_or_inf_loss", "detail": f"{ff}={fv} at {x_kind} {fx:g}"})
-            detail = f"{len(nonfinite_hits)} non-finite value(s); first: {ff}={fv} at {x_kind} {fx:g}"
+            fx, fxk, ff, fv = nonfinite_hits[0]
+            anomalies.append({"x": fx, "kind": "nan_or_inf_loss", "detail": f"{ff}={fv} at {fxk} {fx:g}"})
+            detail = f"{len(nonfinite_hits)} non-finite value(s); first: {ff}={fv} at {fxk} {fx:g}"
         else:
             nm = parsed["nan_mentions"][0]
             detail = f"non-finite loss/gradient logged at line {nm['line']}: {nm['text']}"
@@ -938,7 +983,7 @@ def _analyze_run(loaded, *, metric=None):
             vx, vv = tr_series[idx]
             jump = vv - loc_med
             ratio = (vv / loc_med) if loc_med > 0.05 else None
-            if jump >= 0.5 and ((ratio is not None and ratio >= 3.0) or (mad > 1e-6 and jump >= max(5.0 * mad, 0.5) and (loc_med <= 0.05 or vv >= 2.5 * loc_med))):
+            if jump >= 0.5 and ((ratio is not None and ratio >= 3.0) or (jump >= max(5.0 * mad, 0.5) and (loc_med <= 0.05 or vv >= 2.5 * loc_med))):
                 if best_spike is None or jump > best_spike[2]:
                     best_spike = (vx, vv, jump, loc_med)
         if best_spike is not None:

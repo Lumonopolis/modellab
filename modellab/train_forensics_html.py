@@ -294,9 +294,9 @@ function render(){
   let h=`<div class="hdr"><div class="hdr-l"><h1>ModelLab Train Forensics</h1><span class="pill ${fCls}">${D.passed?"CLEAN":`FLAGGED · ${D.n_findings}`}</span></div><div class="meta">${D.runs.length} run${D.runs.length===1?"":"s"}${D.metrics.length?` · ${D.metrics.length} metric${D.metrics.length===1?"":"s"}`:""}</div></div>`;
   h+=`<div class="exec">
     <button class="ec ${fCls}" data-jump="#sec-find"><div class="ec-t">Training Pathologies</div><div class="ec-v">${D.n_findings}</div><div class="ec-s">${D.n_findings?`${D.findings.filter(f=>f.s==="critical"||f.s==="high").length} critical/high · click to inspect`:"No NaN, plateau, overfit, OOM, or throttle flags"}</div></button>
-    <button class="ec ok" data-jump="#sec-m"><div class="ec-t">${esc(topRk?topRk.metric:"Primary Metric")}</div><div class="ec-v">${topRk?esc(num(topRk.best_value)):"—"}</div><div class="ec-s">${topRk?`${esc(topRk.run)} @ ${topRk.best_x}`:"No validation metric logged"}</div></button>
+    <button class="ec ok" data-jump="#sec-m"><div class="ec-t">${esc(topRk?topRk.metric:"Primary Metric")}</div><div class="ec-v">${topRk?esc(num(topRk.best_value)):"—"}</div><div class="ec-s">${topRk?`${esc(topRk.run)} @ ${esc(topRk.best_x)}`:"No validation metric logged"}</div></button>
     <button class="ec ${mCls}" data-jump="#sec-p"><div class="ec-t">Peak Memory</div><div class="ec-v">${E.max_peak!=null?E.max_peak.toFixed(2)+" GiB":"—"}</div><div class="ec-s">${E.max_rat!=null?`peak ${(E.max_rat*100).toFixed(1)}% of budget`:"Budget ratio unchecked"}</div></button>
-    <button class="ec ${sCls}" data-jump="#sec-p"><div class="ec-t">Step Time &amp; Throttle</div><div class="ec-v">${E.med_step!=null?E.med_step.toFixed(1)+E.step_u:"—"}</div><div class="ec-s">${E.worst_slow!=null?`max slowdown ${E.worst_slow.toFixed(2)}×`:"No timing series"}</div></button>
+    <button class="ec ${sCls}" data-jump="#sec-p"><div class="ec-t">Step Time &amp; Throttle</div><div class="ec-v">${E.med_step!=null?esc(E.med_step.toFixed(1)+E.step_u):"—"}</div><div class="ec-s">${E.worst_slow!=null?`max slowdown ${E.worst_slow.toFixed(2)}×`:"No timing series"}</div></button>
   </div>`;
 
   h+=`<section class="sec" id="sec-runs"><div class="sec-h"><h2>Runs Comparator</h2><span class="meta">Click a row to toggle curve visibility</span></div><div class="scr"><table><thead><tr><th>Run</th><th>State</th><th class="num">Pts</th><th class="num">Wall</th><th class="num">Best Train</th><th class="num">Best Val / Metric</th><th class="num">Peak RAM</th><th class="num">Step</th><th>Flags</th></tr></thead><tbody>`;
@@ -305,7 +305,7 @@ function render(){
     const bvl=r.pm?`${num(r.pm.best_value)} @${r.pm.best_x}`:(r.bvl?`${num(r.bvl.value)} @${r.bvl.x}`:"—");
     const ram=r.p_gb!=null?`${r.p_gb.toFixed(1)}G${r.p_rat!=null?` (${Math.round(r.p_rat*100)}%)`:""}`:"—";
     const stCls=r.st==="exited"&&r.ec===0?"ok":(r.st==="running"?"warn":"bad");
-    h+=`<tr class="rr${off?" off":""}${hi?" hi":""}" data-tog="${r.i}"><td><span class="sw" style="background:${r.col}"></span><strong style="font-family:var(--mono)">${esc(r.name)}</strong>${r.sg?`<div class="meta">shared_gpu: ${esc(r.sg)}</div>`:""}</td><td><span class="chip ${stCls}">${esc(r.st)}${r.ec!=null&&r.ec!==0?` (${r.ec})`:""}</span></td><td class="num">${r.n}</td><td class="num">${dur(r.wall)}</td><td class="num">${r.btr?num(r.btr.value):"—"}</td><td class="num" title="${esc(r.pm?r.pm.name:"")}">${esc(bvl)}</td><td class="num"${r.p_rat>=0.9?' style="color:var(--bad);font-weight:700"':""}>${ram}</td><td class="num"${r.slow>=1.5?' style="color:var(--warn);font-weight:700"':""}>${r.med_s!=null?r.med_s.toFixed(1)+r.su:"—"}</td><td><div class="chips">${r.fl.length?r.fl.map(f=>`<span class="chip ${f.s==="medium"?"warn":"bad"}">${esc(f.k)}</span>`).join(""):`<span class="chip ok">clean</span>`}</div></td></tr>`;
+    h+=`<tr class="rr${off?" off":""}${hi?" hi":""}" data-tog="${r.i}"><td><span class="sw" style="background:${r.col}"></span><strong style="font-family:var(--mono)">${esc(r.name)}</strong>${r.sg?`<div class="meta">shared_gpu: ${esc(r.sg)}</div>`:""}</td><td><span class="chip ${stCls}">${esc(r.st)}${r.ec!=null&&r.ec!==0?` (${esc(r.ec)})`:""}</span></td><td class="num">${r.n}</td><td class="num">${dur(r.wall)}</td><td class="num">${r.btr?num(r.btr.value):"—"}</td><td class="num" title="${esc(r.pm?r.pm.name:"")}">${esc(bvl)}</td><td class="num"${r.p_rat>=0.9?' style="color:var(--bad);font-weight:700"':""}>${ram}</td><td class="num"${r.slow>=1.5?' style="color:var(--warn);font-weight:700"':""}>${r.med_s!=null?esc(r.med_s.toFixed(1)+r.su):"—"}</td><td><div class="chips">${r.fl.length?r.fl.map(f=>`<span class="chip ${f.s==="medium"?"warn":"bad"}">${esc(f.k)}</span>`).join(""):`<span class="chip ok">clean</span>`}</div></td></tr>`;
   });
   h+=`</tbody></table></div></section>`;
 
@@ -387,7 +387,7 @@ document.addEventListener("mousemove",e=>{
   const ser=chartData[box.dataset.chart]||[];
   const rows=ser.map(s=>{
     const p=s.pts.reduce((b,c)=>Math.abs(c[0]-xv)<Math.abs(b[0]-xv)?c:b,s.pts[0]);
-    return `<div style="color:${s.col}"><span style="color:#fff">${esc(s.name)}:</span> ${esc(num(p[1]))} <span style="opacity:.7">@${p[0]}</span></div>`;
+    return `<div style="color:${s.col}"><span style="color:#fff">${esc(s.name)}:</span> ${esc(num(p[1]))} <span style="opacity:.7">@${esc(p[0])}</span></div>`;
   });
   tip.innerHTML=rows.join("");
   tip.style.display="block";

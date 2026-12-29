@@ -232,3 +232,59 @@ def test_html_comparator_budget_xss_and_cli(tmp_path, capsys):
     # 3. Missing run exits with USAGE (2)
     rc_miss = cli.main(["train-forensics", str(tmp_path / "does-not-exist")])
     assert rc_miss == cli.USAGE
+
+
+def test_post_d276ce5_codex_regressions(tmp_path):
+    # 1. Stored XSS via status.json exit_code is escaped in HTML
+    r_xss = _make_run_dir(tmp_path, "xss-ec", log="Ep 1 tr=1.0\nEp 2 tr=0.8\n", status={"exit_code": "<img src=x onerror=alert(1)>"})
+    html = train_forensics_html.render_html([r_xss])
+    assert "<img src=x onerror=alert(1)>" not in html and "esc(r.ec)" in html
+
+    # 2. HuggingFace unquoted nan/inf dict lines are caught
+    hf_nan = _make_run_dir(tmp_path, "hf-nan", log="{'loss': 1.0, 'epoch': 0.1}\n{'loss': nan, 'grad_norm': inf, 'epoch': 0.2}\n")
+    assert any(f["kind"] == "nan_or_inf_loss" for f in train_forensics.audit([hf_nan])["findings"])
+
+    # 3. JSONL records sharing an epoch with distinct steps keep step axis & catch NaN
+    jl_steps = "\n".join([
+        '{"epoch":1,"step":1,"loss":1.0}',
+        '{"epoch":1,"step":2,"loss":"nan"}',
+        '{"epoch":1,"step":3,"loss":0.3}',
+    ])
+    r_jls = train_forensics.audit([{"log": jl_steps}])
+    assert r_jls["passed"] is False and any(f["kind"] == "nan_or_inf_loss" for f in r_jls["findings"])
+    assert r_jls["runs"][0]["final_train_loss"]["value"] == pytest.approx(0.3)
+
+    # 4. Step-level NaN is NOT suppressed when epoch summaries are chosen
+    mix_nan = "Epoch 1 step 2 loss=0.8\nEpoch 1 val_loss=1.0\nEpoch 2 step 3 train_loss=nan\nEpoch 2 val_loss=0.9\n"
+    assert any(f["kind"] == "nan_or_inf_loss" for f in train_forensics.audit([{"log": mix_nan}])["findings"])
+
+    # 5. Resumed MLX-VLM run applies resumed_from offset so final loss aligns with step 200
+    res_vlm = train_forensics.audit([{
+        "log": "Starting training..., iterations: 100\nTraining (iteration 100):\ntrain_loss=0.2\nStep 200: measure 0.8\n",
+        "train_json": {"resumed_from": 100, "steps": 200, "measures": [[100, 0.6], [200, 0.8]], "best": {"checkpoint": "step-0000200", "measure": 0.8}},
+    }])
+    assert res_vlm["runs"][0]["final_train_loss"]["x"] == 200.0
+
+    # 6. Zero-MAD explosive loss spike is caught
+    z_mad = "\n".join(f"Ep {i}/6 | tr={0.01 if i < 6 else 100.0} | 10.0s" for i in range(1, 7))
+    assert any(f["kind"] == "loss_spike" for f in train_forensics.audit([{"log": z_mad}])["findings"])
+
+    # 7. MLX-LM Val took Xs does NOT override constant training It/sec
+    mlxlm_val = "\n".join(
+        f"Iter {i * 10}: Train loss {2.0 - 0.1 * i:.2f}, It/sec 10.0\nIter {i * 10}: Val loss {2.0 - 0.08 * i:.2f}, Val took {1.0 if i <= 3 else 6.0:.1f}s"
+        for i in range(1, 7)
+    )
+    assert not any(f["kind"] == "step_time_throttling" for f in train_forensics.audit([{"log": mlxlm_val}])["findings"])
+
+    # 8. Changing logging frequency with constant 1s/step elapsed_s does NOT fake throttling
+    freq_jl = "\n".join(json.dumps({"step": s, "elapsed_s": float(s), "loss": round(1.0 / s, 4)}) for s in (1, 2, 3, 13, 23, 33))
+    assert not any(f["kind"] == "step_time_throttling" for f in train_forensics.audit([{"log": freq_jl}])["findings"])
+
+    # 9. Decimal GB from train.json (9.1 GB = 8.475 GiB) against 10 GiB budget does NOT false-flag >=90%
+    dec_gb = train_forensics.audit([{
+        "log": "Step 1 loss=1.0\nStep 2 loss=0.8\n",
+        "train_json": {"peak_memory_gb": 9.1},
+        "run_json": {"budget": 10 * 1024**3},
+    }])
+    assert not any(f["kind"] == "memory_ceiling_risk" for f in dec_gb["findings"])
+    assert dec_gb["runs"][0]["peak_budget_ratio"] == pytest.approx(0.848, abs=0.002)
