@@ -28,8 +28,19 @@ def main(request):
                             "values": {key: number(value) for key, value in score.value.items()} if several else None,
                             "raw": score.value if isinstance(score.value, (str, int, float, bool)) else json.dumps(score.value),
                             "answer": score.answer, "explanation": score.explanation, "reason": score.reason}
-        rows.append({"id": str(sample.id), "epoch": sample.epoch, "targets": targets, "target": " | ".join(targets),
-                     "reply": sample.output.completion if sample.output else "", "scores": scores,
+        stop_reason = (sample.output.choices[0].stop_reason
+                       if sample.output and sample.output.choices else None)
+        raw_in = sample.input
+        if isinstance(raw_in, str):
+            ser_in = raw_in
+        elif isinstance(raw_in, list):
+            ser_in = [m.model_dump(mode="json") if hasattr(m, "model_dump") else str(m) for m in raw_in]
+        else:
+            ser_in = str(raw_in) if raw_in is not None else ""
+        rows.append({"id": str(sample.id), "epoch": sample.epoch, "input": ser_in,
+                     "targets": targets, "target": " | ".join(targets),
+                     "reply": sample.output.completion if sample.output else "",
+                     "stop_reason": stop_reason, "scores": scores,
                      "error": sample.error.message if sample.error else None})
     return {"task": log.eval.task, "model": log.eval.model, "created": log.eval.created,
             "inspect": log.eval.packages.get("inspect_ai"), "metadata": log.eval.metadata or {},
