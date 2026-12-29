@@ -560,13 +560,17 @@ def freeze(folder):
     folder = Path(folder)
     if problems := check(folder):
         raise Invalid("; ".join(problems[:5]) + (f" (and {len(problems) - 5} more)" if len(problems) > 5 else ""))
+    task = load_task(folder)
+    pane_fields = {pane["field"] for pane in task["panes"]} | {
+        pane["against"] for pane in task["panes"] if pane["show"] == "diff"
+    }
+    media_dict_keys = {"file", "media", "alt", "caption", "label", "title", "type", "mime", "mime_type", "role", "width", "height"}
     items = read_items(folder / "items.jsonl")
     for item in items:
         for field, value in list(item.items()):
-            if isinstance(value, dict) and "file" in value:
+            if isinstance(value, dict) and "file" in value and (field in pane_fields or set(value) <= media_dict_keys):
                 item[field] = {"media": _store(folder, media_path(folder, value))}
     _write(folder / "items.jsonl", "".join(json.dumps(item, ensure_ascii=False) + "\n" for item in items))
-    task = load_task(folder)
     names = ["task.toml", "items.jsonl"] + [name for name in ("labels.jsonl",) if (folder / name).exists()]
     extra = [task["instructions"]] if task["instructions"] else []
     for files in task["plugins"].get("kinds", {}).values():

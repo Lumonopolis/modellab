@@ -395,12 +395,14 @@ def two_sided_sign_test_p(pos_count, neg_count):
 
 
 def _split_position_prefix(label):
-    """Split 'model a' / 'response_1' / 'option-left' into (prefix_with_sep, suffix), or (None, label)."""
+    """Split 'model a' / 'response_1' / 'Model Response_A' at the rightmost separator into (prefix_with_sep, suffix)."""
+    best_pos, best_sep = -1, None
     for sep in (" ", "_", "-"):
-        if sep in label:
-            head, tail = label.rsplit(sep, 1)
-            if head and tail:
-                return head + sep, tail
+        pos = label.rfind(sep)
+        if pos > best_pos and pos < len(label) - 1:
+            best_pos, best_sep = pos, sep
+    if best_sep is not None and best_pos > 0:
+        return label[:best_pos + 1], label[best_pos + 1:]
     return None, label
 
 

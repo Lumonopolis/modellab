@@ -859,6 +859,40 @@ def test_gold_audit_pass7_convergence_regressions(tmp_path):
     r_prov = gold_audit.audit(prov_dir)
     assert r_prov["passed"] is True and any("provenance_file" in u for u in r_prov["unchecked"])
 
+    # 8. Post-c62b59b regressions:
+    #    (a) gold.freeze preserves undeclared provenance metadata without turning it into split_media_leakage;
+    #    (b) auditing a frozen set with a Python plugin check never creates __pycache__ in the frozen folder;
+    #    (c) missing nested chat media tool_result={"file": "missing-img.png"} fails closed with missing_media!
+    ver_p = gold.freeze(prov_dir)
+    assert gold_audit.audit(prov_dir / "versions" / ver_p)["passed"] is True
+    assert gold_audit.audit(prov_dir)["passed"] is True
+
+    plug_dir = tmp_path / "plug-fz"
+    plug_dir.mkdir()
+    (plug_dir / "p.js").write_text("")
+    (plug_dir / "chk.py").write_text("def check(question, value):\n    return None\n")
+    (plug_dir / "task.toml").write_text(
+        '[[pane]]\nfield = "text"\nshow = "text"\n'
+        '[plugins.kinds.custom]\npage = "p.js"\ncheck = "chk.py"\n'
+        '[[question]]\nid = "q"\nkind = "custom"\n'
+    )
+    (plug_dir / "items.jsonl").write_text('{"id": "a0", "text": "hello"}\n')
+    (plug_dir / "labels.jsonl").write_text('{"item": "a0", "labeller": "u", "revision": 1, "answers": {"q": "ok"}}\n')
+    ver_pl = gold.freeze(plug_dir)
+    assert gold_audit.audit(plug_dir / "versions" / ver_pl)["passed"] is True
+    assert not (plug_dir / "versions" / ver_pl / "__pycache__").exists()
+    assert gold_audit.audit(plug_dir / "versions" / ver_pl)["passed"] is True
+
+    miss_tr = tmp_path / "miss-tr"
+    miss_tr.mkdir()
+    (miss_tr / "task.toml").write_text('[[pane]]\nfield = "chat"\nshow = "chat"\n')
+    (miss_tr / "items.jsonl").write_text(
+        '{"id": "t0", "split": "train", "chat": [{"role": "tool", "text": "a", "tool_result": {"file": "missing-img.png"}}]}\n'
+    )
+    r_mtr = gold_audit.audit(miss_tr)
+    assert r_mtr["passed"] is False and any(f["kind"] == "missing_media" for f in r_mtr["failures"])
+
+
     tc_dir = tmp_path / "tc-media"
     tc_dir.mkdir()
     (tc_dir / "README.md").write_text("# readme\n")

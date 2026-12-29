@@ -11,6 +11,7 @@ import json
 import math
 import os
 import re
+import sys
 import unicodedata
 from pathlib import Path
 
@@ -160,6 +161,10 @@ def _inspect_media(path, cache, expected_sha=None):
 _TOOL_ARG_KEYS = frozenset({"tool_calls", "function_call", "tool_use", "arguments"})
 _SET_META_FILES = frozenset({"task.toml", "items.jsonl", "labels.jsonl", "manifest.json"})
 _MEDIA_DICT_KEYS = frozenset({"file", "media", "alt", "caption", "label", "title", "type", "mime", "mime_type", "role", "width", "height"})
+_MEDIA_EXTS = frozenset({
+    ".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".tif", ".tiff", ".svg",
+    ".mp3", ".wav", ".flac", ".ogg", ".m4a", ".mp4", ".mov", ".webm", ".mkv", ".pdf",
+})
 
 
 def _walk_media(val, field, iid, folder, media_root, root, frozen, strict, pane_show, cache,
@@ -229,15 +234,26 @@ def _walk_media(val, field, iid, folder, media_root, root, frozen, strict, pane_
                 # Undeclared provenance dicts (e.g. source={"file": "raw/c.csv", "line": 12}) with non-media keys are metadata, not attached media.
                 is_provenance_meta = (pane_show is None and not (set(val) <= _MEDIA_DICT_KEYS))
                 try:
-                    if is_provenance_meta or not path.is_file() or (path.resolve().parent == root and path.name in _SET_META_FILES):
-                        if is_provenance_meta and path.is_file():
-                            unchecked.append(f"provenance_file({iid}.{field}): skipped metadata file reference {raw!r} in undeclared field")
-                        return {k: _walk_media(v, field, iid, folder, media_root, root, frozen, False, pane_show, cache,
-                                               mkeys, mshas, seen_media, fails, warns, unchecked, top_level=False, depth=depth + 1,
-                                               in_tool_arg=in_tool_arg or (k in _TOOL_ARG_KEYS))
-                                for k, v in val.items()}
+                    exists = path.is_file()
+                    is_meta_file = exists and path.resolve().parent == root and path.name in _SET_META_FILES
                 except (OSError, ValueError, RuntimeError):
                     return val
+                if is_provenance_meta or is_meta_file:
+                    if is_provenance_meta and exists:
+                        unchecked.append(f"provenance_file({iid}.{field}): skipped metadata file reference {raw!r} in undeclared field")
+                    return {k: _walk_media(v, field, iid, folder, media_root, root, frozen, False, pane_show, cache,
+                                           mkeys, mshas, seen_media, fails, warns, unchecked, top_level=False, depth=depth + 1,
+                                           in_tool_arg=in_tool_arg or (k in _TOOL_ARG_KEYS))
+                            for k, v in val.items()}
+                if not exists:
+                    # Pure nested media dicts naming a recognized media extension (e.g. tool_result={"file": "missing-img.png"}) fail closed.
+                    if set(val) <= _MEDIA_DICT_KEYS and p.suffix.lower() in _MEDIA_EXTS:
+                        fails.append(_issue("missing_media", f"item {iid} ({field}): missing file {raw}", id=iid, field=field))
+                        return val
+                    return {k: _walk_media(v, field, iid, folder, media_root, root, frozen, False, pane_show, cache,
+                                           mkeys, mshas, seen_media, fails, warns, unchecked, top_level=False, depth=depth + 1,
+                                           in_tool_arg=in_tool_arg or (k in _TOOL_ARG_KEYS))
+                            for k, v in val.items()}
                 if frozen:
                     unchecked.append(f"frozen_nested_file({iid}.{field}): {raw!r} is outside manifest.json media inventory")
             if frozen and eff_strict:
@@ -530,10 +546,14 @@ def _audit_labels(files, task, records, label_field=None):
                 continue
             seen_revs[rev_key] = sig
             if task is not None and rec.get("skip") is not True:
+                prev_bytecode = sys.dont_write_bytecode
+                sys.dont_write_bytecode = True
                 try:
                     ans_problems = gold.check_answers(task, rec.get("answers", {}), by_id[rec["item"]])
                 except (TypeError, ValueError, OverflowError, AttributeError) as error:
                     ans_problems = [f"invalid answer value ({error})"]
+                finally:
+                    sys.dont_write_bytecode = prev_bytecode
                 fails.extend(_issue("invalid_label", f"labels: {rec['item']} by {rec['labeller']} r{rec['revision']}: {p}", id=rec["item"], line=no)
                              for p in ans_problems)
             valid.append(rec)

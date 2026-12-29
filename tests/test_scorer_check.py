@@ -362,7 +362,7 @@ def test_load_eval_scores_auto_score_answer_explanation_ties_and_zeroed():
         ],
     }
     cat, src, events = scorer_check.load_eval_scores(log, hinted_kind="categorical")
-    assert src == "judge.eval:judge (answer)"
+    assert src == "judge.eval:judge (answer+score)"
     assert cat == {"i0": ("pass", "grader saw clean edges"), "i1": ("fail", "blurry")}
     assert {(e["id"], e["status"]) for e in events} == {("i2", "scorer_tie"), ("i3", "zeroed")}
 
@@ -1845,7 +1845,9 @@ def test_scorer_check_pass7_convergence_regressions(tmp_path):
                   "scores": {"match": {"value": 1.0 if i % 2 else 0.0, "raw": "C" if i % 2 else "I",
                                        "values": None, "answer": "yes", "explanation": None}}} for i in range(40)],
     }
-    ec_sc, ec_src, _ = scorer_check.load_eval_scores(enc_const_log, use="auto", hinted_kind="categorical", human_labels=h_bin)
+    with pytest.raises(SystemExit, match="Ambiguous .eval log"):
+        scorer_check.load_eval_scores(enc_const_log, use="auto", hinted_kind="categorical", human_labels=h_bin)
+    ec_sc, ec_src, _ = scorer_check.load_eval_scores(enc_const_log, use="answer", hinted_kind="categorical", human_labels=h_bin)
     assert "(answer)" in ec_src
     _, ec_sum = scorer_check.evaluate([{"id": k, "human": h_bin[k], "scorer": ec_sc[k][0]} for k in h_bin], kind="categorical", seed=1)
     assert ec_sum["passed"] is False
@@ -2012,9 +2014,8 @@ def test_scorer_check_pass7_convergence_regressions(tmp_path):
                   "scores": {"m": {"value": 1.0 if i < 100 else 0.0, "raw": "C" if i < 100 else "I",
                                    "values": None, "answer": "yes", "explanation": None}}} for i in range(200)],
     }
-    dis_sc, _, _ = scorer_check.load_eval_scores(dis_log, use="auto", hinted_kind="categorical", human_labels=dis_h)
-    _, dis_sum = scorer_check.evaluate([{"id": k, "human": dis_h[k], "scorer": dis_sc[k][0]} for k in dis_h], kind="categorical", seed=1)
-    assert dis_sum["passed"] is False
+    with pytest.raises(SystemExit, match="Ambiguous"):
+        scorer_check.load_eval_scores(dis_log, use="auto", hinted_kind="categorical", human_labels=dis_h)
 
     part_ord = {
         "path": "po.eval", "scorers": ["m"],
@@ -2055,6 +2056,78 @@ def test_scorer_check_pass7_convergence_regressions(tmp_path):
     mix_bf = [{"id": f"i{i}", "human": i % 2, "scorer": "1" if i % 2 else False, "reason": None} for i in range(40)]
     _, mb_sum = scorer_check.evaluate(mix_bf, kind="categorical", seed=1)
     assert mb_sum["passed"] is True
+
+    # 14. Post-c62b59b regressions:
+    #     (a) Multi-target ["yes","Y"]/["no","N"] constant judge aborts under --use auto (never false-green)
+    #     (b) Missing-answer partial credit {0.25, 1.0} against binary human targets aborts under --use auto
+    #     (c) Mixed-separator position labels ("Model Response_A"/"Model Response_B") swap cleanly
+    #     (d) Numeric probability answers ("0.1"/"0.9") under --use answer infer ordinal & pass --max-ece
+    #     (e) used_col provenance matches actual extracted column (answer, not score)
+    #     (f) BoolQ yes-biased model with human correct/incorrect PASSES; C/I maps to yes/no & pass/fail;
+    #         string ratings ("4") against 1..5 human labels coerce to ordinal; 60% subjective agreement constant judge aborts!
+    mt_log = {
+        "path": "mt.eval", "scorers": ["m"],
+        "rows": [{"id": f"i{i}", "epoch": 1, "error": None, "targets": ["yes", "Y"] if i % 2 else ["no", "N"],
+                  "scores": {"m": {"value": 1.0 if i % 2 else 0.0, "raw": "C" if i % 2 else "I",
+                                   "values": None, "answer": "yes", "explanation": None}}} for i in range(40)],
+    }
+    with pytest.raises(SystemExit, match="Ambiguous"):
+        scorer_check.load_eval_scores(mt_log, use="auto", hinted_kind="categorical", human_labels=bin_pc_h)
+
+    na_pc = {
+        "path": "napc.eval", "scorers": ["pc"],
+        "rows": [{"id": f"i{i}", "epoch": 1, "error": None, "targets": [str(i % 2)],
+                  "scores": {"pc": {"value": 1.0 if i % 2 else 0.25, "raw": 1.0 if i % 2 else 0.25,
+                                    "values": None, "answer": None, "explanation": None}}} for i in range(40)],
+    }
+    with pytest.raises(SystemExit, match="--use score"):
+        scorer_check.load_eval_scores(na_pc, use="auto", hinted_kind=None, human_labels=bin_pc_h)
+
+    ms_m = [{"id": f"i{i}", "human": "Model Response_A" if i % 2 == 0 else "Model Response_B",
+             "scorer": "Model Response_A" if i % 2 == 0 else "Model Response_B"} for i in range(40)]
+    ms_sw = {f"i{i}": ("Model Response_B" if i % 2 == 0 else "Model Response_A", None) for i in range(40)}
+    _, ms_sum = scorer_check.evaluate(ms_m, swap_scores=ms_sw, swap_mode="auto", seed=1)
+    assert ms_sum["passed"] is True and ms_sum["swap"]["mode"] == "position" and ms_sum["swap"]["flip_rate"] == 0.0
+
+    prob_ans_log = {
+        "path": "pa.eval", "scorers": ["s"],
+        "rows": [{"id": f"i{i}", "epoch": 1, "error": None, "scores": {"s": {"value": None, "raw": None,
+                 "values": None, "answer": "0.9" if i % 2 else "0.1", "explanation": None}}} for i in range(40)],
+    }
+    pa_sc, pa_src, _ = scorer_check.load_eval_scores(prob_ans_log, use="answer", hinted_kind=None, human_labels=bin_pc_h)
+    assert "(answer)" in pa_src
+    _, pa_sum = scorer_check.evaluate([{"id": k, "human": bin_pc_h[k], "scorer": pa_sc[k][0]} for k in bin_pc_h], kind="auto", max_ece=0.15, seed=1)
+    assert pa_sum["passed"] is True and pa_sum["kind"] == "ordinal"
+
+    prov_log = {
+        "path": "pv.eval", "scorers": ["judge"],
+        "rows": [{"id": f"i{i}", "epoch": 1, "error": None, "targets": [f"Ref {i}"],
+                  "scores": {"judge": {"value": 3.0, "raw": 3, "values": None, "answer": str((i % 5) + 1), "explanation": None}}} for i in range(40)],
+    }
+    _, pv_src, _ = scorer_check.load_eval_scores(prov_log, use="auto", hinted_kind="categorical", human_labels={f"i{i}": (i % 5) + 1 for i in range(40)})
+    assert "(answer)" in pv_src
+
+    bq_bias_h = {f"i{i}": "correct" if (i < 100 and i % 5 != 0) or (i >= 100 and i % 5 == 0) else "incorrect" for i in range(200)}
+    bq_bias_log = {
+        "path": "bqb.eval", "scorers": ["mg"],
+        "rows": [{"id": f"i{i}", "epoch": 1, "error": None, "targets": ["yes" if i < 100 else "no"],
+                  "scores": {"mg": {"value": 1.0 if bq_bias_h[f"i{i}"] == "correct" else 0.0,
+                                    "raw": "C" if bq_bias_h[f"i{i}"] == "correct" else "I",
+                                    "values": None, "answer": "yes" if i < 160 else "no", "explanation": None}}} for i in range(200)],
+    }
+    bqb_sc, _, _ = scorer_check.load_eval_scores(bq_bias_log, use="auto", hinted_kind="categorical", human_labels=bq_bias_h)
+    _, bqb_sum = scorer_check.evaluate([{"id": k, "human": bq_bias_h[k], "scorer": bqb_sc[k][0]} for k in bq_bias_h], kind="categorical", seed=1)
+    assert bqb_sum["passed"] is True
+
+    pf_h = {f"i{i}": "pass" if i % 2 == 0 else "fail" for i in range(40)}
+    pf_sc, _, _ = scorer_check.load_eval_scores(tf_log, use="score", hinted_kind="categorical", human_labels=pf_h)
+    _, pf_sum = scorer_check.evaluate([{"id": k, "human": pf_h[k], "scorer": pf_sc[k][0]} for k in pf_h], kind="categorical", seed=1)
+    assert pf_sum["passed"] is True
+
+    str_ord = [{"id": f"i{i}", "human": (i % 5) + 1, "scorer": str((i % 5) + 2), "reason": None} for i in range(40)]
+    _, so_sum = scorer_check.evaluate(str_ord, kind="auto", seed=1)
+    assert so_sum["passed"] is True and so_sum["kind"] == "ordinal"
+
 
 
 
