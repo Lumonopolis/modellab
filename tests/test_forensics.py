@@ -2525,6 +2525,13 @@ def test_forensics_html_workbench_offline_budget_xss_and_cli(tmp_path, capsys):
     assert len(q0_6) == 3 and [it.get("sc") for it in q0_6] == ["A", "B", "C"]
     c_pair = next(p for p in ms6_p["mcnemar"] if p["a"] == 4 and p["b"] == 5)
     assert c_pair["bi"] == [2] and [m["m"] for m in ms6_p["items"][2]["ms"]] == [4, 5]
+    # (g) Multi-scorer n_shown_items counts unique indexed keys (never hides truncation notice when cards > total_items)
+    ms_cap = [
+        {"model": "a", "samples": [{"id": f"k{i}", "target": "A", "scores": {"s": {"value": 1, "answer": "A"}}} for i in range(300)]},
+        {"model": "b", "samples": [{"id": f"k{i}", "target": "A", "scores": {"t": {"value": 1, "answer": "A"}}} for i in range(300)]},
+    ]
+    ms_cap_p = json.loads(re.search(r'<script type="application/json" id="forensics-data">([\s\S]*?)</script>', forensics_html.render_html(ms_cap, max_items=250)).group(1))
+    assert ms_cap_p["n_total_items"] == 300 and ms_cap_p["n_shown_items"] == 250
 
 
 

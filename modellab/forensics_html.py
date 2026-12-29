@@ -659,7 +659,7 @@ def _build_payload(result, runs, *, items_by_id=None, gold_dir=None, html_meta=N
         "passed": bool(result["passed"]),
         "n_findings": len(result["findings"]),
         "n_total_items": len(all_keys),
-        "n_shown_items": len(items_out),
+        "n_shown_items": len(selected_keys),
         "has_compare": "compare" in result,
         "exec": {
             "trunc_n": tot_tr, "tot_n": tot_n, "max_wsh": max_wsh, "trunc_flags": len(trunc_flags),
@@ -835,8 +835,20 @@ const matchTab=(it,idx)=>{
   }
   return true;
 };
+const cardMs=(it,pr)=>{
+  if(S.tab!=="discord"||!pr)return it.ms;
+  const out=[...it.ms];
+  [pr.a,pr.b].forEach(mid=>{
+    if(!out.some(m=>m.m===mid)){
+      const sib=D.items.find(o=>o!==it&&o.id===it.id&&o.fam===it.fam&&o.sp===it.sp&&o.ms.some(m=>m.m===mid));
+      if(sib)out.push(sib.ms.find(m=>m.m===mid));
+    }
+  });
+  return out.length===it.ms.length?out:out.sort((x,y)=>x.m-y.m);
+};
 const filtered=()=>{
   const ql=S.q.trim().toLowerCase();
+  const pr=S.tab==="discord"&&S.pair?pairMap.get(S.pair):null;
   const out=[];
   for(let i=0;i<D.items.length;i++){
     const it=D.items[i];
@@ -844,7 +856,7 @@ const filtered=()=>{
     if(S.fam&&it.fam!==S.fam)continue;
     if(S.sp&&it.sp!==S.sp)continue;
     if(ql){
-      const hay=(it.id+" "+it.fam+" "+it.sp+" "+it.tgt+" "+it.inp+" "+it.ms.map(m=>m.a).join(" ")).toLowerCase();
+      const hay=(it.id+" "+it.fam+" "+it.sp+" "+it.tgt+" "+it.inp+" "+cardMs(it,pr).map(m=>m.a).join(" ")).toLowerCase();
       if(!hay.includes(ql))continue;
     }
     out.push([it,i]);
@@ -953,7 +965,7 @@ const render=()=>{
           html+=`</div>`;
         }
         html+=`<div class="it-r">`;
-        it.ms.forEach(m=>{
+        cardMs(it,pr).forEach(m=>{
           const hi=S.tab==="discord"&&pr&&(m.m===pr.a||m.m===pr.b);
           const rBin=D.runs[m.m].bin;
           const scCls=m.s==null?"neu":(rBin?(m.s===1?"ok":"bad"):(m.s<=0?"bad":(m.s<1?"warn":"acc")));
