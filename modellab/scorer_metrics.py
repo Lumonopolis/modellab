@@ -23,7 +23,7 @@ def _check_equal_lengths(xs, ys, name):
 
 
 def _finite_real(value):
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
+    if isinstance(value, bool) or not isinstance(value, (int, float, Fraction)):
         return False
     try:
         return math.isfinite(float(value))
@@ -134,8 +134,8 @@ def _center_scale(humans, scorers):
         if span == 0:
             return None, None
         return [v / span for v in h_int], [v / span for v in s_int]
-    if (any(type(v) is int and abs(v) >= (1 << 53) for v in humans)
-            or any(type(v) is int and abs(v) >= (1 << 53) for v in scorers)):
+    if (any((isinstance(v, Fraction) or (type(v) is int and abs(v) >= (1 << 53))) for v in humans)
+            or any((isinstance(v, Fraction) or (type(v) is int and abs(v) >= (1 << 53))) for v in scorers)):
         hf = [Fraction(v) for v in humans]
         sf = [Fraction(v) for v in scorers]
         lo = min(min(hf), min(sf))
@@ -301,24 +301,25 @@ def calibration_metrics(targets, probs, *, n_bins=10):
     if len(set(targets)) < 2:
         baseline_brier = 0.0
         brier_skill = None
+    elif baseline_brier >= 1e-200:
+        raw_skill = 1.0 - brier / baseline_brier
+        brier_skill = raw_skill if math.isfinite(raw_skill) else None
     else:
-        scale = max(abs(v - mean_dy) for v in dy)
-        if scale <= 0.0:
+        # Exact rational Brier skill prevents subnormal underflow and arbitrary cutoff loss on tiny-variance targets.
+        yf = [Fraction(y) for y in targets]
+        pf = [Fraction(p) for p in probs]
+        mean_yf = sum(yf, Fraction(0)) / n
+        base_f = sum(((y - mean_yf) ** 2 for y in yf), Fraction(0))
+        if base_f <= 0:
             baseline_brier = 0.0
             brier_skill = None
         else:
-            # Scale deviations by max deviation so subnormal or tiny-variance targets preserve exact Brier skill without overflow.
-            scaled_base = math.fsum(((v - mean_dy) / scale) ** 2 for v in dy) / n
-            max_err = max(abs(p - y) for y, p in zip(targets, probs))
+            brier_f = sum(((p - y) ** 2 for y, p in zip(yf, pf)), Fraction(0))
             try:
-                if max_err > 0.0 and (max_err / scale) > 1e150:
-                    raw_skill = float("nan")
-                else:
-                    scaled_brier = math.fsum(((p - y) / scale) ** 2 for y, p in zip(targets, probs)) / n
-                    raw_skill = (1.0 - scaled_brier / scaled_base) if scaled_base > 0.0 else float("nan")
+                raw_skill = float(Fraction(1) - brier_f / base_f)
+                brier_skill = raw_skill if math.isfinite(raw_skill) else None
             except OverflowError:
-                raw_skill = float("nan")
-            brier_skill = raw_skill if math.isfinite(raw_skill) else None
+                brier_skill = None
     overconfidence = math.fsum(p - y for y, p in zip(targets, probs)) / n
 
     bin_probs = [[] for _ in range(n_bins)]

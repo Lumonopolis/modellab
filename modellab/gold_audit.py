@@ -6,10 +6,12 @@ valid vendor files never false-positive, and report unchecked dimensions explici
 """
 
 import collections
+from decimal import Decimal
 import hashlib
 import json
 import math
 import os
+import re
 import unicodedata
 from pathlib import Path
 
@@ -66,9 +68,15 @@ def _validate_json_values(root_obj):
                 stack.append((v, nxt))
 
 
-def _loads_strict(text):
+_LONG_NUM_RE = re.compile(r"\d{15,}")
+
+
+def _loads_strict(text, *, exact_floats=False):
     try:
-        obj = json.loads(text, parse_constant=_reject_constant, object_pairs_hook=_no_duplicate_keys)
+        kwargs = {"parse_constant": _reject_constant, "object_pairs_hook": _no_duplicate_keys}
+        if exact_floats:
+            kwargs["parse_float"] = Decimal
+        obj = json.loads(text, **kwargs)
     except RecursionError:
         raise ValueError("JSON nesting exceeds maximum recursion depth") from None
     _validate_json_values(obj)
@@ -88,6 +96,14 @@ def _norm_split(val):
 def _norm_for_hash(obj):
     if isinstance(obj, bool):
         return obj
+    if isinstance(obj, Decimal):
+        if not obj.is_finite():
+            raise ValueError(f"non-finite JSON decimal {obj!r}")
+        if obj == 0:
+            return 0
+        if obj == obj.to_integral_value():
+            return int(obj)
+        return {"__decimal__": format(obj.normalize(), "f")}
     if isinstance(obj, float):
         if obj == 0.0:
             return 0
@@ -150,11 +166,21 @@ def _inspect_media(path, cache, expected_sha=None):
 
 
 def _walk_media(val, field, iid, folder, media_root, root, frozen, strict, pane_show, cache,
-                mkeys, mshas, seen_media, fails, warns, unchecked, *, top_level=True):
+                mkeys, mshas, seen_media, fails, warns, unchecked, *, top_level=True, depth=0):
     if isinstance(val, dict) and ("media" in val or "file" in val):
-        # Top-level non-fields panes, all chat dicts with file/media, and top-level bare {"file"|"media": str} refs are checked strictly.
+        # Chat messages may carry "media": null (no attachment); nested tool args at depth >= 2 stay non-strict.
+        if pane_show == "chat" and ("media" in val and val["media"] is None and "file" not in val):
+            return {k: _walk_media(v, field, iid, folder, media_root, root, frozen, False, pane_show, cache,
+                                   mkeys, mshas, seen_media, fails, warns, unchecked, top_level=False, depth=depth + 1)
+                    for k, v in val.items()}
+        if pane_show == "chat" and ("file" in val and val["file"] is None and "media" not in val):
+            return {k: _walk_media(v, field, iid, folder, media_root, root, frozen, False, pane_show, cache,
+                                   mkeys, mshas, seen_media, fails, warns, unchecked, top_level=False, depth=depth + 1)
+                    for k, v in val.items()}
+        # Top-level declared pane dicts (matching gold.media_path), direct chat message dicts, and top-level bare {"file"|"media": str} refs are checked strictly.
         bare_ref = set(val) <= {"file", "media"} and isinstance(val.get("file", val.get("media")), str)
-        eff_strict = strict or (pane_show == "chat") or (top_level and (pane_show not in (None, "fields") or bare_ref))
+        top_pane_media = top_level and depth == 0 and pane_show is not None and isinstance(val.get("file", val.get("media")), str)
+        eff_strict = strict or (pane_show == "chat" and depth <= 1) or top_pane_media or (top_level and (pane_show not in (None, "fields", "chat") or (pane_show != "chat" and bare_ref)))
         if "media" in val and "file" in val and eff_strict:
             fails.append(_issue("corrupt_media", f"item {iid} ({field}): media dict cannot contain both 'file' and 'media'", id=iid, field=field))
             return val
@@ -178,7 +204,7 @@ def _walk_media(val, field, iid, folder, media_root, root, frozen, strict, pane_
                 if eff_strict:
                     fails.append(_issue("corrupt_media", f"item {iid} ({field}): invalid media file path {raw!r}", id=iid, field=field))
                 return {k: _walk_media(v, field, iid, folder, media_root, root, frozen, False, pane_show, cache,
-                                       mkeys, mshas, seen_media, fails, warns, unchecked, top_level=False)
+                                       mkeys, mshas, seen_media, fails, warns, unchecked, top_level=False, depth=depth + 1)
                         for k, v in val.items()}
             p = Path(raw)
             path = p if p.is_absolute() else folder / p
@@ -186,7 +212,7 @@ def _walk_media(val, field, iid, folder, media_root, root, frozen, strict, pane_
                 try:
                     if not path.is_file():
                         return {k: _walk_media(v, field, iid, folder, media_root, root, frozen, False, pane_show, cache,
-                                               mkeys, mshas, seen_media, fails, warns, unchecked, top_level=False)
+                                               mkeys, mshas, seen_media, fails, warns, unchecked, top_level=False, depth=depth + 1)
                                 for k, v in val.items()}
                 except (OSError, ValueError, RuntimeError):
                     return val
@@ -207,7 +233,7 @@ def _walk_media(val, field, iid, folder, media_root, root, frozen, strict, pane_
         if digest:
             mshas.append((field, digest))
             extras = {k: _walk_media(v, field, iid, folder, media_root, root, frozen, False, pane_show, cache,
-                                     mkeys, mshas, seen_media, fails, warns, unchecked, top_level=False)
+                                     mkeys, mshas, seen_media, fails, warns, unchecked, top_level=False, depth=depth + 1)
                       for k, v in val.items() if k not in ("media", "file")}
             if "__media_sha256__" in extras:
                 return {"__media_sha256__": digest, "__extras__": extras}
@@ -217,13 +243,13 @@ def _walk_media(val, field, iid, folder, media_root, root, frozen, strict, pane_
         if strict and not val:
             fails.append(_issue("corrupt_media", f"item {iid} ({field}): empty media list", id=iid, field=field))
         return [_walk_media(v, field, iid, folder, media_root, root, frozen, strict, pane_show, cache,
-                            mkeys, mshas, seen_media, fails, warns, unchecked, top_level=top_level) for v in val]
+                            mkeys, mshas, seen_media, fails, warns, unchecked, top_level=top_level, depth=depth + 1) for v in val]
     if isinstance(val, dict):
         if strict:
             fails.append(_issue("corrupt_media", f"item {iid} ({field}): media dict missing 'file' or 'media' key", id=iid, field=field))
             return val
         return {k: _walk_media(v, field, iid, folder, media_root, root, frozen, strict, pane_show, cache,
-                               mkeys, mshas, seen_media, fails, warns, unchecked, top_level=False) for k, v in val.items()}
+                               mkeys, mshas, seen_media, fails, warns, unchecked, top_level=False, depth=depth + 1) for k, v in val.items()}
     if strict:
         fails.append(_issue("corrupt_media", f"item {iid} ({field}): expected media reference dict {{'file'|'media': ...}}, got {type(val).__name__}", id=iid, field=field))
     return val
@@ -245,6 +271,7 @@ def _scan_items(path):
             continue
         try:
             item = _loads_strict(line)
+            exact_item = _loads_strict(line, exact_floats=True) if _LONG_NUM_RE.search(line) else None
         except ValueError as error:
             fails.append(_issue("malformed_item", f"{path.name}:{no}: {error}", line=no))
             continue
@@ -254,7 +281,7 @@ def _scan_items(path):
             fails.append(_issue("duplicate_id", f"{path.name}:{no}: duplicate item id {item['id']!r} (first on line {seen[item['id']]})", id=item["id"], line=no))
         else:
             seen[item["id"]] = no
-            items.append((no, item))
+            items.append((no, item, exact_item))
     return items, fails
 
 
@@ -353,9 +380,9 @@ def _load_set(spec, cache, *, split_field=None, key_fields=None, allow_auto_spli
     fails.extend(item_fails)
     if split_field is not None:
         active_split = split_field
-    elif allow_auto_split and any("split" in it for _, it in scanned):
+    elif allow_auto_split and any("split" in it for _, it, _ in scanned):
         active_split = "split"
-        if scanned and not any(_valid_split(it.get("split")) for _, it in scanned):
+        if scanned and not any(_valid_split(it.get("split")) for _, it, _ in scanned):
             fails.append(_issue("invalid_split_field", "column 'split' exists but contains no valid non-empty string or integer values", field="split"))
     else:
         active_split = None
@@ -372,7 +399,7 @@ def _load_set(spec, cache, *, split_field=None, key_fields=None, allow_auto_spli
     hash_fields = list(dict.fromkeys(key_fields)) if key_fields else pane_fields
     ignore = {"id"} | ({active_split} if active_split else set())
     root, mkeys, seen_media, records = base_folder.resolve(), set(), set(), []
-    for no, item in scanned:
+    for no, item, exact_item in scanned:
         iid = item["id"]
         for field in pane_fields:
             if field not in item:
@@ -380,7 +407,8 @@ def _load_set(spec, cache, *, split_field=None, key_fields=None, allow_auto_spli
             elif item[field] is None and (pane_shows.get(field) in ("text", "markdown", "diff") or field in diff_against):
                 fails.append(_issue("missing_field", f"item {iid}: pane field {field!r} is null", id=iid, field=field))
         norm, mshas = {}, []
-        for field, val in item.items():
+        src_for_norm = exact_item if exact_item is not None else item
+        for field, val in src_for_norm.items():
             pshow = pane_shows.get(field)
             strict = (field in media_panes) or (task is None and isinstance(val, dict) and ("media" in val or "file" in val))
             norm[field] = _walk_media(val, field, iid, base_folder, media_root, root, frozen, strict, pshow, cache,
@@ -644,19 +672,21 @@ def audit(spec, *, against=(), split_field=None, label_field=None, key_fields=()
             fails.append(_issue("missing_key_fields", f"--against {oname}: some items missing --key-fields {', '.join(omiss)}", set=oname, fields=omiss))
         if shared := sorted(primary_ids & {r["id"] for r in other["records"]}):
             fails.append(_issue("split_id_leakage", f"{len(shared)} item id(s) shared with {oname}: {', '.join(shared[:6])}", against=oname, ids=shared))
-        same_schema = set(primary["hash_fields"]) == set(other["hash_fields"])
-        single_renamed = (not norm_keys and not same_schema and len(primary["hash_fields"]) == 1 and len(other["hash_fields"]) == 1)
-        common_fields = [k for k in primary["hash_fields"] if k in set(other["hash_fields"])] if (not norm_keys and not same_schema) else []
-        if not norm_keys and not same_schema and primary["hash_fields"] and other["hash_fields"]:
+        p_hfields = [k for k in primary["hash_fields"] if k not in ({"id"} | ({active_split} if active_split else set()))]
+        o_hfields = [k for k in other["hash_fields"] if k not in ({"id"} | ({active_split} if active_split else set()))]
+        same_schema = set(p_hfields) == set(o_hfields)
+        single_renamed = (not norm_keys and not same_schema and len(p_hfields) == 1 and len(o_hfields) == 1)
+        common_fields = [k for k in p_hfields if k in set(o_hfields)] if (not norm_keys and not same_schema) else []
+        if not norm_keys and not same_schema and p_hfields and o_hfields:
             mode_note = "comparing sole pane value" if single_renamed else (f"comparing shared fields {common_fields}" if common_fields else "skipping text content hash (pass --key-fields to align)")
-            warns.append(_issue("against_schema_mismatch", f"--against {oname} pane fields {other['hash_fields']} differ from {primary['hash_fields']}; {mode_note}", against=oname))
+            warns.append(_issue("against_schema_mismatch", f"--against {oname} pane fields {o_hfields} differ from {p_hfields}; {mode_note}", against=oname))
             if not single_renamed:
-                unchecked.append(f"against({oname}): schema mismatch ({primary['hash_fields']} vs {other['hash_fields']}); {mode_note}")
+                unchecked.append(f"against({oname}): schema mismatch ({p_hfields} vs {o_hfields}); {mode_note}")
         single_map = collections.defaultdict(list)
         if single_renamed:
             for r in records:
-                if primary["hash_fields"][0] in r["norm"]:
-                    single_map[_hash_json([r["norm"][primary["hash_fields"][0]]])].append(r["id"])
+                if p_hfields[0] in r["norm"]:
+                    single_map[_hash_json([r["norm"][p_hfields[0]]])].append(r["id"])
         common_map = collections.defaultdict(list)
         if common_fields:
             for r in records:
@@ -667,8 +697,8 @@ def audit(spec, *, against=(), split_field=None, label_field=None, key_fields=()
             h, pids, label = None, [], "content hash"
             if (norm_keys or same_schema) and rec["content_hash"] and rec["content_hash"] in by_content:
                 h, pids = rec["content_hash"], [r["id"] for r in by_content[rec["content_hash"]]]
-            elif single_renamed and other["hash_fields"][0] in rec["norm"]:
-                vh = _hash_json([rec["norm"][other["hash_fields"][0]]])
+            elif single_renamed and o_hfields[0] in rec["norm"]:
+                vh = _hash_json([rec["norm"][o_hfields[0]]])
                 if vh in single_map:
                     h, pids, label = vh, single_map[vh], "pane content"
             elif common_fields:

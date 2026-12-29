@@ -380,8 +380,10 @@ def test_load_eval_scores_auto_score_answer_explanation_ties_and_zeroed():
     }
     ord_scores, _, _ = scorer_check.load_eval_scores(ord_log, hinted_kind="ordinal")
     assert ord_scores == {"i0": (4.5, "good")}
-    explicit, _, _ = scorer_check.load_eval_scores(ord_log, use="score", hinted_kind="categorical")
+    explicit, _, _ = scorer_check.load_eval_scores(ord_log, use="score")
     assert explicit == {"i0": (4.5, "good")}
+    explicit_tie, _, explicit_ev = scorer_check.load_eval_scores(ord_log, use="score", hinted_kind="categorical")
+    assert explicit_tie == {} and any(e["status"] == "scorer_tie" for e in explicit_ev)
 
 
 # --- End-to-end CLI with real Pillow PNG sheets ---
@@ -1547,6 +1549,78 @@ def test_scorer_check_pass5_convergence_regressions():
     m899 = _matched([("a", "a")] * 450 + [("b", "b")] * 449)
     _, cov_sum = scorer_check.evaluate(m899, attempted_count=999, seed=1)
     assert cov_sum["passed"] is False and "89.99%" in cov_sum["reason"] and "90.0%" not in cov_sum["reason"]
+
+
+def test_scorer_check_pass6_convergence_regressions(tmp_path):
+    sm = scorer_check.scorer_metrics
+
+    # 1. Distinct raw strings ("1" vs "01.0") and bool True vs "True" caught as human-label collisions
+    with pytest.raises(SystemExit, match="collide"):
+        scorer_check.evaluate(_matched([("1", "1"), ("01.0", "1"), ("x", "x")] * 5), kind="categorical", seed=1)
+    with pytest.raises(SystemExit, match="collide"):
+        scorer_check.evaluate(_matched([(True, True), ("True", True), ("x", "x")] * 5), kind="categorical", seed=1)
+
+    # 2. Exact Fraction mean preserves 2**53 + 0.5 rank separation; exact subnormal & large-finite Brier skill; strict max_ece=0
+    m1 = scorer_check._exact_mean([2**53, 2**53])
+    m2 = scorer_check._exact_mean([2**53, 2**53 + 1])
+    assert m2 > m1 and sm.spearman([m1, m2], [0, 1]) == pytest.approx(1.0)
+    assert sm.calibration_metrics([0, 5e-324], [0, 0])["brier_skill"] == pytest.approx(-1.0)
+    assert sm.calibration_metrics([0, 1e-151], [1, 1])["brier_skill"] == pytest.approx(-4e302, rel=1e-6)
+    z_ece = [{"id": str(i), "human": i % 2, "scorer": i % 2, "prob": 1.0 - 2**-41} for i in range(10)]
+    assert scorer_check.evaluate(z_ece, max_ece=0.0, seed=1)[1]["passed"] is False
+
+    # 3. Categorical --use score majority-votes epochs; C/P/I letter grades stay categorical in auto mode
+    cat_ep_log = {
+        "path": "cat.eval", "scorers": ["s"],
+        "rows": [
+            {"id": f"i{i}", "epoch": ep, "error": None,
+             "scores": {"s": {"value": (i % 2) if ep < 3 else (1 - i % 2), "values": None}}}
+            for i in range(20) for ep in (1, 2, 3)
+        ],
+    }
+    cat_sc, _, _ = scorer_check.load_eval_scores(cat_ep_log, use="score", hinted_kind="categorical")
+    _, cat_sum = scorer_check.evaluate(
+        [{"id": f"i{i}", "human": i % 2, "scorer": cat_sc[f"i{i}"][0]} for i in range(20)],
+        kind="categorical", seed=1,
+    )
+    assert cat_sum["passed"] is True and cat_sum["metrics"]["agreement"] == pytest.approx(1.0)
+
+    cpi_log = {
+        "path": "cpi.eval", "scorers": ["s"],
+        "rows": [
+            {"id": f"i{i}", "epoch": 1, "error": None,
+             "scores": {"s": {"value": (1.0, 0.5, 0.0)[i % 3], "raw": ("C", "P", "I")[i % 3], "values": None, "answer": None}}}
+            for i in range(30)
+        ],
+    }
+    cpi_sc, _, _ = scorer_check.load_eval_scores(cpi_log, use="auto")
+    _, cpi_sum = scorer_check.evaluate(
+        [{"id": f"i{i}", "human": ("C", "P", "I")[i % 3], "scorer": cpi_sc[f"i{i}"][0]} for i in range(30)],
+        seed=1,
+    )
+    assert cpi_sum["passed"] is True and cpi_sum["metrics"]["agreement"] == pytest.approx(1.0)
+
+    # 4. Report.md swap flip rate precision & non-contradictory disagreement message; unreadable JSONL -> SystemExit (not PermissionError)
+    _, sw_sum = scorer_check.evaluate(
+        [{"id": str(i), "human": i % 2, "scorer": i % 2} for i in range(10)],
+        swap_scores={str(i): (i % 2 if i else 1, None) for i in range(10)},
+        swap_mode="canonical", max_flip_rate=0.09999, seed=1,
+    )
+    rep_dir = tmp_path / "sw-rep"
+    rep_dir.mkdir()
+    scorer_check.write(rep_dir, {"set": "s", "human_source": "h", "scorer_source": "sc", "swap_source": "sw"}, sw_sum, [], [])
+    rep_txt = (rep_dir / "report.md").read_text()
+    assert "0.09999" in rep_txt and "shows order-swap flips" in rep_txt
+
+    unr = tmp_path / "unreadable.jsonl"
+    unr.write_text('{"id": "0", "score": 1}\n')
+    unr.chmod(0)
+    try:
+        with pytest.raises(SystemExit):
+            scorer_check.load_jsonl_scores(unr)
+    finally:
+        unr.chmod(0o644)
+
 
 
 

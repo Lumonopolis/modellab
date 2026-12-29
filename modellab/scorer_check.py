@@ -56,7 +56,7 @@ REASON_FIELDS = ("reason", "explanation", "eval_reply")
 
 
 def _finite_number(value):
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
+    if isinstance(value, bool) or not isinstance(value, (int, float, Fraction)):
         return False
     try:
         return math.isfinite(float(value))
@@ -125,11 +125,17 @@ def _exact_mean(values):
     mean_f = sum((Fraction(v) for v in values), Fraction(0)) / len(values)
     if mean_f.denominator == 1:
         return mean_f.numerator
-    return float(mean_f)
+    # Keep exact Fraction when float64 cannot represent the exact value without rounding (e.g. 2**53 + 0.5).
+    fval = float(mean_f)
+    if Fraction(fval) == mean_f or abs(mean_f) < (1 << 52):
+        return fval
+    return mean_f
 
 
 def _integer_like(value):
     return (isinstance(value, int) and not isinstance(value, bool)) or (
+        isinstance(value, Fraction) and value.denominator == 1
+    ) or (
         isinstance(value, float) and math.isfinite(value) and value.is_integer()
     )
 
@@ -176,7 +182,20 @@ def _normal_category(value):
 def _check_human_label_collisions(raw_values):
     raw_by_norm = collections.defaultdict(set)
     for val in raw_values:
-        raw_by_norm[_normal_category(val)].add(_raw_category_key(val))
+        if isinstance(val, (dict, list)) or val is None:
+            raise SystemExit(f"Categorical label {val!r} must be a scalar (string, number, or boolean)")
+        if isinstance(val, float) and not math.isfinite(val):
+            raise SystemExit(f"Categorical label {val!r} is not finite")
+        # Distinguish distinct raw forms (including "1" vs "01.0" and True vs "True"); unify only int(1) with float(1.0).
+        if isinstance(val, bool):
+            raw_sig = f"bool:{val}"
+        elif isinstance(val, int):
+            raw_sig = str(val)
+        elif isinstance(val, float) and val.is_integer():
+            raw_sig = str(int(val))
+        else:
+            raw_sig = unicodedata.normalize("NFC", str(val)).strip()
+        raw_by_norm[_normal_category(val)].add(raw_sig)
     if collisions := {k: sorted(v) for k, v in raw_by_norm.items() if len(v) > 1}:
         detail = ", ".join(f"{v} -> {k!r}" for k, v in sorted(collisions.items()))
         raise SystemExit(
@@ -430,6 +449,8 @@ def _read_jsonl_scores(path, *, field=None, reason_field=None, prob_field=None, 
         raw_text = path.read_text(encoding="utf-8")
     except UnicodeDecodeError:
         raise SystemExit(f"{path}: file is not valid UTF-8 text") from None
+    except OSError as error:
+        raise SystemExit(f"{path}: {error}") from None
     rows = []
     for line_no, line in enumerate(raw_text.split("\n"), 1):
         if not line.strip():
@@ -624,9 +645,18 @@ def load_eval_scores(log, *, scorer=None, use="auto", hinted_kind=None):
     if not grouped:
         raise SystemExit(f"No item of {log.get('path', 'log')} has a usable score for {chosen!r}")
 
-    # Decide log-wide graded mode once under auto/unhinted so partial-credit logs stay consistent across items
+    # Decide log-wide graded mode once under auto/unhinted; keep letter grades (C/P/I/N) categorical rather than numeric.
     all_nums = [r[1] for runs in grouped.values() for r in runs if _valid_numeric_raw(r[2])]
-    log_is_graded = bool(all_nums) and all(v is not None for v in all_nums) and any(v not in (0.0, 1.0) for v in all_nums)
+    has_letter_grades = any(
+        isinstance(r[2], str) and r[2].strip().lower() in _VALID_INSPECT_STR_GRADES
+        for runs in grouped.values() for r in runs
+    )
+    log_is_graded = (
+        bool(all_nums)
+        and not has_letter_grades
+        and all(v is not None for v in all_nums)
+        and any(v not in (0.0, 1.0) for v in all_nums)
+    )
 
     found = {}
     for item_id, runs in grouped.items():
@@ -644,7 +674,15 @@ def load_eval_scores(log, *, scorer=None, use="auto", hinted_kind=None):
                 nums.append(r[1])
             if not nums:
                 continue
-            found[item_id] = (_exact_mean(nums), explanation)
+            if hinted_kind == "categorical" and len(nums) > 1:
+                normed = collections.Counter(_normal_category(v) for v in nums)
+                top_val, top_count = normed.most_common(1)[0]
+                if top_count <= len(nums) / 2:
+                    events.append({"id": item_id, "status": "scorer_tie"})
+                    continue
+                found[item_id] = (top_val, explanation)
+            else:
+                found[item_id] = (_exact_mean(nums), explanation)
             continue
 
         def _pick_categorical(run, *, strict_answer=False):
@@ -1063,7 +1101,7 @@ def _evaluate_categorical(matched, seed, *, min_class_recall=None, max_ece=None,
                 f"{flag} requires valid probabilities on at least {int(MIN_COVERAGE * 100)}% of matched items "
                 f"(got {calibration['n']}/{n})"
             )
-        elif max_ece is not None and calibration["ece"] > max_ece + 1e-12:
+        elif max_ece is not None and calibration["ece"] > max_ece + (0.0 if max_ece == 0.0 else 1e-12):
             ece_s, lim_s = _fmt_ece_pair(calibration["ece"], max_ece)
             reasons.append(f"calibration ECE {ece_s} exceeds --max-ece {lim_s}")
 
@@ -1135,9 +1173,9 @@ def _evaluate_ordinal(matched, seed, *, max_ece=None):
             raise SystemExit(f"item {entry['id']}: scorer value {entry['scorer']!r} is not a finite number for ordinal check")
 
     n = len(matched)
-    # Preserve exact Python ints (avoid float64 rounding above 2**53) for ranks, tau, and MAE.
-    humans = [m["human"] if isinstance(m["human"], int) else float(m["human"]) for m in matched]
-    scorers = [m["scorer"] if isinstance(m["scorer"], int) else float(m["scorer"]) for m in matched]
+    # Preserve exact Python ints and Fractions (avoid float64 rounding above 2**53) for ranks, tau, and MAE.
+    humans = [m["human"] if isinstance(m["human"], (int, Fraction)) else float(m["human"]) for m in matched]
+    scorers = [m["scorer"] if isinstance(m["scorer"], (int, Fraction)) else float(m["scorer"]) for m in matched]
     rho = spearman(humans, scorers)
     tau = kendall_tau_b(humans, scorers)
     w_kappa = weighted_kappa(humans, scorers)
@@ -1392,7 +1430,7 @@ def _evaluate_slices(matched, items_by_id, slice_fields, resolved_kind, seed, *,
                         sub_reasons.append("calibration requested without valid probabilities")
                     elif cal["n"] / len(sub) < MIN_COVERAGE:
                         sub_reasons.append(f"low probability coverage ({cal['n']}/{len(sub)})")
-                    elif max_ece is not None and cal["ece"] > max_ece + 1e-12:
+                    elif max_ece is not None and cal["ece"] > max_ece + (0.0 if max_ece == 0.0 else 1e-12):
                         ece_s, lim_s = _fmt_ece_pair(cal["ece"], max_ece)
                         sub_reasons.append(f"calibration ECE {ece_s} exceeds --max-ece {lim_s}")
                 if sub_reasons:
@@ -1656,8 +1694,8 @@ def outputs(path, items):
     for item in items:
         row = {
             "id": item["id"],
-            "human_label": item["human"],
-            "scorer_value": item["scorer"],
+            "human_label": float(item["human"]) if isinstance(item["human"], Fraction) else item["human"],
+            "scorer_value": float(item["scorer"]) if isinstance(item["scorer"], Fraction) else item["scorer"],
             "scorer_disagreement": item.get("sheet_disagreement", item["disagreement"]),
         }
         if item.get("reason") is not None:
@@ -1746,6 +1784,8 @@ def write(folder, meta, summary, events, sheets):
         if summary["kind"] == "ordinal":
             lines.append("- No rank-order disagreements found between human labels and scorer outputs "
                          "(ordinal disagreement tracks rank order; check MAE for scale shift).")
+        elif summary.get("swap", {}).get("flips", 0) > 0:
+            lines.append("- No forward human-vs-scorer disagreements found (`disagreements/` sheet shows order-swap flips).")
         else:
             lines.append("- No disagreements found between human labels and scorer outputs.")
 
@@ -1806,13 +1846,18 @@ def write(folder, meta, summary, events, sheets):
         f_lo, f_hi = swap["flip_rate_interval"]
         c_lo, c_hi = swap["consistent_agreement_interval"]
         s_lo, s_hi = swap["accuracy_shift_interval"]
+        flip_s, lim_s = (
+            _fmt_threshold_pair(swap["flip_rate"], swap["max_flip_rate"], min_digits=3)
+            if swap["flip_rate"] > swap["max_flip_rate"]
+            else (fmt(swap["flip_rate"]), fmt(swap["max_flip_rate"]))
+        )
         lines += [
             "",
             "### Order-swap and position bias",
             "",
             f"- Verdict: {'PASS' if swap['passed'] else 'FAIL'} ({swap['n_paired']} paired items, "
             f"{swap['missing_swap']} missing from swap, mode: {swap['mode']})",
-            f"- Flip rate: {fmt(swap['flip_rate'])} ({swap['flips']}/{swap['n_paired']}, 95% CI {fmt(f_lo)} to {fmt(f_hi)}; limit {fmt(swap['max_flip_rate'])})",
+            f"- Flip rate: {flip_s} ({swap['flips']}/{swap['n_paired']}, 95% CI {fmt(f_lo)} to {fmt(f_hi)}; limit {lim_s})",
             f"- Order-consistent agreement: {fmt(swap['consistent_agreement'])} (95% CI {fmt(c_lo)} to {fmt(c_hi)})",
             f"- Forward vs swapped agreement: {fmt(swap['forward_agreement'])} vs {fmt(swap['swapped_agreement'])} "
             f"(shift {swap['accuracy_shift']:+.3f}, 95% CI {s_lo:+.3f} to {s_hi:+.3f})",

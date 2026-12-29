@@ -117,9 +117,9 @@ def test_false_positive_and_silent_leakage_edge_cases(tmp_path):
     )
     _make_set(fp, [
         {"id": "i0", "split": "train", "image": {"file": "src/a.png"},
-         "meta": {"file": "README.md", "origin": {"media": "twitter"}, "num": {"file": 123}}},
+         "meta": {"doc": {"file": "README.md"}, "origin": {"media": "twitter"}, "num": {"file": 123}}},
         {"id": "i1", "split": "val", "image": {"file": "src/b.png"},
-         "meta": {"file": "NOTES.md", "origin": {"media": "blog"}, "empty_split_check": {"file": None}}},
+         "meta": {"doc": {"file": "NOTES.md"}, "origin": {"media": "blog"}, "empty_split_check": {"file": None}}},
     ], task=task)
     ok = gold_audit.audit(fp)
     assert ok["passed"] is True and ok["failures"] == []
@@ -685,6 +685,47 @@ def test_gold_audit_pass5_convergence_regressions(tmp_path, monkeypatch):
     shutil.copytree(vdir, exported)
     shutil.copytree(fz / "media", exported / "media")
     assert gold_audit.audit(exported)["passed"] is True
+
+
+def test_gold_audit_pass6_convergence_regressions(tmp_path):
+    # 1. --against excludes active split pane from shared fields (no missed leak, no false leak on split value alone)
+    p1 = tmp_path / "p1"
+    q1 = tmp_path / "q1"
+    _make_set(p1, [{"id": "a", "split": "train", "x": "same"}],
+              task='[[pane]]\nfield = "split"\nshow = "text"\n[[pane]]\nfield = "x"\nshow = "text"\n')
+    _make_set(q1, [{"id": "b", "split": "test", "x": "same", "y": "y"}],
+              task='[[pane]]\nfield = "split"\nshow = "text"\n[[pane]]\nfield = "x"\nshow = "text"\n[[pane]]\nfield = "y"\nshow = "text"\n')
+    assert gold_audit.audit(p1, against=[q1])["passed"] is False
+
+    q2 = tmp_path / "q2"
+    _make_set(q2, [{"id": "b", "split": "train", "y": "y"}],
+              task='[[pane]]\nfield = "split"\nshow = "text"\n[[pane]]\nfield = "y"\nshow = "text"\n')
+    assert gold_audit.audit(p1, against=[q2])["passed"] is True
+
+    # 2. Exact JSON decimal hashing distinguishes 9007199254740992 vs 9007199254740993.0
+    dec_set = tmp_path / "dec-num"
+    dec_set.mkdir()
+    (dec_set / "task.toml").write_text('[[pane]]\nfield = "x"\nshow = "fields"\n')
+    (dec_set / "items.jsonl").write_text(
+        '{"id": "a", "split": "train", "x": 9007199254740992}\n'
+        '{"id": "b", "split": "test", "x": 9007199254740993.0}\n'
+    )
+    assert gold_audit.audit(dec_set, key_fields=["x"])["passed"] is True
+
+    # 3. Top-level fields pane {"file": "missing.png", "caption": "x"} fails closed; chat tool args & media=null pass frozen audit!
+    fc = tmp_path / "fields-cap"
+    _make_set(fc, [{"id": "a", "t": {"file": "missing.png", "caption": "x"}}],
+              task='[[pane]]\nfield = "t"\nshow = "fields"\n')
+    assert gold_audit.audit(fc)["passed"] is False
+
+    chat_ok = tmp_path / "chat-ok"
+    _make_set(chat_ok, [
+        {"id": "a", "t": [{"role": "tool", "text": "hi", "args": {"file": "src/main.py"}}]},
+        {"id": "b", "t": [{"role": "user", "text": "hi", "media": None}]},
+    ], task='[[pane]]\nfield = "t"\nshow = "chat"\n')
+    ver = gold.freeze(chat_ok)
+    assert gold_audit.audit(f"{chat_ok}@{ver}")["passed"] is True
+
 
 
 
