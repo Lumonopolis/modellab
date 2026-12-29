@@ -61,7 +61,7 @@ def served(tmp_path):
         if task:
             (folder / "task.toml").write_text(task)
         server = label.LabelServer(folder, labeller, prefix=prefix, allow_hosts=allow_hosts)
-        threading.Thread(target=server.serve_forever, daemon=True).start()
+        threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
         servers.append(server)
         return server
     yield folder, start

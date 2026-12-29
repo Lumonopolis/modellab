@@ -12,19 +12,18 @@ import venv
 
 import pytest
 
-from conftest import CLI
+from conftest import CLI, inproc_cli
 from modellab import cli as commands, config, env, macos, runs, source, supervisor
 
 M = 2**20
 
 GROW = ("import time\n"
-        "blocks = []\n"
-        "for _ in range(32):\n"
-        "    blocks.append(bytearray(32 * 2**20)); time.sleep(0.06)\n")
+        "blocks = [bytearray(64 * 2**20) for _ in range(5)]\n"
+        "time.sleep(60)\n")
 
 WAIT_GATE = ("import os, sys, time\n"
              "while not os.path.exists(sys.argv[1]):\n"
-             "    time.sleep(0.02)\n")
+             "    time.sleep(0.005)\n")
 
 
 def gone(pid):
@@ -35,7 +34,7 @@ def wait_for(predicate, timeout=10):
     deadline = time.monotonic() + timeout
     while not predicate():
         assert time.monotonic() < deadline, "timed out"
-        time.sleep(0.02)
+        time.sleep(0.005)
 
 
 def cli(*args):
@@ -50,7 +49,7 @@ def test_run_prints_only_the_run_id_on_standard_output(lab):
 
 
 def test_a_job_runs_and_its_outcome_is_recorded(lab):
-    path = lab.run(sys.executable, "-c", "print('hello')")
+    path = lab.run(sys.executable, "-S", "-c", "print('hello')")
     state, status = lab.wait(path)
     assert (state, status["exit_code"]) == ("exited", 0)
     assert (path / "log").read_text() == "hello\n"
@@ -58,7 +57,7 @@ def test_a_job_runs_and_its_outcome_is_recorded(lab):
 
 
 def test_a_job_that_grows_past_its_budget_is_killed(lab):
-    path = lab.run(sys.executable, "-c", GROW)
+    path = lab.run(sys.executable, "-S", "-c", GROW)
     state, status = lab.wait(path)
     assert state == "killed" and "passed budget" in status["guard_action"]
     assert 256 * M < status["peak"] < 2 * 256 * M
@@ -67,10 +66,10 @@ def test_a_job_that_grows_past_its_budget_is_killed(lab):
 
 def test_a_child_that_leaves_the_process_group_is_still_guarded(lab):
     parent = ("import subprocess, sys, time\n"
-              f"child = subprocess.Popen([sys.executable, '-c', {GROW!r}], start_new_session=True)\n"
+              f"child = subprocess.Popen([sys.executable, '-S', '-c', {GROW!r}], start_new_session=True)\n"
               "print(child.pid, flush=True)\n"
               "time.sleep(60)\n")
-    path = lab.run(sys.executable, "-c", parent)
+    path = lab.run(sys.executable, "-S", "-c", parent)
     state, status = lab.wait(path)
     child = int((path / "log").read_text().split()[0])
     assert state == "killed" and "passed budget" in status["guard_action"]
@@ -79,10 +78,10 @@ def test_a_child_that_leaves_the_process_group_is_still_guarded(lab):
 
 def test_a_detached_child_that_outlives_its_parent_is_found_by_its_tag(lab):
     parent = ("import subprocess, sys\n"
-              "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'],"
+              "child = subprocess.Popen([sys.executable, '-S', '-c', 'import time; time.sleep(60)'],"
               " start_new_session=True)\n"
               "print(child.pid, flush=True)\n")
-    path = lab.run(sys.executable, "-c", parent)
+    path = lab.run(sys.executable, "-S", "-c", parent)
     state, status = lab.wait(path)
     child = int((path / "log").read_text().split()[0])
     assert (state, status["exit_code"]) == ("exited", 0)
@@ -91,9 +90,9 @@ def test_a_detached_child_that_outlives_its_parent_is_found_by_its_tag(lab):
 
 def test_children_left_running_when_the_main_process_ends_are_killed(lab):
     parent = ("import subprocess, sys\n"
-              "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+              "child = subprocess.Popen([sys.executable, '-S', '-c', 'import time; time.sleep(60)'])\n"
               "print(child.pid, flush=True)\n")
-    path = lab.run(sys.executable, "-c", parent)
+    path = lab.run(sys.executable, "-S", "-c", parent)
     state, _ = lab.wait(path)
     assert state == "exited"
     assert gone(int((path / "log").read_text().split()[0]))
@@ -103,8 +102,8 @@ def test_jobs_whose_budgets_do_not_fit_together_run_one_after_the_other(lab, tmp
     lab.configure(reserve="95%")
     budget = int(config.load()["local"].allowance(macos.total_memory()) * 0.6)
     gate = tmp_path / "go"
-    first = lab.run(sys.executable, "-c", WAIT_GATE, str(gate), budget=str(budget))
-    second = lab.run(sys.executable, "-c", "pass", budget=str(budget))
+    first = lab.run(sys.executable, "-S", "-c", WAIT_GATE, str(gate), budget=str(budget))
+    second = lab.run(sys.executable, "-S", "-c", "pass", budget=str(budget))
     lab.wait(first, states=("running",))
     wait_for(lambda: "hold" in (runs.read_json(second / "status.json").get("reason") or ""))
     gate.write_text("1")
@@ -117,10 +116,10 @@ def test_a_queued_job_can_be_stopped_before_it_starts(lab, tmp_path):
     lab.configure(reserve="95%")
     budget = int(config.load()["local"].allowance(macos.total_memory()) * 0.6)
     gate = tmp_path / "go"
-    first = lab.run(sys.executable, "-c", WAIT_GATE, str(gate), budget=str(budget))
-    second = lab.run(sys.executable, "-c", "print('never')", budget=str(budget))
+    first = lab.run(sys.executable, "-S", "-c", WAIT_GATE, str(gate), budget=str(budget))
+    second = lab.run(sys.executable, "-S", "-c", "print('never')", budget=str(budget))
     lab.wait(first, states=("running",))
-    assert cli("stop", second.name).returncode == 0
+    assert inproc_cli("stop", second.name).returncode == 0
     state, status = lab.wait(second)
     assert state == "stopped" and "job_pid" not in status
     gate.write_text("1")
@@ -128,7 +127,7 @@ def test_a_queued_job_can_be_stopped_before_it_starts(lab, tmp_path):
 
 
 def test_stop_ends_a_job_with_sigterm(lab):
-    path = lab.run(sys.executable, "-c", "import time; time.sleep(60)")
+    path = lab.run(sys.executable, "-S", "-c", "import time; time.sleep(60)")
     lab.wait(path, states=("running",))
     assert cli("stop", path.name).returncode == 0
     state, status = lab.wait(path)
@@ -136,12 +135,12 @@ def test_stop_ends_a_job_with_sigterm(lab):
 
 
 def test_stop_kills_a_job_that_ignores_sigterm(lab):
-    lab.configure(stop_grace=0.3)
+    lab.configure(stop_grace=0.06)
     ignore = ("import signal, time\n"
               "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
               "print('ready', flush=True)\n"
               "time.sleep(60)\n")
-    path = lab.run(sys.executable, "-c", ignore)
+    path = lab.run(sys.executable, "-S", "-c", ignore)
     wait_for(lambda: (path / "log").exists() and "ready" in (path / "log").read_text())
     (path / "stop").touch()
     state, status = lab.wait(path)
@@ -150,7 +149,7 @@ def test_stop_kills_a_job_that_ignores_sigterm(lab):
 
 
 def test_a_guard_stop_request_kills_the_job(lab):
-    path = lab.run(sys.executable, "-c", "import time; time.sleep(60)")
+    path = lab.run(sys.executable, "-S", "-c", "import time; time.sleep(60)")
     lab.wait(path, states=("running",))
     runs.write_json(path / "guard-stop", {"reason": "chosen to relieve memory"})
     state, status = lab.wait(path)
@@ -160,13 +159,13 @@ def test_a_guard_stop_request_kills_the_job(lab):
 def test_stray_entries_in_runs_are_ignored(lab):
     (lab.root / "runs").mkdir(parents=True)
     (lab.root / "runs" / ".DS_Store").write_text("")
-    path = lab.run(sys.executable, "-c", "print('fine')")
+    path = lab.run(sys.executable, "-S", "-c", "print('fine')")
     assert lab.wait(path)[0] == "exited"
-    assert cli("ps").returncode == 0
+    assert inproc_cli("ps").returncode == 0
 
 
 def test_sigterm_to_the_supervisor_kills_its_job(lab):
-    path = lab.run(sys.executable, "-c", "import time; time.sleep(60)")
+    path = lab.run(sys.executable, "-S", "-c", "import time; time.sleep(60)")
     lab.wait(path, states=("running",))
     wait_for(lambda: "job_pid" in runs.read_json(path / "status.json"))
     status = runs.read_json(path / "status.json")
@@ -177,14 +176,14 @@ def test_sigterm_to_the_supervisor_kills_its_job(lab):
 
 
 def test_a_job_without_the_hook_is_reported_unguarded_when_its_supervisor_dies(lab):
-    path = lab.run(sys.executable, "-c", "import time; time.sleep(60)")
+    path = lab.run(sys.executable, "-S", "-c", "import time; time.sleep(60)")
     lab.wait(path, states=("running",))
     wait_for(lambda: "job_pid" in runs.read_json(path / "status.json"))
     status = runs.read_json(path / "status.json")
     os.kill(status["supervisor_pid"], signal.SIGKILL)
     try:
         wait_for(lambda: runs.state(path)[0] == "unguarded")
-        refused = cli("stop", path.name)
+        refused = inproc_cli("stop", path.name)
         assert refused.returncode != 0 and "no supervisor" in refused.stderr
     finally:
         os.killpg(status["job_pid"], signal.SIGKILL)
@@ -255,8 +254,9 @@ def test_critical_pressure_stops_only_the_chosen_job(lab, monkeypatch):
                                           "updated": time.time() + 3600})  # reports throughout the test
     large_lock = open(large / "lock", "a")
     fcntl.flock(large_lock, fcntl.LOCK_EX)
-    small = runs.new_run(lab.root, {"host": host, "name": "small", "command": ["sleep", "2"], "cwd": "/",
-                                    "env": None, "budget": 256 * M})
+    small = runs.new_run(lab.root, {"host": host, "name": "small",
+                                    "command": [sys.executable, "-S", "-c", WAIT_GATE, str(large / "guard-stop")],
+                                    "cwd": "/", "env": None, "budget": 256 * M})
     lock = os.open(small / "lock", os.O_WRONLY | os.O_CREAT)
     fcntl.flock(lock, fcntl.LOCK_EX)
     job = supervisor.Supervisor(small)
@@ -492,9 +492,10 @@ def test_disk_stops_count_toward_the_requeue_limit(lab):
 
 # Rewrites one 8 MiB block about ten times a second: a steady writer that does not fill the disk.
 REWRITE = ("import os, sys, time\n"
+           "buf = os.urandom(65536) * 128\n"
            "with open(sys.argv[1], 'wb') as f:\n"
            "    while True:\n"
-           "        f.seek(0); f.write(os.urandom(8 * 2**20)); f.flush(); os.fsync(f.fileno()); time.sleep(0.1)\n")
+           "        f.seek(0); f.write(buf); f.flush(); os.fsync(f.fileno()); time.sleep(0.01)\n")
 
 
 def test_a_job_writing_when_disk_runs_short_is_stopped(lab, monkeypatch, tmp_path):
@@ -521,16 +522,19 @@ def test_a_job_writing_when_disk_runs_short_is_stopped(lab, monkeypatch, tmp_pat
 
 # Saves one 32 MiB checkpoint, then goes on without writing: a training job between saves.
 SAVE = ("import os, sys, time\n"
-        "time.sleep(0.5)\n"
+        "buf = os.urandom(65536) * 512\n"
+        "if len(sys.argv) > 2:\n"
+        "    while not os.path.exists(sys.argv[2]):\n"
+        "        time.sleep(0.005)\n"
         "with open(sys.argv[1], 'wb') as f:\n"
-        "    f.write(os.urandom(32 * 2**20)); f.flush(); os.fsync(f.fileno())\n"
-        "time.sleep(0.8)\n")
+        "    f.write(buf); f.flush(); os.fsync(f.fileno())\n"
+        "time.sleep(0.15)\n")
 
 
 @pytest.mark.parametrize("window, state", [(60, "exited"), (2, "killed")])
 def test_one_save_while_disk_is_short_is_judged_over_the_write_window(lab, monkeypatch, tmp_path, window, state):
     # Over a minute, 32 MiB is about 0.5 MiB/s: below the bar. Over two seconds it is 16 MiB/s.
-    lab.configure(write_window=window, disk_floor="200G")
+    lab.configure(poll=0.05, write_window=window, disk_floor="200G")
     host = config.load()["local"].to_json()
     path = runs.new_run(lab.root, {"host": host, "name": "t", "command": [sys.executable, "-c", SAVE,
                                                                          str(tmp_path / "adapter.bin")],
@@ -550,9 +554,11 @@ def test_one_save_while_disk_is_short_is_judged_over_the_write_window(lab, monke
 
 def test_a_restarted_job_is_judged_on_what_it_writes_after_the_restart(lab, tmp_path):
     lab.configure(write_window=60)
+    gate = tmp_path / "write-go"
+    gate.write_text("1")
     host = config.load()["local"].to_json()
-    path = runs.new_run(lab.root, {"host": host, "name": "t", "command": [sys.executable, "-c", SAVE,
-                                                                         str(tmp_path / "adapter.bin")],
+    path = runs.new_run(lab.root, {"host": host, "name": "t", "command": [sys.executable, "-S", "-c", SAVE,
+                                                                         str(tmp_path / "adapter.bin"), str(gate)],
                                    "cwd": "/", "env": None, "budget": 512 * M})
     lock = os.open(path / "lock", os.O_WRONLY | os.O_CREAT)
     fcntl.flock(lock, fcntl.LOCK_EX)
@@ -562,7 +568,8 @@ def test_a_restarted_job_is_judged_on_what_it_writes_after_the_restart(lab, tmp_
     wait_for(lambda: job.measure() is not None and job.written >= 32 * M)
     assert runs.read_json(path / "live.json")["window_rate"] >= 32 * M / 60
     job.terminate("test")
-    job.start(lock)  # the same command again: it waits 0.5 s before it writes
+    gate.unlink()
+    job.start(lock)  # the same command again: it waits for the gate before writing
     job.measure()
     live = runs.read_json(path / "live.json")
     assert live["written"] >= 32 * M and live["window_rate"] == 0 and live["write_rate"] == 0
@@ -572,14 +579,14 @@ def test_a_restarted_job_is_judged_on_what_it_writes_after_the_restart(lab, tmp_
 
 def test_ps_says_when_disk_is_short(lab):
     lab.configure(disk_floor="1000T")
-    assert "Disk short:" in cli("ps").stdout
+    assert "Disk short:" in inproc_cli("ps").stdout
     lab.configure(disk_floor="1K")
-    assert "Disk short:" not in cli("ps").stdout
+    assert "Disk short:" not in inproc_cli("ps").stdout
 
 
 def test_an_idle_job_runs_on_when_disk_runs_short(lab, monkeypatch):
     host = config.load()["local"].to_json()
-    path = runs.new_run(lab.root, {"host": host, "name": "t", "command": ["sleep", "0.3"], "cwd": "/",
+    path = runs.new_run(lab.root, {"host": host, "name": "t", "command": ["sleep", "0.1"], "cwd": "/",
                                    "env": None, "budget": 256 * M})
     lock = os.open(path / "lock", os.O_WRONLY | os.O_CREAT)
     fcntl.flock(lock, fcntl.LOCK_EX)
@@ -597,10 +604,10 @@ def test_a_job_counts_what_its_processes_wrote_including_ended_ones(lab):
     script = ("import subprocess, sys, time\n"
               "writer = ('import os, sys, time\\n'\n"
               "          'with open(sys.argv[1], \"wb\") as f:\\n'\n"
-              "          '    f.write(os.urandom(24 * 2**20)); f.flush(); os.fsync(f.fileno())\\n'\n"
-              "          'time.sleep(0.4)\\n')\n"
-              "subprocess.run([sys.executable, '-c', writer, 'child.bin'], check=True)\n"
-              "time.sleep(0.4)\n")
+              "          '    f.write(os.urandom(65536) * 384); f.flush(); os.fsync(f.fileno())\\n'\n"
+              "          'time.sleep(0.06)\\n')\n"
+              "subprocess.run([sys.executable, '-S', '-c', writer, 'child.bin'], check=True)\n"
+              "time.sleep(0.06)\n")
     path = lab.run(sys.executable, "-c", script, extra=("--cwd", str(lab.root)))
     state, status = lab.wait(path)
     assert state == "exited", (path / "log").read_text()
@@ -642,8 +649,8 @@ def started(lab, path):
 
 
 def test_a_resumable_job_stopped_for_memory_is_requeued_and_starts_again(lab):
-    lab.configure(settle=0.2)  # the requeued job waits settle × 2^0 before it starts again
-    path = lab.run(sys.executable, "-c", TWICE, extra=("--resumable",))
+    lab.configure(settle=0.02)  # the requeued job waits settle × 2^0 before it starts again
+    path = lab.run(sys.executable, "-S", "-c", TWICE, extra=("--resumable",))
     started(lab, path)
     runs.write_json(path / "guard-stop", {"reason": "memory short: test", "kind": "memory short"})
     state, status = lab.wait(path)
@@ -652,12 +659,12 @@ def test_a_resumable_job_stopped_for_memory_is_requeued_and_starts_again(lab):
     assert [stop["kind"] for stop in status["stops"]] == ["memory short"]
     assert "guard_action" not in status and not (path / "guard-stop").exists()
     assert "memory short: test; requeued" in (path / "log").read_text()
-    assert "yielded 1x" in cli("ps").stdout
+    assert "yielded 1x" in inproc_cli("ps").stdout
 
 
 def test_a_resumable_job_that_keeps_running_short_is_killed_after_its_requeues(lab):
     lab.configure(requeues=0)
-    path = lab.run(sys.executable, "-c", TWICE, extra=("--resumable",))
+    path = lab.run(sys.executable, "-S", "-c", TWICE, extra=("--resumable",))
     started(lab, path)
     runs.write_json(path / "guard-stop", {"reason": "memory short: test", "kind": "memory short"})
     state, status = lab.wait(path)
@@ -672,10 +679,10 @@ def small_allowance(lab, **memory):
 
 
 def test_a_job_that_does_not_fit_makes_a_resumable_job_yield_and_runs_first(lab):
-    small_allowance(lab, settle=0.2, requeues=0)  # making room is not a memory-short stop: it never uses up requeues
-    training = lab.run(sys.executable, "-c", TWICE, budget="768M", name="training", extra=("--resumable",))
+    small_allowance(lab, settle=0.02, requeues=0)  # making room is not a memory-short stop: it never uses up requeues
+    training = lab.run(sys.executable, "-S", "-c", TWICE, budget="768M", name="training", extra=("--resumable",))
     started(lab, training)
-    small = lab.run(sys.executable, "-c", "import time; time.sleep(0.2)", budget="512M", name="small")
+    small = lab.run(sys.executable, "-S", "-c", "pass", budget="512M", name="small")
     assert lab.wait(small)[0] == "exited"
     state, status = lab.wait(training)
     assert (state, (training / "out" / "starts").read_text()) == ("exited", "xx")
@@ -686,14 +693,14 @@ def test_a_job_that_does_not_fit_makes_a_resumable_job_yield_and_runs_first(lab)
 
 
 def test_a_user_stop_ends_a_requeued_job(lab, tmp_path):
-    small_allowance(lab, settle=0.2)
-    training = lab.run(sys.executable, "-c", TWICE, budget="768M", name="training", extra=("--resumable",))
+    small_allowance(lab, settle=0.02)
+    training = lab.run(sys.executable, "-S", "-c", TWICE, budget="768M", name="training", extra=("--resumable",))
     started(lab, training)
     gate = tmp_path / "go"
-    small = lab.run(sys.executable, "-c", WAIT_GATE, str(gate), budget="512M", name="small")
+    small = lab.run(sys.executable, "-S", "-c", WAIT_GATE, str(gate), budget="512M", name="small")
     lab.wait(small, states=("running",))
     wait_for(lambda: runs.read_json(training / "status.json")["state"] == "queued")
-    assert cli("stop", training.name).returncode == 0
+    assert inproc_cli("stop", training.name).returncode == 0
     state, status = lab.wait(training)
     assert (state, status["reason"]) == ("stopped", "stopped while requeued")
     gate.write_text("1")
@@ -701,13 +708,13 @@ def test_a_user_stop_ends_a_requeued_job(lab, tmp_path):
 
 
 def test_a_resumable_job_over_its_budget_is_killed_for_good(lab):
-    path = lab.run(sys.executable, "-c", GROW, extra=("--resumable",))
+    path = lab.run(sys.executable, "-S", "-c", GROW, extra=("--resumable",))
     state, status = lab.wait(path)
     assert state == "killed" and "passed budget" in status["guard_action"] and "stops" not in status
 
 
 def test_a_restart_records_the_code_it_starts_from(lab, tmp_path):
-    lab.configure(settle=0.2)
+    lab.configure(settle=0.02)
     repo = tmp_path / "project"
     repo.mkdir()
     git = functools.partial(subprocess.run, cwd=repo, check=True, capture_output=True)
@@ -715,8 +722,8 @@ def test_a_restart_records_the_code_it_starts_from(lab, tmp_path):
     (repo / "job.py").write_text(TWICE)
     git(["git", "add", "."])
     git(["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-qm", "start"])
-    launched = subprocess.run([sys.executable, CLI, "run", "--budget", "256M", "--env", "none", "--resumable", "--",
-                               sys.executable, "job.py"], cwd=repo, capture_output=True, text=True, check=True)
+    launched = subprocess.run([sys.executable, "-S", CLI, "run", "--budget", "256M", "--env", "none", "--resumable", "--",
+                               sys.executable, "-S", "job.py"], cwd=repo, capture_output=True, text=True, check=True)
     path = lab.root / "runs" / launched.stdout.split()[0]
     started(lab, path)
     assert not (path / "code").exists()  # clean at the first start
@@ -753,10 +760,10 @@ def test_the_hook_records_where_mlx_libraries_came_from(lab, tmp_path):
     found = {entry["module"]: entry for entry in runs.libraries(path)}
     assert (found["mlx_vlm"]["version"], found["mlx_vlm"]["inside_env"]) == ("(9, 9)", True)
     assert (found["mlx_lm"]["version"], found["mlx_lm"]["inside_env"]) == ("9.9-private", False)
-    assert "mlx_lm loaded from outside the environment" in cli("ps").stdout
+    assert "mlx_lm loaded from outside the environment" in inproc_cli("ps").stdout
     with open(path / "libraries.jsonl", "a") as handle:
         handle.write('{"module": "mlx.co')  # a job killed mid-write
-    listing = cli("ps")
+    listing = inproc_cli("ps")
     assert listing.returncode == 0 and "libraries.jsonl has unreadable lines" in listing.stdout
 
 
@@ -773,8 +780,8 @@ def test_a_run_keeps_the_uncommitted_code_it_ran(lab, tmp_path):
     (repo / "new_trainer.py").write_text("print('new')\n")
     (repo / "data" / "secret.env").write_text("TOKEN=1\n")
     (repo / "big.bin").write_bytes(b"0" * (source.FILE_LIMIT + 1))
-    result = subprocess.run([sys.executable, CLI, "run", "--budget", "256M", "--env", "none", "--",
-                             sys.executable, "train.py"], cwd=repo, capture_output=True, text=True, check=True)
+    result = subprocess.run([sys.executable, "-S", CLI, "run", "--budget", "256M", "--env", "none", "--",
+                             sys.executable, "-S", "train.py"], cwd=repo, capture_output=True, text=True, check=True)
     path = lab.root / "runs" / result.stdout.split()[0]
     spec = runs.read_json(path / "run.json")
     assert spec["commit"].endswith("+dirty") and spec["resumable"] is False
@@ -795,30 +802,30 @@ def test_a_clean_checkout_keeps_no_code_copy(lab, tmp_path):
     (repo / "train.py").write_text("print('committed')\n")
     git(["git", "add", "."])
     git(["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-qm", "start"])
-    result = subprocess.run([sys.executable, CLI, "run", "--budget", "256M", "--env", "none", "--",
-                             sys.executable, "train.py"], cwd=repo, capture_output=True, text=True, check=True)
+    result = subprocess.run([sys.executable, "-S", CLI, "run", "--budget", "256M", "--env", "none", "--",
+                             sys.executable, "-S", "train.py"], cwd=repo, capture_output=True, text=True, check=True)
     path = lab.root / "runs" / result.stdout.split()[0]
     assert not (path / "code").exists() and not runs.read_json(path / "run.json")["commit"].endswith("+dirty")
     assert lab.wait(path)[0] == "exited"
 
 
 def test_wait_reports_each_run_as_it_ends_and_fails_if_any_did(lab):
-    good = lab.run(sys.executable, "-c", "import time; time.sleep(0.2)", name="good")
-    bad = lab.run(sys.executable, "-c", "import sys; sys.exit(3)", name="bad")
-    result = cli("wait", good.name, bad.name)
+    good = lab.run(sys.executable, "-S", "-c", "import time; time.sleep(0.02)", name="good")
+    bad = lab.run(sys.executable, "-S", "-c", "import sys; sys.exit(3)", name="bad")
+    result = inproc_cli("wait", good.name, bad.name)
     assert result.returncode == 1
     header, *rows = result.stdout.splitlines()
     ended = {row.split()[0]: row for row in rows}  # in the order they ended, which admission decides
     assert header.startswith("RUN") and len(rows) == 2
     assert "exit 3" in ended[bad.name] and "exit 0" in ended[good.name]
-    assert cli("wait", good.name).returncode == 0  # a run that has ended answers at once
+    assert inproc_cli("wait", good.name).returncode == 0  # a run that has ended answers at once
 
 
 def test_wait_counts_a_requeued_job_as_still_running(lab):
-    lab.configure(settle=0.2)
-    path = lab.run(sys.executable, "-c", TWICE, extra=("--resumable",))
+    lab.configure(settle=0.02)
+    path = lab.run(sys.executable, "-S", "-c", TWICE, extra=("--resumable",))
     started(lab, path)
-    waiting = subprocess.Popen([sys.executable, CLI, "wait", "--json", path.name], stdout=subprocess.PIPE, text=True)
+    waiting = subprocess.Popen([sys.executable, "-S", CLI, "wait", "--json", path.name], stdout=subprocess.PIPE, text=True)
     try:
         runs.write_json(path / "guard-stop", {"reason": "memory short: test", "kind": "memory short"})
         output, _ = waiting.communicate(timeout=30)
@@ -830,12 +837,12 @@ def test_wait_counts_a_requeued_job_as_still_running(lab):
 
 
 def test_wait_gives_up_at_its_timeout_and_leaves_the_run_alone(lab):
-    path = lab.run(sys.executable, "-c", "import time; time.sleep(60)")
+    path = lab.run(sys.executable, "-S", "-c", "import time; time.sleep(60)")
     lab.wait(path, states=("running",))
-    result = cli("wait", "--timeout", "0.5", path.name)
-    assert result.returncode == 124 and f"Still active after 0.5 s: {path.name}" in result.stderr
+    result = cli("wait", "--timeout", "0.08", path.name)
+    assert result.returncode == 124 and f"Still active after 0.08 s: {path.name}" in result.stderr
     assert runs.state(path)[0] == "running"
-    cli("stop", path.name)
+    inproc_cli("stop", path.name)
     assert lab.wait(path)[0] == "stopped"
 
 
@@ -846,7 +853,7 @@ def test_wait_tells_a_mistaken_run_from_a_failed_one(lab):
 
 
 def test_ps_keeps_an_older_live_run_and_gives_json_records(lab):
-    server = lab.run(sys.executable, "-c", "import time; time.sleep(60)", name="long")
+    server = lab.run(sys.executable, "-S", "-c", "import time; time.sleep(60)", name="long")
     lab.wait(server, states=("running",))
     wait_for(lambda: (server / "live.json").exists())
     later = [f"29990101-0000{n:02d}-0000" for n in range(20)]
@@ -855,7 +862,7 @@ def test_ps_keeps_an_older_live_run_and_gives_json_records(lab):
                         {"id": run_id, "created": 1, "name": "done", "budget": 256 * M})
         runs.write_json(lab.root / "runs" / run_id / "status.json",
                         {"state": "exited", "exit_code": 0, "peak": M, "started": 1, "ended": 2})
-    records = [json.loads(line) for line in cli("ps", "--json").stdout.splitlines()]
+    records = [json.loads(line) for line in inproc_cli("ps", "--json").stdout.splitlines()]
     assert [record["id"] for record in records] == [server.name, *later]
     assert records[0]["state"] == "running" and records[0]["footprint"] > 0 and records[0]["dir"] == str(server)
     assert (records[1]["state"], records[1]["exit_code"], records[1]["footprint"]) == ("exited", 0, None)

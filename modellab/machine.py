@@ -209,7 +209,7 @@ class MachineGuard:
                 os.kill(victim.pid, signal.SIGKILL)
             except ProcessLookupError:
                 return True
-            time.sleep(0.1)
+            time.sleep(0.02)
         return True
 
     def tell(self, message):
@@ -289,7 +289,7 @@ def _agent_pid():
     return int(found[1]) if found and "state = running" in shown else None
 
 
-def _keeps_running(wait=5, steady=2):
+def _keeps_running(wait=5, steady=2, poll=0.1):
     """True once the agent has run as one process for `steady` seconds. A job that ends at
     once is started again by launchd under a new PID, and reads as running in between."""
     deadline = time.monotonic() + wait + steady
@@ -300,7 +300,7 @@ def _keeps_running(wait=5, steady=2):
             pid, since = now, time.monotonic()
         elif pid and time.monotonic() - since >= steady:
             return True
-        time.sleep(0.1)
+        time.sleep(poll)
     return False
 
 
