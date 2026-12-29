@@ -13,12 +13,12 @@ PS_HEADER = f"{'RUN':<21} {'STATE':<8} {'BUDGET':>7} {'NOW':>7} {'PEAK':>7} {'TI
 
 _TOP_HELP = """\
 usage: modellab [-h]
-                {run,serve,ps,wait,logs,stop,prune,env,models,fetch,gold,look,colour,report,scorer,label,host,guard} ...
+                {run,serve,ps,wait,logs,stop,prune,env,models,fetch,gold,look,colour,report,forensics,scorer,label,host,guard} ...
 
 modellab: run guarded jobs and manage environments on configured Macs.
 
 positional arguments:
-  {run,serve,ps,wait,logs,stop,prune,env,models,fetch,gold,look,colour,report,scorer,label,host,guard}
+  {run,serve,ps,wait,logs,stop,prune,env,models,fetch,gold,look,colour,report,forensics,scorer,label,host,guard}
     run                 run a command as a guarded job
     serve               serve a pulled model on 127.0.0.1 as a guarded job
     ps                  list runs
@@ -33,6 +33,7 @@ positional arguments:
     look                render a gold set, with outputs, as sheets an agent can see whole
     colour              how different pictures of the same framing look (CIEDE2000)
     report              an evaluation's items first, then its numbers (an Inspect AI log)
+    forensics           audit eval logs for truncation traps, choice bias/collapse, and suspect gold labels
     scorer              check a model or agent scorer against human labels
     label               answer a gold set's questions in a page on this Mac
     host                prepare hosts

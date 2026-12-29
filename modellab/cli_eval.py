@@ -59,6 +59,16 @@ def register(commands, Parser):
     report.add_argument("--to", help="a new folder (default: ./report-<log>)")
     report.set_defaults(handler=cmd_report)
 
+    forensics_p = commands.add_parser(
+        "forensics", help="audit eval logs for truncation traps, choice bias/collapse, and suspect gold labels")
+    forensics_p.add_argument("logs", nargs="+", metavar="LOG", help="Inspect AI .eval, .json, or .jsonl eval log(s)")
+    forensics_p.add_argument("--scorer", help="which scorer to inspect (default: each log's first)")
+    forensics_p.add_argument("--set", dest="gold_set", help="optional gold set to enrich suspect item inputs")
+    forensics_p.add_argument("--top", type=int, default=20, help="max suspect ground-truth items to show (default 20)")
+    forensics_p.add_argument("--compare", action="store_true", help="run differential comparison (McNemar, universal failures, counterfactual flips, format penalties)")
+    forensics_p.add_argument("--json", action="store_true", help="print the forensics report as JSON")
+    forensics_p.set_defaults(handler=cmd_forensics)
+
     scorer_parser = commands.add_parser("scorer", help="check a model or agent scorer against human labels")
     scorer_commands = scorer_parser.add_subparsers(dest="scorer_command", required=True, parser_class=Parser)
     scorer_check = scorer_commands.add_parser(
@@ -488,3 +498,16 @@ def cmd_label(args):
         raise SystemExit(f"Cannot label {args.set}: {error}")
     except KeyboardInterrupt:
         print("stopped")
+
+
+def cmd_forensics(args):
+    import json
+    from . import forensics
+    if args.top < 1:
+        raise SystemExit("--top needs at least 1")
+    result = forensics.audit(args.logs, scorer=args.scorer, gold_set=args.gold_set, top=args.top, compare=args.compare)
+    if args.json:
+        print(json.dumps(result, ensure_ascii=True, allow_nan=False))
+    else:
+        print(forensics.format_report(result).encode("utf-8", errors="replace").decode("utf-8"))
+    return 0 if result["passed"] else 1

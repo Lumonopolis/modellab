@@ -163,6 +163,38 @@ Agreement checks fail closed (exit code `1`, `passed: false`, report still writt
   (`p < 0.05`), flip rate exceeds `--max-flip-rate` (default `0.20`), or the swapped-order run
   itself fails better-than-trivial agreement.
 
+## `modellab forensics`
+
+Run automatic post-eval forensics on one or more Inspect AI `.eval` archives, Kaggle Benchmarks
+(`0.6.3`) `.run.json` files or `.zip` bundles, `.json` logs (including `report.per_item` runner
+exports), or `.jsonl` logs (pure standard library — works even without the `eval` environment
+installed):
+
+```sh
+modellab forensics logs/model_a.eval [logs/model_b.run.json ...] [--compare] [--scorer NAME[:KEY]] \
+  [--set <gold set>] [--top 20] [--json]
+```
+
+Exits `0` when clean and `1` when any detector raises a finding; any detector skipped due to
+missing log telemetry or insufficient sample size is listed explicitly under `unchecked`:
+
+| Detector | Flags | What it catches (and false-positive guards) |
+|---|---|---|
+| **1. Truncation & parse traps** | `silent_truncation`, `truncated_fallback_parse`, `missing_final_answer`, `empty_replies`, `scorer_target_mismatch`, `unscored_log`, `mae_medae_divergence`, `sample_errors`, `incomplete_log`, `empty_log` | `finish_reason`/`stop_reason` in `{"length", "max_tokens", "max_output_tokens", "max_completion_tokens", "model_length", "model_context_window_exceeded"}`, sample `limit.type`, unclosed `<think>`/`<thinking>`/`<thought>`/`<reasoning>` tags, blank completed replies, unscored runs, exact-match answers scored `0.0`, `completed_acc` vs `overall_acc`, `MAE` vs `MedAE`, cut-off CoT fallback parses, and interrupted/errored/empty logs. Spares full-completion scorers (`includes()`, `model_graded_qa()`, `model_graded_fact()`) and answerless scorers (Kaggle boolean runs, custom rubrics whose `Score.answer` is `None`), as well as clean untruncated numeric runs. |
+| **2. Choice-slot / OOV bias & dead-class collapse** | `choice_slot_bias`, `dead_class_collapse`, `constant_prediction` | Aggregates multi-epoch rows per item (and scopes per `task_family` when present); tests paired class over-prediction (`fp` vs `fn`, `p < 0.05` with family Bonferroni and `>= 10` pp floor so unbiased weak models and multi-subject sets stay clean), catches out-of-vocabulary and constant predictions, and flags `0%`-recall classes with `>= 5` support. Skipped small families are reported in `unchecked`. |
+| **3. Cross-model suspect targets** | `suspect_gold_labels` | Across `>= 2` logs (`>= 3` on binary families), ranks items where `>= 80%` of non-truncated models agree tightly (exact categorical match or tight numeric cluster far from ground truth) against ground truth, printed beside each item's input (`--set` enriches missing inputs). Ignores hard items where models disagree and suppresses collapsed-class votes (`>= 70%` biased slot). |
+| **4. Silent model substitution** | `model_mismatch` | Flags requested-vs-responding model slug divergence (`eval.model` vs `output.model`, or Kaggle `modelVersion.slug` vs assistant `senderName`), Inspect `model_fallbacks`, or mixed responding models within a single run. Strips provider prefixes and dated snapshot suffixes (`-2024-08-06`, `-preview-...`, `default_model`) so normal API snapshots never false-positive. |
+| **5. Reasoning token-cap choke** | `token_cap_risk` | Flags runs where `p95` `output_tokens` hits `>= 85%` of `max_tokens`/`max_output_tokens`/`max_completion_tokens`, or where a reasoning/CoT run (`reasoning_tokens`, `<think>`, Anthropic `thinking` blocks, length truncations, or unlogged-token long prose) is capped at `max_tokens < 4096`. Spares short direct-answer classifiers with tight caps and clean high-cap reasoning runs. |
+| **6. Lossy multimodal recompression** | `lossy_image_input` | Flags `data:image/jpeg` payloads (including Inspect `attachment://`, Kaggle `inlineData.mimeType`, OpenAI `image_url`/`input_image`, Anthropic `source.media_type`, and `image_encoding`/`jpeg_quality` metadata) sent for lossless source images (`.png`, `.tif`, `.bmp` in sample metadata/files or `--set`). Spares native `.jpg` datasets, lossless PNG payloads, mixed `.jpg+.png` items, and text-only prose. |
+| **7. Wasted spend telemetry** | `wasted_spend` | Reports total run spend from USD cost or `nanodollars` fields (`inputTokensCostNanodollars` / `outputTokensCostNanodollars` / `total_cost`) — or falls back to `output_tokens` when dollar cost is absent — and flags when `>= 20%` of spend/tokens across `>= 2` items burned on truncated, errored, empty, cap-hit, or unparsed outputs (requiring `>= 90%` telemetry coverage; otherwise `wasted_share: null` and `unchecked`). Completed wrong answers are never treated as wasted spend. |
+
+With `--compare`, `modellab forensics` adds four cross-model differential analyses:
+
+- **Pairwise exact McNemar / sign test:** discordant-pair counts (`a_only`/`b_only`) and exact log-space two-sided binomial p-values on shared item IDs (labeled `mcnemar` on binary `{0, 1}` scores and `sign_test` on continuous/epoch-mean scores, surfacing dropped error pairs and differing targets in `unchecked`).
+- **Universal-failure GT audit queue:** ranks every item missed by `0/K` evaluated models into `likely_gt_bug` (tight cross-model consensus against ground truth) before `universal_hard` (divergent model answers).
+- **Paired counterfactual / convention-flip analyzer (`counterfactual_regression`):** auto-detects paired items (`paired_source_id`, `pair_id`, `source_item_id`, `base_id`) — including 1-core-to-multi-flip groups — to report core-to-flip regression, exact McNemar p-value, shifted-target unshifted carry-over rate (scalar and numeric JSON), and invariant-target retention — failing closed on severe regression (`n >= 6, delta <= -0.15, p < 0.05`) or carry-over (`n >= 5, >= 50%`).
+- **Format-penalty vs reasoning-failure detector (`format_penalty`):** separates completed replies that produced valid target-schema JSON or boxed/final scalar answers dropped by a strict prefix parser from genuine reasoning and truncation failures, quantifying recoverable score loss over scored items.
+
 ## Known to work
 
 - 2026-10-01: a photo archive (40 allowed frames, 20 black and white), qwen3-vl-8b
