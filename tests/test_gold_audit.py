@@ -1060,6 +1060,44 @@ def test_gold_audit_pass7_convergence_regressions(tmp_path):
     with pytest.raises(gold.Invalid, match="corrupt or missing media"):
         gold.freeze(corrupt_fz)
 
+    # 13. Post-2ec1573 gold/gold_audit regressions (Codex + Claude):
+    #     (a) Re-freezing rejects unlisted files injected into existing versions/<id>/;
+    #     (b) Superseded revision 1 missing a newly added required question does NOT block check/freeze/audit once revision 2 fixes it;
+    #     (c) gold_audit rejects list value on top-level strict image pane (matching gold.check)!
+    unlisted_fz = tmp_path / "unlisted-fz"
+    unlisted_fz.mkdir()
+    (unlisted_fz / "task.toml").write_text('[[pane]]\nfield = "text"\nshow = "text"\n')
+    (unlisted_fz / "items.jsonl").write_text('{"id": "u0", "text": "hello"}\n')
+    ver_u = gold.freeze(unlisted_fz)
+    (unlisted_fz / "versions" / ver_u / "labels.jsonl").write_text('{"item": "u0", "labeller": "a", "revision": 1, "answers": {}}\n')
+    with pytest.raises(gold.Invalid, match="unlisted file"):
+        gold.freeze(unlisted_fz)
+
+    rev_dir = tmp_path / "rev-fix"
+    rev_dir.mkdir()
+    (rev_dir / "task.toml").write_text(
+        '[[pane]]\nfield = "text"\nshow = "text"\n'
+        '[[question]]\nid = "q1"\nkind = "choice"\noptions = ["yes", "no"]\n'
+        '[[question]]\nid = "sev"\nkind = "choice"\noptions = ["low", "high"]\n'
+    )
+    (rev_dir / "items.jsonl").write_text('{"id": "r0", "text": "hi"}\n')
+    (rev_dir / "labels.jsonl").write_text(
+        '{"item": "r0", "labeller": "a", "revision": 1, "answers": {"q1": "yes"}}\n'
+        '{"item": "r0", "labeller": "a", "revision": 2, "answers": {"q1": "yes", "sev": "low"}}\n'
+    )
+    assert gold.check(rev_dir) == []
+    assert gold_audit.audit(rev_dir)["passed"] is True
+    assert gold.freeze(rev_dir)
+
+    list_pane = tmp_path / "list-pane"
+    list_pane.mkdir()
+    (list_pane / "a.png").write_bytes(b"\x89PNG" + b"2" * 16)
+    (list_pane / "task.toml").write_text('[[pane]]\nfield = "pic"\nshow = "image"\n')
+    (list_pane / "items.jsonl").write_text('{"id": "l0", "pic": [{"file": "a.png"}]}\n')
+    r_lp = gold_audit.audit(list_pane)
+    assert r_lp["passed"] is False and any(f["kind"] == "corrupt_media" for f in r_lp["failures"])
+
+
 
 
 

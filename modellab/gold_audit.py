@@ -281,10 +281,12 @@ def _walk_media(val, field, iid, folder, media_root, root, frozen, strict, pane_
             return _MediaDigest(digest, extras)
         return val
     if isinstance(val, list):
-        if strict and not val:
+        if strict and top_level:
+            fails.append(_issue("corrupt_media", f"item {iid} ({field}): expected media reference dict {{'file'|'media': ...}}, got list", id=iid, field=field))
+        elif strict and not val:
             fails.append(_issue("corrupt_media", f"item {iid} ({field}): empty media list", id=iid, field=field))
         return [_walk_media(v, field, iid, folder, media_root, root, frozen, strict, pane_show, cache,
-                            mkeys, mshas, seen_media, fails, warns, unchecked, top_level=top_level, depth=depth + 1,
+                            mkeys, mshas, seen_media, fails, warns, unchecked, top_level=False, depth=depth + 1,
                             in_tool_arg=in_tool_arg) for v in val]
     if isinstance(val, dict):
         if strict:
@@ -549,18 +551,22 @@ def _audit_labels(files, task, records, label_field=None):
                 fails.append(_issue("invalid_label", f"labels.jsonl:{no}: conflicting duplicate revision {rev_key}", id=rec["item"], line=no))
                 continue
             seen_revs[rev_key] = sig
-            if task is not None and rec.get("skip") is not True:
-                prev_bytecode = sys.dont_write_bytecode
-                sys.dont_write_bytecode = True
-                try:
-                    ans_problems = gold.check_answers(task, rec.get("answers", {}), by_id[rec["item"]])
-                except (TypeError, ValueError, OverflowError, AttributeError) as error:
-                    ans_problems = [f"invalid answer value ({error})"]
-                finally:
-                    sys.dont_write_bytecode = prev_bytecode
-                fails.extend(_issue("invalid_label", f"labels: {rec['item']} by {rec['labeller']} r{rec['revision']}: {p}", id=rec["item"], line=no)
-                             for p in ans_problems)
             valid.append(rec)
+        if task is not None:
+            prev_bytecode = sys.dont_write_bytecode
+            sys.dont_write_bytecode = True
+            try:
+                for rec in gold.latest(valid).values():
+                    if rec.get("skip") is True:
+                        continue
+                    try:
+                        ans_problems = gold.check_answers(task, rec.get("answers", {}), by_id[rec["item"]])
+                    except (TypeError, ValueError, OverflowError, AttributeError) as error:
+                        ans_problems = [f"invalid answer value ({error})"]
+                    fails.extend(_issue("invalid_label", f"labels: {rec['item']} by {rec['labeller']} r{rec['revision']}: {p}", id=rec["item"])
+                                 for p in ans_problems)
+            finally:
+                sys.dont_write_bytecode = prev_bytecode
 
     def _add(entry, *, warn_on_empty=False):
         raw_maj = entry.pop("_raw_majority_share", entry["majority_share"])

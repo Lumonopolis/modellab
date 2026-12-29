@@ -416,6 +416,20 @@ def load_human_labels(files, task, items, spec, *, labeller=None, requested_kind
             continue
         effective_kind = requested_kind if requested_kind in ("categorical", "ordinal") else hinted_kind
         if effective_kind == "ordinal":
+            if question["kind"] == "choice":
+                parsed_vals = []
+                for val in values:
+                    if _finite_number(val):
+                        parsed_vals.append(val)
+                    elif isinstance(val, str) and (sv := val.strip()):
+                        try:
+                            fv = float(sv)
+                            parsed_vals.append(int(sv) if re.fullmatch(r"[+-]?\d+", sv) else fv) if math.isfinite(fv) else parsed_vals.append(None)
+                        except ValueError:
+                            parsed_vals.append(None)
+                    else:
+                        parsed_vals.append(None)
+                values = parsed_vals
             if not all(_finite_number(val) for val in values):
                 events.append({"id": item_id, "status": "invalid_human"})
                 continue
@@ -978,7 +992,7 @@ def load_eval_scores(log, *, scorer=None, use="auto", hinted_kind=None, human_vo
                     f"{chosen!r} records letter grades (C/I) rather than numeric ratings for an ordinal check; "
                     "pass --use answer for parsed numeric predictions or --use score to explicitly grade C/I scores"
                 )
-        elif ord_target_is_human and (binary_nums or not human_is_binary):
+        elif ord_target_is_human:
             raise SystemExit(
                 f"{chosen!r} records scores against human targets while fewer than half of answers parse as numeric ratings "
                 "for an ordinal check; pass --use answer for parsed numeric predictions or --use score to explicitly grade score values"
@@ -1239,6 +1253,16 @@ def evaluate(matched, *, kind="auto", hinted_kind=None, seed=1,
     if kind == "ordinal" or (kind == "auto" and hinted_kind != "categorical"):
         h_parsed = [_parse_num_str(m["human"]) for m in matched]
         s_parsed = [_parse_num_str(m["scorer"]) for m in matched]
+        if (kind == "auto" and hinted_kind is None
+                and all(x is not None for x in h_parsed) and len(set(h_parsed)) > 2
+                and any(x is None for x in s_parsed)):
+            bad_rows = [(m["id"], m["scorer"]) for m, sv in zip(matched, s_parsed) if sv is None]
+            if len(bad_rows) < 0.5 * len(matched):
+                sample_bad = ", ".join(f"{iid}={val!r}" for iid, val in bad_rows[:5])
+                raise SystemExit(
+                    f"Non-numeric scorer value(s) on numeric human scale ({len(bad_rows)}/{len(matched)} rows: {sample_bad}): "
+                    "emit null for missing predictions or pass --kind categorical/ordinal explicitly"
+                )
         if all(x is not None for x in h_parsed) and all(x is not None for x in s_parsed):
             h_has_str = any(isinstance(m["human"], str) for m in matched)
             s_has_str = any(isinstance(m["scorer"], str) for m in matched)
@@ -1246,7 +1270,7 @@ def evaluate(matched, *, kind="auto", hinted_kind=None, seed=1,
                 h_is_ord = len(set(h_parsed)) > 2 or any(not _integer_like(h) for h in h_parsed)
                 s_has_non_int = any(not _integer_like(s) for s in s_parsed)
                 any_native_num = any(_finite_number(m["human"]) or _finite_number(m["scorer"]) for m in matched)
-                if kind == "ordinal" or s_has_non_int or (any_native_num and h_is_ord):
+                if kind == "ordinal" or hinted_kind == "ordinal" or s_has_non_int or (any_native_num and h_is_ord):
                     matched = [{**m, "human": hv, "scorer": sv} for m, hv, sv in zip(matched, h_parsed, s_parsed)]
 
     resolved_kind = infer_kind([(m["human"], m["scorer"]) for m in matched], requested=kind, hinted_kind=hinted_kind)
@@ -2067,7 +2091,7 @@ def _evaluate_swap(matched, swap_scores, seed, *, swap_mode="auto", max_flip_rat
             resolved_mode, mirror_pairs, pair = "position", human_pairs, human_pairs[0]
             allowed = {t for p in mirror_pairs for t in p} | scorer_metrics.TIE_LABELS | human_allowed
             unexpected_tokens = sorted({tok for tok in all_scorer_labels if tok not in allowed})
-        elif overlap_pair is not None and not ({"a", "b", "c"} <= human_allowed and len(human_allowed - scorer_metrics.TIE_LABELS) >= 4):
+        elif overlap_pair is not None and not (({"a", "b", "c"} <= human_allowed or {"1", "2", "3"} <= human_allowed) and len(human_allowed - scorer_metrics.TIE_LABELS) >= 4):
             resolved_mode, mirror_pairs, pair = "position", [overlap_pair], overlap_pair
             allowed = {t for p in mirror_pairs for t in p} | scorer_metrics.TIE_LABELS | human_allowed
             unexpected_tokens = sorted({tok for tok in all_scorer_labels if tok not in allowed})
@@ -2164,7 +2188,7 @@ def _evaluate_swap(matched, swap_scores, seed, *, swap_mode="auto", max_flip_rat
             )
     unexpected_item_count = 0
     if unexpected_tokens:
-        allowed = set(pair) | scorer_metrics.TIE_LABELS | human_allowed
+        allowed = {t for p in mirror_pairs for t in p} | scorer_metrics.TIE_LABELS | human_allowed
         unexpected_item_count = sum((f not in allowed or s not in allowed) for f, s in zip(fwds, swps_raw))
         if unexpected_item_count / n >= MAX_OOV_SWAP_RATE:
             failures.append(

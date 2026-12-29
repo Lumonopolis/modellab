@@ -2451,6 +2451,58 @@ def test_scorer_check_pass7_convergence_regressions(tmp_path):
 
     assert "tie (bothbad)" in scorer_check.scorer_metrics.TIE_LABELS
 
+    # 19. Post-2ec1573 audit regressions (all Codex + Claude findings):
+    #     (a) Inspect partial-credit (0.25/1.0) on binary human ratings with constant answer aborts in --kind ordinal --use auto
+    #     (b) One "N/A" score on 1..5 human ratings aborts cleanly instead of silently switching to categorical
+    #     (c) Choice question with string options "1".."5" works under --kind ordinal
+    #     (d) Scale question where humans only used 4 & 5 accepts string scores "4"/"5"
+    #     (e) 1..4 / 1..5 categorical swap stays canonical (never swaps 1<->2)
+    #     (f) Multi-tier swap (A>B, B>A, A>>B) counts only true invalid token as unexpected (not valid B>>A)
+    pc_h = {f"i{i}": i % 2 for i in range(40)}
+    pc_log = {
+        "path": "pc.eval", "scorers": ["partial"],
+        "rows": [{"id": f"i{i}", "epoch": 1, "error": None, "targets": [str(i % 2)],
+                  "scores": {"partial": {"value": 1.0 if i % 2 else 0.25, "raw": 1.0 if i % 2 else 0.25,
+                                         "values": None, "answer": "always yes", "explanation": None}}} for i in range(40)],
+    }
+    with pytest.raises(SystemExit, match="fewer than half of answers parse as numeric"):
+        scorer_check.load_eval_scores(pc_log, use="auto", hinted_kind="ordinal", human_labels=pc_h)
+
+    na_m = [{"id": f"i{i}", "human": (i % 5) + 1, "scorer": "N/A" if i == 0 else (i % 5) + 1} for i in range(40)]
+    with pytest.raises(SystemExit, match="Non-numeric scorer value"):
+        scorer_check.evaluate(na_m, kind="auto", seed=1)
+
+    ch_dir = tmp_path / "ch-ord"
+    ch_dir.mkdir()
+    (ch_dir / "task.toml").write_text(
+        '[[pane]]\nfield = "text"\nshow = "text"\n'
+        '[[question]]\nid = "rate"\nkind = "choice"\noptions = ["1", "2", "3", "4", "5"]\n'
+    )
+    (ch_dir / "items.jsonl").write_text("".join(json.dumps({"id": f"i{i}", "text": f"t{i}"}) + "\n" for i in range(25)))
+    (ch_dir / "labels.jsonl").write_text("".join(json.dumps({"item": f"i{i}", "labeller": "a", "revision": 1, "answers": {"rate": str((i % 5) + 1)}}) + "\n" for i in range(25)))
+    ch_h, _, _, ch_ev = scorer_check.load_human_labels(
+        ch_dir, gold.load_task(ch_dir), gold.read_items(ch_dir / "items.jsonl"), "rate", requested_kind="ordinal"
+    )
+    assert len(ch_h) == 25 and ch_h["i0"] == 1 and not ch_ev
+
+    sc2_m = [{"id": f"i{i}", "human": 4 if i % 2 == 0 else 5, "scorer": "4" if i % 2 == 0 else "5"} for i in range(20)]
+    _, sc2_sum = scorer_check.evaluate(sc2_m, kind="auto", hinted_kind="ordinal", seed=1)
+    assert sc2_sum["passed"] is True and sc2_sum["kind"] == "ordinal"
+
+    n14_h = ["1", "2", "3", "4"] * 10
+    n14_m = [{"id": f"i{i}", "human": c, "scorer": c} for i, c in enumerate(n14_h)]
+    n14_sw = {f"i{i}": (c, None) for i, c in enumerate(n14_h)}
+    _, n14_sum = scorer_check.evaluate(n14_m, kind="categorical", swap_scores=n14_sw, swap_mode="auto", seed=1)
+    assert n14_sum["passed"] is True and n14_sum["swap"]["mode"] == "canonical" and n14_sum["swap"]["flip_rate"] == 0.0
+
+    mt_lbls = ["A>B", "B>A", "A>>B"] * 20
+    mt_mir = {"A>B": "B>A", "B>A": "A>B", "A>>B": "B>>A"}
+    mt_m = [{"id": f"i{i}", "human": lbl, "scorer": lbl} for i, lbl in enumerate(mt_lbls)]
+    mt_sw = {f"i{i}": ("invalid" if i == 0 else mt_mir[lbl], None) for i, lbl in enumerate(mt_lbls)}
+    _, mt_sum = scorer_check.evaluate(mt_m, swap_scores=mt_sw, swap_mode="auto", seed=1)
+    assert mt_sum["passed"] is True and mt_sum["swap"]["unexpected_items"] == 1
+
+
 
 
 

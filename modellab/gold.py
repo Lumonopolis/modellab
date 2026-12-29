@@ -560,13 +560,17 @@ def check(spec, outputs=()):
                     elif path is not None and not path.is_file():
                         problems.append(f"item {item['id']}: {field} names a missing file {path}")
     by_id = {item["id"]: item for item in items}
+    valid_records = []
     for number, record in enumerate(records, 1):
         if not _record_shape(record):
             problems.append(f"labels line {number}: a record has item, labeller, revision (from 1), "
                             "and answers or skip")
         elif record.get("item") not in by_id:
             problems.append(f"labels: answer for unknown item {record.get('item')!r}")
-        elif not record.get("skip"):
+        else:
+            valid_records.append(record)
+    for record in latest(valid_records).values():
+        if not record.get("skip"):
             problems += [f"labels: {record['item']} by {record['labeller']} r{record['revision']}: {problem}"
                          for problem in check_answers(task, record.get("answers", {}), by_id[record["item"]])]
     return problems
@@ -670,31 +674,46 @@ def freeze(folder):
         mpath = folder / "media" / mname
         if not mpath.is_file() or _sha(mpath) != mname.split(".", 1)[0]:
             raise Invalid(f"corrupt or missing media file {mname!r} in media/")
-    content = {"format": 1, "files": {name: _sha(folder / name) for name in names + extra}, "media": media}
-    version = hashlib.sha256(json.dumps(content, sort_keys=True).encode()).hexdigest()[:16]
-    target = folder / "versions" / version
-    if target.exists():
-        # Verify the existing frozen version is still intact before returning its id.
-        mfile = target / "manifest.json"
-        if not mfile.is_file():
-            raise Invalid(f"existing frozen version {version} is missing manifest.json")
-        try:
-            existing_m = _loads_strict(mfile.read_text(encoding="utf-8"))
-        except (ValueError, OSError) as error:
-            raise Invalid(f"existing frozen version {version} has corrupt manifest.json: {error}")
-        if existing_m.get("files") != content["files"] or existing_m.get("media") != content["media"]:
-            raise Invalid(f"existing frozen version {version} manifest does not match expected content")
-        for fname, expected_sha in content["files"].items():
-            fpath = target / fname
-            if not fpath.is_file() or _sha(fpath) != expected_sha:
-                raise Invalid(f"existing frozen version {version} has corrupt or missing {fname!r}")
-    else:
-        staging = folder / "versions" / f".{version}.{os.getpid()}"
+    import shutil
+    staging = folder / "versions" / f".freeze-{os.getpid()}-{time.time_ns()}"
+    try:
+        # Stage files first and hash the staged bytes so concurrent appends to labels.jsonl cannot desync manifest and files.
         for name in names + extra:
             (staging / name).parent.mkdir(parents=True, exist_ok=True)
             (staging / name).write_bytes((folder / name).read_bytes())
-        _write(staging / "manifest.json", json.dumps({**content, "id": version, "frozen": time.time()}, indent=1))
-        os.replace(staging, target)
+        content = {"format": 1, "files": {name: _sha(staging / name) for name in names + extra}, "media": media}
+        version = hashlib.sha256(json.dumps(content, sort_keys=True).encode()).hexdigest()[:16]
+        target = folder / "versions" / version
+        if target.exists():
+            # Verify the existing frozen version is still intact and has no unlisted files before returning its id.
+            mfile = target / "manifest.json"
+            if not mfile.is_file():
+                raise Invalid(f"existing frozen version {version} is missing manifest.json")
+            try:
+                existing_m = _loads_strict(mfile.read_text(encoding="utf-8"))
+            except (ValueError, OSError) as error:
+                raise Invalid(f"existing frozen version {version} has corrupt manifest.json: {error}")
+            if existing_m.get("files") != content["files"] or existing_m.get("media") != content["media"]:
+                raise Invalid(f"existing frozen version {version} manifest does not match expected content")
+            for fname, expected_sha in content["files"].items():
+                fpath = target / fname
+                if not fpath.is_file() or _sha(fpath) != expected_sha:
+                    raise Invalid(f"existing frozen version {version} has corrupt or missing {fname!r}")
+            expected_rel = set(content["files"]) | {"manifest.json"}
+            unlisted = sorted(
+                p.relative_to(target).as_posix()
+                for p in target.rglob("*")
+                if p.is_file() and p.name != ".DS_Store" and p.relative_to(target).as_posix() not in expected_rel
+            )
+            if unlisted:
+                raise Invalid(f"existing frozen version {version} contains unlisted file(s): {', '.join(unlisted[:5])}")
+        else:
+            _write(staging / "manifest.json", json.dumps({**content, "id": version, "frozen": time.time()}, indent=1))
+            os.replace(staging, target)
+            staging = None
+    finally:
+        if staging is not None and staging.exists():
+            shutil.rmtree(staging, ignore_errors=True)
     return version
 
 
