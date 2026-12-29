@@ -515,3 +515,67 @@ def test_planted_defect_mutation_battery_gold_audit(tmp_path):
     assert rsym["passed"] is False and any(f["kind"] == "split_media_leakage" for f in rsym["failures"])
 
 
+def test_gold_audit_pass3_edge_hardening(tmp_path):
+    # 1. Deeply nested JSON (no RecursionError crash), U+0085 line separator, null text pane, skip=1 label, huge scale range
+    edge = tmp_path / "edge"
+    edge.mkdir()
+    (edge / "task.toml").write_text(
+        '[[pane]]\nfield = "text"\nshow = "text"\n'
+        '[[pane]]\nfield = "chat"\nshow = "chat"\n'
+        '[[question]]\nid = "q"\nkind = "scale"\nrange = [0, 1000000]\n'
+    )
+    deep_nested = "[" * 1200 + "1" + "]" * 1200
+    (edge / "items.jsonl").write_text(
+        f'{{"id": "i0", "text": "ok", "chat": [{{"role": "user", "file": "missing.png"}}], "extra": {{"file": "/nonexistent/ext.png"}}}}\n'
+        f'{{"id": "i1", "text": null, "chat": []}}\n'
+        f'{{"id": "i2", "text": "a\x85b", "chat": []}}\n'
+        f'{{"id": "i3", "text": "ok", "chat": [], "deep": {deep_nested}}}\n'
+    )
+    (edge / "labels.jsonl").write_text(
+        '{"item": "i0", "labeller": "u1", "revision": 1, "skip": 1, "answers": {"q": 999999999}}\n'
+    )
+    res = gold_audit.audit(edge)
+    assert res["passed"] is False
+    kinds = [f["kind"] for f in res["failures"]]
+    assert kinds.count("missing_media") >= 2  # chat file + bare non-pane external ref
+    assert "missing_field" in kinds  # null text pane
+    assert kinds.count("malformed_item") >= 2  # U+0085 + deep nesting RecursionError caught cleanly
+    assert "invalid_label" in kinds  # skip: 1 rejected (bool required)
+    assert any("scale range span" in u for u in res["unchecked"])
+
+    # 2. Frozen manifest: format=true (bool) rejected, nested sub/manifest.json flagged as unlisted
+    fz = tmp_path / "fz-edge"
+    _make_set(fz, [{"id": "i0", "split": "train", "text": "a"}, {"id": "i1", "split": "val", "text": "b"}],
+              task='[[pane]]\nfield = "text"\nshow = "text"\n')
+    ver = gold.freeze(fz)
+    vdir = fz / "versions" / ver
+    (vdir / "sub").mkdir()
+    (vdir / "sub" / "manifest.json").write_text("{}\n")
+    r_sub = gold_audit.audit(vdir)
+    assert r_sub["passed"] is False and any("unlisted file" in f["detail"] and "sub/manifest.json" in f["detail"] for f in r_sub["failures"])
+    (vdir / "sub" / "manifest.json").unlink()
+    mpath = vdir / "manifest.json"
+    mdata = json.loads(mpath.read_text())
+    mdata["format"] = True
+    mpath.write_text(json.dumps(mdata))
+    r_bool = gold_audit.audit(vdir)
+    assert r_bool["passed"] is False and any(f["kind"] == "corrupt_manifest" for f in r_bool["failures"])
+
+    # 3. All-None content hashes and multi-pane joint hashing emit explicit unchecked notes; ambiguous file+media dict fails
+    mp = tmp_path / "multi-pane"
+    _make_set(mp, [
+        {"id": "i0", "split": "train", "p1": "shared", "p2": "one"},
+        {"id": "i1", "split": "val", "p1": "shared", "p2": "two"},
+    ], task='[[pane]]\nfield = "p1"\nshow = "text"\n[[pane]]\nfield = "p2"\nshow = "text"\n')
+    rmp = gold_audit.audit(mp)
+    assert rmp["passed"] is True and any("per_pane_text_overlap: unchecked" in u for u in rmp["unchecked"])
+
+    amb = tmp_path / "amb-media"
+    (amb / "src").mkdir(parents=True)
+    (amb / "src" / "a.png").write_bytes(b"img")
+    _make_set(amb, [{"id": "i0", "image": {"file": "src/a.png", "media": "0" * 64 + ".png"}, "text": "x"}])
+    ramb = gold_audit.audit(amb)
+    assert ramb["passed"] is False and any(f["kind"] == "corrupt_media" for f in ramb["failures"])
+
+
+

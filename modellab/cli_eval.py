@@ -262,6 +262,8 @@ def cmd_scorer_check(args):
     from . import gold, scorer_check
 
     source_path = Path(args.source).resolve()
+    if args.swap is not None and not str(args.swap).strip():
+        raise SystemExit("--swap path cannot be empty")
     to = Path(args.to or f"scorer-check-{source_path.stem}").resolve()
     if to.exists():
         raise SystemExit(f"{to} exists; give a new folder with --to")
@@ -271,14 +273,24 @@ def cmd_scorer_check(args):
         from . import gold_audit
         folder, files = gold.open_set(args.set)
         is_version_dir = files == folder and files.parent.name == "versions"
-        if (files != folder) or (files / "manifest.json").is_file() or is_version_dir:
-            base_folder = files.parent.parent if is_version_dir else folder
-            mf_fails = []
-            gold_audit._verify_manifest(files, base_folder / "media", {}, mf_fails)
-            if mf_fails:
-                raise SystemExit(f"Frozen gold set {args.set} failed manifest verification: {mf_fails[0]['detail']}")
-        task = gold.load_task(files)
-        gold_items = gold.read_items(files / "items.jsonl")
+        is_frozen = (files != folder) or (files / "manifest.json").is_file() or is_version_dir
+        if is_frozen:
+            loaded = gold_audit._load_set(args.set, {})
+            integrity_kinds = {
+                "invalid_set", "corrupt_manifest", "missing_media", "corrupt_media",
+                "invalid_task", "missing_items", "malformed_item", "duplicate_id",
+            }
+            bad = [f for f in loaded["failures"] if f["kind"] in integrity_kinds]
+            if bad:
+                raise SystemExit(f"Frozen gold set {args.set} failed integrity verification: {bad[0]['detail']}")
+            task = loaded["task"]
+            gold_items = [rec["item"] for rec in loaded["records"]]
+        else:
+            task = gold.load_task(files)
+            scanned, scan_fails = gold_audit._scan_items(files / "items.jsonl")
+            if scan_fails:
+                raise SystemExit(f"Invalid gold set {args.set}: {scan_fails[0]['detail']}")
+            gold_items = [item for _, item in scanned]
         known = {item["id"]: item for item in gold_items}
         reserved = set(scorer_check.FIELDS)
         if args.swap:
@@ -290,7 +302,7 @@ def cmd_scorer_check(args):
 
         humans, human_source, hinted_kind, human_events = scorer_check.load_human_labels(
             files, task, gold_items, args.human, labeller=args.labeller, requested_kind=args.kind)
-    except (gold.Invalid, FileNotFoundError) as error:
+    except (gold.Invalid, FileNotFoundError, UnicodeDecodeError, TypeError, AttributeError, ValueError, RecursionError, OSError) as error:
         raise SystemExit(f"Invalid gold set {args.set}: {error}")
 
     host = cli.local_host()
@@ -339,8 +351,11 @@ def cmd_scorer_check(args):
     invalid_human_count = sum(1 for ev in human_events if ev["status"] == "invalid_human")
     human_tie_count = sum(1 for ev in human_events if ev["status"] == "human_tie")
     missing_human_count = sum(1 for ev in human_events if ev["status"] == "missing_human")
-    total_labeled_or_corrupt = len(humans) + invalid_human_count + human_tie_count
-    attempted_count = (len(matched) + len(failed_human_ids)) if args.allow_subset else total_labeled_or_corrupt
+    attempted_count = (len(matched) + len(failed_human_ids)) if args.allow_subset else len(humans)
+    if not matched and (invalid_human_count > 0 or human_tie_count > 0):
+        raise SystemExit(
+            f"No usable matched items (invalid human labels: {invalid_human_count}, human ties: {human_tie_count})"
+        )
     epoch_coverage = None
     if epoch_totals is not None and matched:
         matched_ids = {m["id"] for m in matched}
@@ -365,7 +380,7 @@ def cmd_scorer_check(args):
         attempted_count=attempted_count, allow_subset=args.allow_subset,
         total_human_count=len(humans), prob_requested=args.prob_field is not None,
         epoch_coverage=epoch_coverage, swap_epoch_coverage=swap_epoch_coverage,
-        all_human_ids=set(humans), invalid_human_count=invalid_human_count,
+        all_human_ids=set(humans), all_human_labels=humans, invalid_human_count=invalid_human_count,
         human_tie_count=human_tie_count, missing_human_count=missing_human_count,
     )
     all_events = [*human_events, *score_events, *swap_events, *match_events]

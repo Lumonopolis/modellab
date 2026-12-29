@@ -69,25 +69,37 @@ def _no_duplicate_keys(pairs):
     return out
 
 
-def _check_surrogates(obj):
-    if isinstance(obj, str):
-        try:
-            obj.encode("utf-8")
-        except UnicodeEncodeError:
-            raise ValueError("string contains lone UTF-16 surrogate") from None
-    elif isinstance(obj, list):
-        for v in obj:
-            _check_surrogates(v)
-    elif isinstance(obj, dict):
-        for k, v in obj.items():
-            _check_surrogates(k)
-            _check_surrogates(v)
+MAX_JSON_DEPTH = 100
+
+
+def _check_surrogates(root_obj):
+    stack = [(root_obj, 0)]
+    while stack:
+        obj, depth = stack.pop()
+        if depth > MAX_JSON_DEPTH:
+            raise ValueError(f"JSON nesting exceeds maximum depth ({MAX_JSON_DEPTH})")
+        if isinstance(obj, str):
+            try:
+                obj.encode("utf-8")
+            except UnicodeEncodeError:
+                raise ValueError("string contains lone UTF-16 surrogate") from None
+        elif isinstance(obj, list):
+            nxt = depth + 1
+            for item in obj:
+                stack.append((item, nxt))
+        elif isinstance(obj, dict):
+            nxt = depth + 1
+            for k, v in obj.items():
+                stack.append((k, nxt))
+                stack.append((v, nxt))
 
 
 def _fmt_ece_pair(actual, limit):
-    if f"{actual:.3f}" == f"{limit:.3f}":
-        return f"{actual:.6f}", f"{limit:.6f}"
-    return f"{actual:.3f}", f"{limit:.3f}"
+    for digits in (3, 6, 9, 12):
+        a, b = f"{actual:.{digits}f}", f"{limit:.{digits}f}"
+        if a != b:
+            return a, b
+    return repr(actual), repr(limit)
 
 
 def _integer_like(value):
@@ -117,7 +129,7 @@ def _median(values):
 
 
 def _derived_seed(base_seed, *parts):
-    key = "|".join([str(base_seed), *(str(p) for p in parts)]).encode("utf-8")
+    key = "|".join([str(base_seed), *(str(p) for p in parts)]).encode("utf-8", errors="surrogatepass")
     return int.from_bytes(hashlib.sha256(key).digest()[:4], "big")
 
 
@@ -133,10 +145,12 @@ def _validated_labels(path):
     for index, line in enumerate(lines, 1):
         if not line.strip():
             continue
+        if len(line.splitlines()) > 1:
+            raise SystemExit(f"{path}:{index}: raw Unicode line separator breaks JSONL line splitting")
         try:
             record = json.loads(line, object_pairs_hook=_no_duplicate_keys)
             _check_surrogates(record)
-        except ValueError as error:
+        except (ValueError, RecursionError) as error:
             raise SystemExit(f"{path}:{index}: invalid JSON ({error})") from None
         if (not isinstance(record, dict)
                 or not isinstance(record.get("item"), str)
@@ -231,36 +245,72 @@ def load_human_labels(files, task, items, spec, *, labeller=None, requested_kind
     elif pane:
         raise SystemExit(f"Question {qid!r} is an item-level question, not per-pane")
 
+    if qkind == "choice":
+        norm_opts = collections.defaultdict(list)
+        for opt in question.get("options", ()):
+            opt_val = opt["value"] if isinstance(opt, dict) else opt
+            norm_opts[_normal_category(opt_val)].append(opt_val)
+        collisions = {k: v for k, v in norm_opts.items() if len(v) > 1}
+        if collisions:
+            detail = ", ".join(f"{v} -> {k!r}" for k, v in sorted(collisions.items()))
+            raise SystemExit(
+                f"Question {qid!r} has options that collide under categorical normalization ({detail}); "
+                "use distinct option labels before running scorer check"
+            )
+
     hinted_kind = "categorical" if qkind == "choice" else "ordinal"
     if records is None:
         records = _validated_labels(files / "labels.jsonl")
+    known_ids = {item["id"] for item in items}
     latest = gold.latest(records)
     by_item = collections.defaultdict(list)
+    bad_by_item = collections.defaultdict(list)
     for (item_id, who), record in sorted(latest.items()):
         if labeller is not None and who != labeller:
+            continue
+        if item_id not in known_ids:
+            events.append({"id": item_id, "status": "invalid_human", "reason": f"{who}: label for unknown item {item_id!r}"})
             continue
         if record.get("skip"):
             continue
         answers = record.get("answers", {})
+        is_asked = gold.asked(question, answers, pane or None)
         if qid not in answers:
+            if is_asked and question.get("required"):
+                bad_by_item[item_id].append(f"{who}=<missing> (required)")
             continue
         value = answers[qid]
         if pane:
-            if not isinstance(value, dict) or pane not in value:
+            if value is None:
+                if is_asked and question.get("required"):
+                    bad_by_item[item_id].append(f"{who}=None (required)")
+                continue
+            if not isinstance(value, dict):
+                bad_by_item[item_id].append(f"{who}={value!r} (expected per-pane dict)")
+                continue
+            if pane not in value or value[pane] is None:
+                if is_asked and question.get("required"):
+                    bad_by_item[item_id].append(f"{who}=None (required for pane {pane!r})")
                 continue
             value = value[pane]
-        if value is not None:
-            by_item[item_id].append((who, value))
+        elif value is None:
+            if is_asked and question.get("required"):
+                bad_by_item[item_id].append(f"{who}=None (required)")
+            continue
+        if not is_asked:
+            bad_by_item[item_id].append(f"{who}={value!r} (not asked given earlier answers)")
+            continue
+        by_item[item_id].append((who, value))
 
     found = {}
     for item in items:
         item_id = item["id"]
+        bad_reasons = list(bad_by_item.get(item_id, ()))
         entries = by_item.get(item_id, [])
-        if not entries:
+        if not entries and not bad_reasons:
             events.append({"id": item_id, "status": "missing_human"})
             continue
         values = [val for _, val in entries]
-        bad_reasons = []
         for who, val in entries:
             try:
                 problem = gold._check_value(question, val)
@@ -276,7 +326,7 @@ def load_human_labels(files, task, items, spec, *, labeller=None, requested_kind
             if not all(_finite_number(val) for val in values):
                 events.append({"id": item_id, "status": "invalid_human"})
                 continue
-            found[item_id] = values[0] if len(values) == 1 else (sum(values) / len(values))
+            found[item_id] = values[0] if len(values) == 1 else sum(v / len(values) for v in values)
         else:
             if any(isinstance(val, (dict, list)) or (isinstance(val, float) and not math.isfinite(val)) for val in values):
                 events.append({"id": item_id, "status": "invalid_human"})
@@ -315,10 +365,12 @@ def _read_jsonl_scores(path, *, field=None, reason_field=None, prob_field=None, 
     for line_no, line in enumerate(raw_text.split("\n"), 1):
         if not line.strip():
             continue
+        if len(line.splitlines()) > 1:
+            raise SystemExit(f"{path}:{line_no}: raw Unicode line separator breaks JSONL line splitting")
         try:
             row = json.loads(line, object_pairs_hook=_no_duplicate_keys)
             _check_surrogates(row)
-        except ValueError as error:
+        except (ValueError, RecursionError) as error:
             raise SystemExit(f"{path}:{line_no}: invalid JSON ({error})") from None
         if not isinstance(row, dict) or "id" not in row:
             raise SystemExit(f"{path}:{line_no}: each line must be a JSON object with an 'id'")
@@ -332,7 +384,11 @@ def _read_jsonl_scores(path, *, field=None, reason_field=None, prob_field=None, 
             raise SystemExit("--prob-field cannot be 'id'")
         if prob_field not in all_keys:
             raise SystemExit(f"{path}: no row has probability field {prob_field!r} (found: {', '.join(sorted(all_keys)) or 'none'})")
-    excluded_for_auto = ({prob_field} if prob_field else set()) | ({reason_field} if reason_field else set())
+    excluded_for_auto = (
+        ({prob_field} if prob_field else set())
+        | ({reason_field} if reason_field else set())
+        | set(ignore_fields)
+    )
     candidate_keys = all_keys - excluded_for_auto
     if field is None:
         if "score" in candidate_keys:
@@ -399,6 +455,29 @@ def _read_jsonl_scores(path, *, field=None, reason_field=None, prob_field=None, 
     return found, probs, f"{path.name}:{field}", events
 
 
+_VALID_INSPECT_STR_GRADES = frozenset({
+    "c", "i", "p", "n",
+    "correct", "incorrect", "partial", "noanswer",
+    "true", "false", "yes", "no",
+})
+
+
+def _valid_numeric_raw(raw_val):
+    if raw_val is None or isinstance(raw_val, (int, float, bool)):
+        return True
+    if isinstance(raw_val, str):
+        s = raw_val.strip()
+        if not s:
+            return False
+        if s.lower() in _VALID_INSPECT_STR_GRADES:
+            return True
+        try:
+            return math.isfinite(float(s))
+        except ValueError:
+            return False
+    return False
+
+
 def load_eval_scores(log, *, scorer=None, use="auto", hinted_kind=None):
     """Extract ({item_id: (value, reason)}, source_desc, events) from a parsed Inspect AI log."""
     log_name = Path(log.get("path", "log")).name
@@ -444,6 +523,13 @@ def load_eval_scores(log, *, scorer=None, use="auto", hinted_kind=None):
                 raise SystemExit(f"{name!r} gives item {item_id} no value {key!r}")
             num_val = score["values"][key]
             raw_val = num_val
+            if isinstance(score.get("raw"), str):
+                try:
+                    raw_dict = json.loads(score["raw"])
+                    if isinstance(raw_dict, dict) and key in raw_dict:
+                        raw_val = raw_dict[key]
+                except ValueError:
+                    pass
         elif score["values"] is not None:
             if not score["values"]:
                 raise SystemExit(f"{name!r} gives item {item_id} an empty values table")
@@ -467,19 +553,26 @@ def load_eval_scores(log, *, scorer=None, use="auto", hinted_kind=None):
         raise SystemExit(f"No item of {log.get('path', 'log')} has a usable score for {chosen!r}")
 
     # Decide log-wide graded mode once under auto/unhinted so partial-credit logs stay consistent across items
-    all_nums = [r[1] for runs in grouped.values() for r in runs]
-    log_is_graded = all(v is not None for v in all_nums) and any(v not in (0.0, 1.0) for v in all_nums)
+    all_nums = [r[1] for runs in grouped.values() for r in runs if _valid_numeric_raw(r[2])]
+    log_is_graded = bool(all_nums) and all(v is not None for v in all_nums) and any(v not in (0.0, 1.0) for v in all_nums)
 
     found = {}
     for item_id, runs in grouped.items():
         runs.sort(key=lambda r: r[0])
         explanation = next((r[4] for r in runs if r[4]), None)
         if use == "score" or (use == "auto" and hinted_kind == "ordinal"):
-            bad_run = next((r for r in runs if r[1] is None), None)
-            if bad_run is not None:
-                raise SystemExit(f"{chosen!r} gives item {item_id} a non-numeric score {bad_run[2]!r}")
-            nums = [r[1] for r in runs]
-            found[item_id] = (sum(nums) / len(nums), explanation)
+            nums = []
+            for r in runs:
+                if not _valid_numeric_raw(r[2]):
+                    events.append({"id": item_id, "epoch": r[0], "status": "unscored",
+                                   "reason": f"unparseable numeric score {r[2]!r}"})
+                    continue
+                if r[1] is None:
+                    raise SystemExit(f"{chosen!r} gives item {item_id} a non-numeric score {r[2]!r}")
+                nums.append(r[1])
+            if not nums:
+                continue
+            found[item_id] = (nums[0] if len(nums) == 1 else sum(v / len(nums) for v in nums), explanation)
             continue
 
         def _pick_categorical(run, *, strict_answer=False):
@@ -515,8 +608,19 @@ def load_eval_scores(log, *, scorer=None, use="auto", hinted_kind=None):
             continue
 
         if log_is_graded:
-            nums = [r[1] for r in runs]
-            found[item_id] = (sum(nums) / len(nums), explanation)
+            nums = []
+            for r in runs:
+                if not _valid_numeric_raw(r[2]):
+                    events.append({"id": item_id, "epoch": r[0], "status": "unscored",
+                                   "reason": f"unparseable numeric score {r[2]!r}"})
+                    continue
+                if r[1] is None:
+                    events.append({"id": item_id, "epoch": r[0], "status": "unscored"})
+                    continue
+                nums.append(r[1])
+            if not nums:
+                continue
+            found[item_id] = (nums[0] if len(nums) == 1 else sum(v / len(nums) for v in nums), explanation)
         else:
             vals = []
             for r in runs:
@@ -564,7 +668,8 @@ def evaluate(matched, *, kind="auto", hinted_kind=None, seed=1,
              swap_scores=None, swap_mode="auto", max_flip_rate=DEFAULT_MAX_FLIP_RATE,
              attempted_count=None, allow_subset=False, total_human_count=None,
              prob_requested=False, epoch_coverage=None, swap_epoch_coverage=None,
-             all_human_ids=None, invalid_human_count=0, human_tie_count=0, missing_human_count=0):
+             all_human_ids=None, all_human_labels=None,
+             invalid_human_count=0, human_tie_count=0, missing_human_count=0):
     """Score agreement between human labels and scorer outputs, with paired 95% bootstrap CI,
     per-class recall collapse, calibration, stratified subgroup slices, and pairwise swap bias.
 
@@ -580,6 +685,9 @@ def evaluate(matched, *, kind="auto", hinted_kind=None, seed=1,
     if not (0.0 <= max_flip_rate <= 1.0):
         raise SystemExit("--max-flip-rate must be between 0.0 and 1.0")
 
+    if all_human_ids is None and all_human_labels is not None:
+        all_human_ids = set(all_human_labels)
+
     resolved_kind = infer_kind([(m["human"], m["scorer"]) for m in matched], requested=kind, hinted_kind=hinted_kind)
     if resolved_kind == "ordinal":
         if min_class_recall is not None:
@@ -588,8 +696,13 @@ def evaluate(matched, *, kind="auto", hinted_kind=None, seed=1,
             raise SystemExit("--prob-field applies to categorical scorers; in ordinal mode calibration is computed directly when scores lie in [0, 1]")
         items, summary = _evaluate_ordinal(matched, seed, max_ece=max_ece)
     else:
+        expected_human_counts = (
+            collections.Counter(_normal_category(v) for v in all_human_labels.values())
+            if all_human_labels is not None else None
+        )
         items, summary = _evaluate_categorical(
             matched, seed, min_class_recall=min_class_recall, max_ece=max_ece, prob_requested=prob_requested,
+            expected_human_counts=expected_human_counts, allow_subset=allow_subset,
         )
 
     extra_failures = []
@@ -608,7 +721,17 @@ def evaluate(matched, *, kind="auto", hinted_kind=None, seed=1,
             f"{invalid_human_count} human label(s) failed task schema validation; fix labels.jsonl before certifying a scorer"
         )
     if human_tie_count > 0:
-        unchecked.append(f"human labels: {human_tie_count} item(s) excluded due to multi-labeller tie")
+        resolved_humans = total_human_count if total_human_count is not None else len(matched)
+        consensus_pool = resolved_humans + human_tie_count
+        consensus_rate = resolved_humans / consensus_pool if consensus_pool else 0.0
+        if (not allow_subset) and consensus_pool > 0 and consensus_rate < MIN_COVERAGE:
+            extra_failures.append(
+                f"human label consensus incomplete: {human_tie_count}/{consensus_pool} "
+                f"({(1.0 - consensus_rate) * 100:.1f}%) labeled items tied across labellers "
+                f"(need at least {int(MIN_COVERAGE * 100)}% consensus)"
+            )
+        else:
+            unchecked.append(f"human labels: {human_tie_count} item(s) excluded due to multi-labeller tie")
     if missing_human_count > 0:
         unchecked.append(f"human labels: {missing_human_count} item(s) in gold set have no human label")
 
@@ -656,7 +779,7 @@ def evaluate(matched, *, kind="auto", hinted_kind=None, seed=1,
         slice_results, slice_failures, slice_unchecked = _evaluate_slices(
             matched, items_by_id, list(dict.fromkeys(slices_spec)), resolved_kind, seed,
             min_class_recall=min_class_recall, max_ece=max_ece, prob_requested=prob_requested,
-            all_human_ids=all_human_ids, allow_subset=allow_subset,
+            all_human_ids=all_human_ids, all_human_labels=all_human_labels, allow_subset=allow_subset,
         )
         summary["slices"] = slice_results
         extra_failures.extend(slice_failures)
@@ -691,7 +814,8 @@ def evaluate(matched, *, kind="auto", hinted_kind=None, seed=1,
     return items, summary
 
 
-def _evaluate_categorical(matched, seed, *, min_class_recall=None, max_ece=None, prob_requested=False):
+def _evaluate_categorical(matched, seed, *, min_class_recall=None, max_ece=None, prob_requested=False,
+                          expected_human_counts=None, allow_subset=False):
     n = len(matched)
     humans = [_normal_category(m["human"]) for m in matched]
     scorers = [_normal_category(m["scorer"]) for m in matched]
@@ -738,15 +862,56 @@ def _evaluate_categorical(matched, seed, *, min_class_recall=None, max_ece=None,
     if prob_pairs:
         calibration = calibration_metrics([y for y, _ in prob_pairs], [p for _, p in prob_pairs])
 
-    # Per-class recall collapse check
+    # Per-class recall collapse and per-class coverage check
     collapsed = []
+    class_cov_failures = []
     unchecked = []
-    for cls, stats in per_cls.items():
-        if stats["support"] == 0:
+    all_eval_classes = sorted(set(per_cls) | (set(expected_human_counts) if expected_human_counts else set()))
+    for cls in all_eval_classes:
+        stats = per_cls.get(cls, {"tp": 0, "support": 0, "predicted": 0, "recall": 0.0, "precision": 0.0, "f1": 0.0})
+        exp_sup = expected_human_counts.get(cls, stats["support"]) if expected_human_counts is not None else stats["support"]
+        if exp_sup == 0:
             continue
-        if stats["support"] < MIN_CLASS_SUPPORT:
+        matched_sup = stats["support"]
+        if not allow_subset and expected_human_counts is not None and matched_sup < exp_sup:
+            if exp_sup < MIN_CLASS_SUPPORT:
+                if matched_sup == 0:
+                    unchecked.append(
+                        f"per-class recall for {cls!r}: unchecked (0/{exp_sup} scored; support < {MIN_CLASS_SUPPORT})"
+                    )
+                else:
+                    unchecked.append(
+                        f"per-class recall for {cls!r}: unchecked (support={matched_sup}/{exp_sup} < {MIN_CLASS_SUPPORT})"
+                    )
+                continue
+            per_cls.setdefault(cls, stats)
+            if matched_sup == 0:
+                collapsed.append(cls)
+                class_cov_failures.append(
+                    f"per-class coverage/recall collapse: human class {cls!r} has 0/{exp_sup} items scored"
+                )
+                continue
+            if matched_sup / exp_sup < MIN_COVERAGE:
+                class_cov_failures.append(
+                    f"per-class coverage incomplete for {cls!r}: {matched_sup}/{exp_sup} "
+                    f"({matched_sup / exp_sup * 100:.1f}%) human-labeled items scored (need at least {int(MIN_COVERAGE * 100)}%)"
+                )
+            eff_recall = stats["tp"] / exp_sup
+            if min_class_recall is None:
+                if eff_recall <= 0.0:
+                    collapsed.append(cls)
+            elif eff_recall < min_class_recall:
+                collapsed.append(cls)
+            continue
+        if matched_sup == 0:
+            if allow_subset and exp_sup > 0:
+                unchecked.append(
+                    f"per-class recall for {cls!r}: unchecked (0/{exp_sup} human-labeled items evaluated in subset mode)"
+                )
+            continue
+        if matched_sup < MIN_CLASS_SUPPORT:
             unchecked.append(
-                f"per-class recall for {cls!r}: unchecked (support={stats['support']} < {MIN_CLASS_SUPPORT})"
+                f"per-class recall for {cls!r}: unchecked (support={matched_sup} < {MIN_CLASS_SUPPORT})"
             )
             continue
         if min_class_recall is None:
@@ -777,9 +942,20 @@ def _evaluate_categorical(matched, seed, *, min_class_recall=None, max_ece=None,
         reasons.append("no better than trivial: 95% interval of Cohen's kappa (or balanced accuracy over 1/K) "
                        "does not lie above chance")
 
-    if collapsed:
-        detail = ", ".join(f"{cls!r} ({per_cls[cls]['tp']}/{per_cls[cls]['support']} = {per_cls[cls]['recall']:.2f})"
-                           for cls in collapsed)
+    if class_cov_failures:
+        reasons.extend(class_cov_failures)
+    non_zero_omitted_collapsed = [
+        cls for cls in collapsed if per_cls[cls]["support"] > 0
+    ]
+    if non_zero_omitted_collapsed:
+        def _cls_detail(cls):
+            st = per_cls[cls]
+            exp = expected_human_counts.get(cls, st["support"]) if (expected_human_counts and not allow_subset) else st["support"]
+            eff = st["tp"] / exp if exp else 0.0
+            if exp != st["support"]:
+                return f"{cls!r} ({st['tp']}/{exp} = {eff:.2f} over expected, {st['tp']}/{st['support']} scored)"
+            return f"{cls!r} ({st['tp']}/{st['support']} = {st['recall']:.2f})"
+        detail = ", ".join(_cls_detail(cls) for cls in non_zero_omitted_collapsed)
         if min_class_recall is None:
             reasons.append(f"per-class recall collapse (0.00 recall): {detail}")
         else:
@@ -883,9 +1059,22 @@ def _evaluate_ordinal(matched, seed, *, max_ece=None):
     k_alpha_ord = krippendorff_alpha_ordinal(humans, scorers)
     k_alpha_int = krippendorff_alpha_interval(humans, scorers)
     try:
-        mae = sum(abs(h - s) / n for h, s in zip(humans, scorers))
-        med = _median(humans)
-        median_mae = sum(abs(h - med) / n for h in humans)
+        if all(isinstance(h, int) and isinstance(s, int) for h, s in zip(humans, scorers)):
+            mae = sum(abs(h - s) for h, s in zip(humans, scorers)) / n
+        else:
+            mae = sum(abs(h - s) / n for h, s in zip(humans, scorers))
+        if all(isinstance(h, int) for h in humans):
+            ordered = sorted(humans)
+            mid = n // 2
+            if n % 2:
+                med_int = ordered[mid]
+                median_mae = sum(abs(h - med_int) for h in humans) / n
+            else:
+                med_twice = ordered[mid - 1] + ordered[mid]
+                median_mae = sum(abs(2 * h - med_twice) for h in humans) / (2 * n)
+        else:
+            med = _median(humans)
+            median_mae = sum(abs(h - med) / n for h in humans)
     except OverflowError:
         raise SystemExit("Ordinal values overflow finite arithmetic when computing MAE") from None
     if not (math.isfinite(mae) and math.isfinite(median_mae)):
@@ -1002,7 +1191,7 @@ def _slice_key_map(item_ids, items_by_id, field):
 
 def _evaluate_slices(matched, items_by_id, slice_fields, resolved_kind, seed, *,
                      min_class_recall=None, max_ece=None, prob_requested=False,
-                     all_human_ids=None, allow_subset=False):
+                     all_human_ids=None, all_human_labels=None, allow_subset=False):
     results = {}
     failures = []
     unchecked = []
@@ -1019,6 +1208,9 @@ def _evaluate_slices(matched, items_by_id, slice_fields, resolved_kind, seed, *,
 
         key_for_id = _slice_key_map(enum_ids, items_by_id, field)
         expected_counts = collections.Counter(key_for_id[iid] for iid in enum_ids)
+        expected_ids_by_val = collections.defaultdict(list)
+        for iid in enum_ids:
+            expected_ids_by_val[key_for_id[iid]].append(iid)
         groups = collections.defaultdict(list)
         for entry in matched:
             groups[key_for_id[entry["id"]]].append(entry)
@@ -1054,8 +1246,16 @@ def _evaluate_slices(matched, items_by_id, slice_fields, resolved_kind, seed, *,
                 single_class = len(val_counts) < 2
                 non_modal = len(sub) - max(val_counts.values())
             else:
+                slice_exp_counts = (
+                    collections.Counter(
+                        _normal_category(all_human_labels[iid])
+                        for iid in expected_ids_by_val[val] if iid in all_human_labels
+                    )
+                    if all_human_labels is not None else None
+                )
                 _, sub_sum = _evaluate_categorical(
                     sub, sub_seed, min_class_recall=min_class_recall, max_ece=max_ece, prob_requested=prob_requested,
+                    expected_human_counts=slice_exp_counts, allow_subset=allow_subset,
                 )
                 single_class = len(sub_sum["human_counts"]) < 2
                 non_modal = len(sub) - max(sub_sum["human_counts"].values())
@@ -1283,8 +1483,11 @@ def _evaluate_swap(matched, swap_scores, seed, *, swap_mode="auto", max_flip_rat
 
     swapped_matched = [{"id": entry["id"], "human": h, "scorer": sc, "reason": None}
                        for (entry, h, _, _), sc in zip(paired, swps_canon)]
-    _, swapped_eval = _evaluate_categorical(swapped_matched, _derived_seed(seed, "swap_eval"),
-                                            min_class_recall=min_class_recall)
+    expected_swap_counts = collections.Counter(_normal_category(m["human"]) for m in matched)
+    _, swapped_eval = _evaluate_categorical(
+        swapped_matched, _derived_seed(seed, "swap_eval"),
+        min_class_recall=min_class_recall, expected_human_counts=expected_swap_counts, allow_subset=False,
+    )
 
     failures = []
     unchecked = [f"swap: {u}" for u in swapped_eval.get("unchecked", ())]

@@ -38,26 +38,39 @@ def _no_duplicate_keys(pairs):
     return out
 
 
-def _validate_json_values(obj):
-    if isinstance(obj, float):
-        if not math.isfinite(obj):
-            raise ValueError(f"non-finite JSON float {obj!r}")
-    elif isinstance(obj, str):
-        try:
-            obj.encode("utf-8")
-        except UnicodeEncodeError:
-            raise ValueError("string contains lone UTF-16 surrogate") from None
-    elif isinstance(obj, list):
-        for v in obj:
-            _validate_json_values(v)
-    elif isinstance(obj, dict):
-        for k, v in obj.items():
-            _validate_json_values(k)
-            _validate_json_values(v)
+MAX_JSON_DEPTH = 100
+
+
+def _validate_json_values(root_obj):
+    stack = [(root_obj, 0)]
+    while stack:
+        obj, depth = stack.pop()
+        if depth > MAX_JSON_DEPTH:
+            raise ValueError(f"JSON nesting exceeds maximum depth ({MAX_JSON_DEPTH})")
+        if isinstance(obj, float):
+            if not math.isfinite(obj):
+                raise ValueError(f"non-finite JSON float {obj!r}")
+        elif isinstance(obj, str):
+            try:
+                obj.encode("utf-8")
+            except UnicodeEncodeError:
+                raise ValueError("string contains lone UTF-16 surrogate") from None
+        elif isinstance(obj, list):
+            nxt = depth + 1
+            for item in obj:
+                stack.append((item, nxt))
+        elif isinstance(obj, dict):
+            nxt = depth + 1
+            for k, v in obj.items():
+                stack.append((k, nxt))
+                stack.append((v, nxt))
 
 
 def _loads_strict(text):
-    obj = json.loads(text, parse_constant=_reject_constant, object_pairs_hook=_no_duplicate_keys)
+    try:
+        obj = json.loads(text, parse_constant=_reject_constant, object_pairs_hook=_no_duplicate_keys)
+    except RecursionError:
+        raise ValueError("JSON nesting exceeds maximum recursion depth") from None
     _validate_json_values(obj)
     return obj
 
@@ -116,10 +129,12 @@ def _inspect_media(path, cache, expected_sha=None):
 def _walk_media(val, field, iid, folder, media_root, root, frozen, strict, pane_show, cache,
                 mkeys, mshas, seen_media, fails, warns, unchecked, *, top_level=True):
     if isinstance(val, dict) and ("media" in val or "file" in val):
-        # Top-level non-fields panes and chat attachment/content dicts are treated as real media refs (matching gold.check).
-        eff_strict = strict or (top_level and pane_show not in (None, "fields")) or (
-            pane_show == "chat" and set(val) <= {"file", "media", "alt", "caption", "label", "name", "type"}
-        )
+        # Top-level non-fields panes, all chat dicts with file/media, and bare {"file"|"media": str} refs are checked strictly.
+        bare_ref = set(val) <= {"file", "media"} and isinstance(val.get("file", val.get("media")), str)
+        eff_strict = strict or (pane_show == "chat") or (top_level and pane_show not in (None, "fields")) or (pane_show is None and bare_ref)
+        if "media" in val and "file" in val and eff_strict:
+            fails.append(_issue("corrupt_media", f"item {iid} ({field}): media dict cannot contain both 'file' and 'media'", id=iid, field=field))
+            return val
         expected_sha = None
         if "media" in val:
             raw = val["media"]
@@ -146,7 +161,7 @@ def _walk_media(val, field, iid, folder, media_root, root, frozen, strict, pane_
             path = p if p.is_absolute() else folder / p
             if not eff_strict:
                 try:
-                    if not (path.is_file() and path.resolve().is_relative_to(root)):
+                    if not path.is_file():
                         return {k: _walk_media(v, field, iid, folder, media_root, root, frozen, False, pane_show, cache,
                                                mkeys, mshas, seen_media, fails, warns, unchecked, top_level=False)
                                 for k, v in val.items()}
@@ -200,8 +215,8 @@ def _scan_items(path):
     for no, line in enumerate(lines, 1):
         if not line.strip():
             continue
-        if "\u2028" in line or "\u2029" in line:
-            fails.append(_issue("malformed_item", f"{path.name}:{no}: raw U+2028/U+2029 separator breaks JSONL line splitting; escape as \\u2028/\\u2029", line=no))
+        if len(line.splitlines()) > 1:
+            fails.append(_issue("malformed_item", f"{path.name}:{no}: raw Unicode line separator breaks JSONL line splitting; escape it in JSON", line=no))
             continue
         try:
             item = _loads_strict(line)
@@ -230,7 +245,7 @@ def _verify_manifest(files, media_root, cache, fails):
         return None
     fmap = manifest.get("files")
     media_list = manifest.get("media")
-    if (manifest.get("format") != 1 or not isinstance(fmap, dict)
+    if (type(manifest.get("format")) is not int or manifest.get("format") != 1 or not isinstance(fmap, dict)
             or not ({"task.toml", "items.jsonl"} <= set(fmap))
             or not isinstance(media_list, list) or not all(isinstance(m, str) for m in media_list)):
         fails.append(_issue("corrupt_manifest", "manifest.json missing valid format/files/media fields"))
@@ -264,8 +279,9 @@ def _verify_manifest(files, media_root, cache, fails):
             continue
         if actual != expected:
             fails.append(_issue("corrupt_manifest", f"frozen file {name} hash mismatch (expected {str(expected)[:12]}, got {actual[:12]})"))
+    manifest_resolved = (files / "manifest.json").resolve()
     for actual_path in sorted(files.rglob("*")):
-        if actual_path.is_file() and actual_path.name != "manifest.json":
+        if actual_path.is_file() and actual_path.resolve() != manifest_resolved:
             if actual_path.resolve() not in listed_resolved:
                 rel = actual_path.relative_to(files)
                 fails.append(_issue("corrupt_manifest", f"unlisted file in frozen version: {rel}"))
@@ -323,6 +339,8 @@ def _load_set(spec, cache, *, split_field=None, key_fields=None, allow_auto_spli
         for field in pane_fields:
             if field not in item:
                 fails.append(_issue("missing_field", f"item {iid}: missing pane field {field!r}", id=iid, field=field))
+            elif item[field] is None and pane_shows.get(field) in ("text", "markdown"):
+                fails.append(_issue("missing_field", f"item {iid}: pane field {field!r} is null", id=iid, field=field))
         norm, mshas = {}, []
         for field, val in item.items():
             pshow = pane_shows.get(field)
@@ -368,9 +386,10 @@ def _skew_entry(name, values, total_items, *, defined_classes=(), labeled_items=
 
 
 def _valid_label_shape(rec):
+    skip = rec.get("skip") if isinstance(rec, dict) else None
     return (isinstance(rec, dict) and isinstance(rec.get("item"), str) and isinstance(rec.get("labeller"), str)
             and isinstance(rec.get("revision"), int) and not isinstance(rec.get("revision"), bool) and rec["revision"] >= 1
-            and rec.get("skip") in (None, False, True) and (rec.get("skip") is True or isinstance(rec.get("answers"), dict)))
+            and (skip is None or isinstance(skip, bool)) and (skip is True or isinstance(rec.get("answers"), dict)))
 
 
 def _audit_labels(files, task, records, label_field=None):
@@ -386,6 +405,9 @@ def _audit_labels(files, task, records, label_field=None):
             lines = []
         for no, line in enumerate(lines, 1):
             if not line.strip():
+                continue
+            if len(line.splitlines()) > 1:
+                fails.append(_issue("invalid_label", f"labels.jsonl:{no}: raw Unicode line separator breaks JSONL line splitting", line=no))
                 continue
             try:
                 rec = _loads_strict(line)
@@ -438,11 +460,15 @@ def _audit_labels(files, task, records, label_field=None):
             unchecked.append(f"label_skew({q['id']}): skipped (question kind {q['kind']!r} is not discrete choice/scale)")
             continue
         qid = q["id"]
-        dclasses = (
-            [opt["value"] if isinstance(opt, dict) else opt for opt in q.get("options", [])]
-            if q["kind"] == "choice"
-            else list(range(q["range"][0], q["range"][1] + 1))
-        )
+        if q["kind"] == "choice":
+            dclasses = [opt["value"] if isinstance(opt, dict) else opt for opt in q.get("options", [])]
+        else:
+            lo, hi = q["range"][0], q["range"][1]
+            if hi - lo <= 1000:
+                dclasses = list(range(lo, hi + 1))
+            else:
+                dclasses = []
+                unchecked.append(f"absent_label_classes({qid}): unchecked (scale range span {hi - lo} > 1000)")
         for pane in (q["panes"] if gold.per_pane(q) else [None]):
             vals, lids = [], set()
             for (iid, _), rec in sorted(latest.items()):
@@ -522,6 +548,10 @@ def audit(spec, *, against=(), split_field=None, label_field=None, key_fields=()
         warns.append(_issue("missing_split", f"{missing_split} items have no valid value for split field {active_split!r}", field=active_split))
     if not active_split or len(split_counts) < 2:
         unchecked.append(f"split_leakage: unchecked ({'no split column' if not active_split else f'only {len(split_counts)} split'})")
+    if records and all(r["content_hash"] is None for r in records):
+        unchecked.append("content_leakage: unchecked (no non-split pane/key fields produced content hashes; pass --key-fields)")
+    elif len(primary["hash_fields"]) > 1 and not norm_keys and ((active_split and len(split_counts) >= 2) or against):
+        unchecked.append("per_pane_text_overlap: unchecked (multi-pane content hashed jointly; pass --key-fields FIELD to check one pane)")
 
     leaked = set()
     for ch, group in by_content.items():

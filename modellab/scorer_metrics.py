@@ -80,15 +80,17 @@ def kendall_tau_b(xs, ys):
     for i in range(n):
         xi, yi = xs[i], ys[i]
         for j in range(i + 1, n):
-            dx = xs[j] - xi
-            dy = ys[j] - yi
-            if dx == 0 and dy == 0:
+            xj, yj = xs[j], ys[j]
+            # Compare directly instead of subtracting so mixed int/float near 2**53 never rounds to 0.
+            sx = (1 if xj > xi else (-1 if xj < xi else 0))
+            sy = (1 if yj > yi else (-1 if yj < yi else 0))
+            if sx == 0 and sy == 0:
                 continue
-            if dx == 0:
+            if sx == 0:
                 ties_x += 1
-            elif dy == 0:
+            elif sy == 0:
                 ties_y += 1
-            elif (dx > 0 and dy > 0) or (dx < 0 and dy < 0):
+            elif sx == sy:
                 concordant += 1
             else:
                 discordant += 1
@@ -114,10 +116,23 @@ def cohen_kappa(humans, scorers):
 
 
 def _center_scale(humans, scorers):
-    """Center around pooled mean before scaling without overflowing near +/-1e308 or losing precision at 1e15."""
+    """Center around pooled mean before scaling without overflowing near +/-1e308 or losing precision at 2**60."""
     n = len(humans)
     if not all(_finite_real(v) for v in humans) or not all(_finite_real(v) for v in scorers):
         return None, None
+    # Exact integer shift preserves precision for huge integer offsets (e.g. 2**60 + i) before float conversion.
+    if all(type(v) is int for v in humans) and all(type(v) is int for v in scorers):
+        lo = min(min(humans), min(scorers))
+        hi = max(max(humans), max(scorers))
+        if lo == hi:
+            return None, None
+        mid = (lo + hi) // 2
+        h_int = [h - mid for h in humans]
+        s_int = [s - mid for s in scorers]
+        span = max(max(abs(v) for v in h_int), max(abs(v) for v in s_int))
+        if span == 0:
+            return None, None
+        return [v / span for v in h_int], [v / span for v in s_int]
     # Exact power-of-two pre-scale prevents overflow on values near 1e308 without mantissa rounding.
     max_abs = max(max(abs(float(h)) for h in humans), max(abs(float(s)) for s in scorers))
     if max_abs == 0.0 or not math.isfinite(max_abs):
@@ -259,21 +274,25 @@ def calibration_metrics(targets, probs, *, n_bins=10):
     if n == 0:
         return None
     for idx, (y, p) in enumerate(zip(targets, probs)):
-        if not _finite_real(y):
-            raise ValueError(f"calibration_metrics target[{idx}] is not a finite number: {y!r}")
+        if not _finite_real(y) or not (0.0 <= float(y) <= 1.0):
+            raise ValueError(f"calibration_metrics target[{idx}] must be finite in [0, 1]: {y!r}")
         if not _finite_real(p) or not (0.0 <= float(p) <= 1.0):
             raise ValueError(f"calibration_metrics prob[{idx}] must be finite in [0, 1]: {p!r}")
     targets = [float(y) for y in targets]
     probs = [float(p) for p in probs]
-    brier = sum((p - y) ** 2 for y, p in zip(targets, probs)) / n
-    mean_y = sum(targets) / n
-    baseline_brier = sum((mean_y - y) ** 2 for y in targets) / n
+    brier = math.fsum((p - y) ** 2 for y, p in zip(targets, probs)) / n
+    # Shift by min_y before computing target variance to avoid cancellation near 1.0 (e.g. 1.0 vs 1.0 - 2**-53).
+    min_y = min(targets)
+    dy = [y - min_y for y in targets]
+    mean_dy = math.fsum(dy) / n
+    baseline_brier = math.fsum((v - mean_dy) ** 2 for v in dy) / n
     if len(set(targets)) < 2 or baseline_brier <= 0.0:
         baseline_brier = 0.0
         brier_skill = None
     else:
-        brier_skill = 1.0 - brier / baseline_brier
-    overconfidence = sum(p - y for y, p in zip(targets, probs)) / n
+        raw_skill = 1.0 - brier / baseline_brier
+        brier_skill = raw_skill if math.isfinite(raw_skill) else None
+    overconfidence = math.fsum(p - y for y, p in zip(targets, probs)) / n
 
     bin_probs = [[] for _ in range(n_bins)]
     bin_targets = [[] for _ in range(n_bins)]
@@ -289,9 +308,9 @@ def calibration_metrics(targets, probs, *, n_bins=10):
         count = len(bin_probs[idx])
         if count == 0:
             continue
-        avg_p = sum(bin_probs[idx]) / count
-        avg_y = sum(bin_targets[idx]) / count
-        gap = abs(avg_p - avg_y)
+        avg_p = math.fsum(bin_probs[idx]) / count
+        avg_y = math.fsum(bin_targets[idx]) / count
+        gap = abs(math.fsum(p - y for p, y in zip(bin_probs[idx], bin_targets[idx])) / count)
         ece += (count / n) * gap
         if gap > mce:
             mce = gap

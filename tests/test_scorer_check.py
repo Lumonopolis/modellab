@@ -1244,10 +1244,16 @@ def test_planted_defect_mutation_battery_scorer_check_and_metrics(lab, tmp_path)
     km = scorer_check._slice_key_map(["0", "1", "2"], {"0": {"v": 1}, "1": {"v": "1"}, "2": {"v": "int:1"}}, "v")
     assert len(set(km.values())) == 3
 
-    sw_m = _matched([("a", "a")] * 30 + [("b", "b")] * 30 + [("tie", "tie")] * 5)
-    sw_drop = {f"i{k}": ("b" if k < 30 else ("a" if k < 60 else "a"), None) for k in range(64)}
-    _, sw_u = scorer_check.evaluate(sw_m, swap_scores=sw_drop, min_class_recall=1.0, seed=1)
+    # 4 'tie' items (< MIN_CLASS_SUPPORT) propagate unchecked; 5 'tie' items with any omitted fail closed!
+    sw_m4 = _matched([("a", "a")] * 30 + [("b", "b")] * 30 + [("tie", "tie")] * 4)
+    sw_all4 = {f"i{k}": ("b" if k < 30 else ("a" if k < 60 else "tie"), None) for k in range(64)}
+    _, sw_u = scorer_check.evaluate(sw_m4, swap_scores=sw_all4, min_class_recall=1.0, seed=1)
     assert any("swap: per-class recall for 'tie': unchecked" in u for u in sw_u["unchecked"])
+
+    sw_m5 = _matched([("a", "a")] * 30 + [("b", "b")] * 30 + [("tie", "tie")] * 5)
+    sw_omit_all5 = {f"i{k}": ("b" if k < 30 else "a", None) for k in range(60)}
+    _, sw_fail = scorer_check.evaluate(sw_m5, swap_scores=sw_omit_all5, min_class_recall=1.0, seed=1)
+    assert sw_fail["passed"] is False and "0/5" in sw_fail["reason"]
 
     int_cls = _matched([(k % 3, 2 if (k % 3) == 1 else (k % 3)) for k in range(60)])
     _, int_auto = scorer_check.evaluate(int_cls, seed=1)
@@ -1267,7 +1273,7 @@ def test_planted_defect_mutation_battery_scorer_check_and_metrics(lab, tmp_path)
          "--human", "verdict", "--to", str(tmp_path / "t-out")],
         capture_output=True, text=True,
     )
-    assert tampered_cli.returncode != 0 and "manifest verification" in tampered_cli.stderr
+    assert tampered_cli.returncode != 0 and "integrity verification" in tampered_cli.stderr
 
     # Invalid human labels on 10/20 items -> CLI fails closed (does NOT claim 100% coverage PASS!)
     bad_h = _make_image_set(tmp_path / "bad-h", n, labels_by_id={f"item-{i:02d}": ("pass" if i < 5 else ("fail" if i < 10 else "BOGUS")) for i in range(n)})
@@ -1281,6 +1287,120 @@ def test_planted_defect_mutation_battery_scorer_check_and_metrics(lab, tmp_path)
     assert r_bad_h.returncode == 1
     v_bh = json.loads(r_bad_h.stdout)
     assert v_bh["passed"] is False and "failed task schema validation" in v_bh["reason"]
+
+
+def test_scorer_check_pass3_convergence_regressions(lab, tmp_path):
+    _link_python_env(lab, "mlx")
+    sm = scorer_check.scorer_metrics
+
+    # 1. Precision at 2**60 (exact int centering, exact median_baseline_mae) and mixed float/int Kendall tau-b
+    base60 = 2**60
+    h60 = [base60 + i for i in range(6)]
+    s60 = [base60 + i for i in range(6)]
+    assert sm.weighted_kappa(h60, s60) == pytest.approx(1.0)
+    assert sm.krippendorff_alpha_interval(h60, s60) == pytest.approx(1.0)
+    _, sum60 = scorer_check.evaluate(
+        [{"id": f"i{k}", "human": h, "scorer": s, "reason": None} for k, (h, s) in enumerate(zip(h60, s60))],
+        kind="ordinal", seed=1,
+    )
+    assert sum60["metrics"]["median_baseline_mae"] == pytest.approx(1.5)
+    assert sm.kendall_tau_b([float(2**53), 2**53 + 1], [0, 1]) == pytest.approx(1.0)
+
+    # 2. calibration_metrics domain validation (y in [0,1]), tiny-variance shifted Brier skill, finite skill, ECE precision
+    with pytest.raises(ValueError, match=r"\[0, 1\]"):
+        sm.calibration_metrics([-0.1, 0.5], [0.5, 0.5])
+    with pytest.raises(ValueError, match=r"\[0, 1\]"):
+        sm.calibration_metrics([0.5, 1.5], [0.5, 0.5])
+    cal_shift = sm.calibration_metrics([1.0 - 1e-8, 1.0], [1.0 - 1e-8, 1.0])
+    assert cal_shift["baseline_brier"] > 0 and cal_shift["brier_skill"] == pytest.approx(1.0)
+    a_s, b_s = scorer_check._fmt_ece_pair(0.1 + 1e-11, 0.1)
+    assert a_s != b_s
+
+    # 3. Entirely omitted human class (5/55 omitted => 90.9% overall coverage) MUST fail closed!
+    all_humans = {f"i{k}": ("a" if k < 25 else ("b" if k < 50 else "c")) for k in range(55)}
+    m50 = [{"id": f"i{k}", "human": all_humans[f"i{k}"], "scorer": all_humans[f"i{k}"], "reason": None} for k in range(50)]
+    _, om_sum = scorer_check.evaluate(m50, min_class_recall=1.0, attempted_count=55, all_human_labels=all_humans, seed=1)
+    assert om_sum["passed"] is False and "0/5" in om_sum["reason"]
+
+    # 4. Colliding choice options ("A" vs "a") rejected cleanly; unknown item & null required answer caught even with valid co-labeller
+    col_set = tmp_path / "collide-opts"
+    col_set.mkdir()
+    (col_set / "task.toml").write_text(
+        '[[pane]]\nfield = "x"\nshow = "text"\n'
+        '[[question]]\nid = "q"\nkind = "choice"\noptions = ["A", "a", "B"]\n'
+    )
+    (col_set / "items.jsonl").write_text('{"id": "i0", "x": "hi"}\n')
+    with pytest.raises(SystemExit, match="collide"):
+        scorer_check.load_human_labels(col_set, gold.load_task(col_set), [{"id": "i0", "x": "hi"}], "q")
+
+    req_set = tmp_path / "req-null"
+    req_set.mkdir()
+    (req_set / "task.toml").write_text(
+        '[[pane]]\nfield = "x"\nshow = "text"\n'
+        '[[question]]\nid = "q"\nkind = "choice"\noptions = ["a", "b"]\n'
+    )
+    (req_set / "items.jsonl").write_text('{"id": "i0", "x": "hi"}\n')
+    (req_set / "labels.jsonl").write_text(
+        '{"item": "i0", "labeller": "u1", "revision": 1, "skip": false, "answers": {"q": "a"}}\n'
+        '{"item": "i0", "labeller": "u2", "revision": 1, "skip": false, "answers": {"q": null}}\n'
+        '{"item": "ghost", "labeller": "u1", "revision": 1, "skip": false, "answers": {"q": "a"}}\n'
+    )
+    _, _, _, req_ev = scorer_check.load_human_labels(req_set, gold.load_task(req_set), [{"id": "i0", "x": "hi"}], "q")
+    assert sum(e["status"] == "invalid_human" for e in req_ev) == 2
+
+    # 5. Swap auto-selection ignores --prob-field (ignore_fields applied before score/answer default)
+    sp = tmp_path / "swap-prob.jsonl"
+    sp.write_text('{"id": "i0", "score": 0.9, "pred": "b"}\n')
+    sw_scores, sw_src, _ = scorer_check.load_jsonl_scores(sp, ignore_fields=("score",))
+    assert sw_src.endswith(":pred") and sw_scores["i0"][0] == "b"
+
+    # 6. Unparseable .eval score string ("N/A" -> Inspect value_to_float 0.0) emits unscored, and overflow-safe epoch mean
+    ev_log = {
+        "path": "bad_str.eval", "scorers": ["judge"],
+        "rows": [
+            {"id": "i0", "epoch": 1, "error": None, "scores": {"judge": {"value": 0.0, "values": None, "raw": "N/A", "answer": None}}},
+            {"id": "i1", "epoch": 1, "error": None, "scores": {"judge": {"value": 1e308, "values": None, "raw": 1e308, "answer": None}}},
+            {"id": "i1", "epoch": 2, "error": None, "scores": {"judge": {"value": 1e308, "values": None, "raw": 1e308, "answer": None}}},
+        ],
+    }
+    ev_sc, _, ev_events = scorer_check.load_eval_scores(ev_log, use="score")
+    assert "i0" not in ev_sc and any(e["id"] == "i0" and e["status"] == "unscored" for e in ev_events)
+    assert ev_sc["i1"][0] == pytest.approx(1e308)
+
+    # 7. Human ties fail with honest human-consensus message (not "primary scorer coverage incomplete")
+    m_tie = _matched([("a", "a")] * 10 + [("b", "b")] * 10)
+    _, tie_sum = scorer_check.evaluate(m_tie, attempted_count=20, total_human_count=20, human_tie_count=10, seed=1)
+    assert tie_sum["passed"] is False and "human label consensus incomplete" in tie_sum["reason"]
+    assert "primary scorer coverage" not in tie_sum["reason"]
+
+    # 8. CLI: --swap="" rejected, duplicate JSON key in items.jsonl rejected, frozen set with omitted manifest media refused, deep JSON no crash
+    dup_set = tmp_path / "dup-items"
+    dup_set.mkdir()
+    (dup_set / "task.toml").write_text('[[pane]]\nfield = "x"\nshow = "text"\n')
+    (dup_set / "items.jsonl").write_text('{"id": "i0", "x": "a", "y": "a", "y": "b"}\n')
+    sc_dup = tmp_path / "sc_dup.jsonl"
+    sc_dup.write_text('{"id": "i0", "answer": "a"}\n')
+    r_dup = subprocess.run(
+        [sys.executable, "-S", CLI, "scorer", "check", str(sc_dup), "--set", str(dup_set),
+         "--human", "item:y", "--to", str(tmp_path / "dup-out")],
+        capture_output=True, text=True,
+    )
+    assert r_dup.returncode != 0 and "duplicate JSON key" in r_dup.stderr
+
+    r_empty_swap = subprocess.run(
+        [sys.executable, "-S", CLI, "scorer", "check", str(sc_dup), "--set", str(dup_set),
+         "--human", "item:y", "--swap", "", "--to", str(tmp_path / "sw-empty-out")],
+        capture_output=True, text=True,
+    )
+    assert r_empty_swap.returncode != 0 and "--swap path cannot be empty" in r_empty_swap.stderr
+
+    # Surrogate-safe _derived_seed and deep nesting in load_jsonl_scores
+    assert isinstance(scorer_check._derived_seed(1, "\ud800"), int)
+    deep_sc = tmp_path / "deep.jsonl"
+    deep_sc.write_text('{"id": "i0", "answer": "a", "x": ' + ("[" * 1200) + "1" + ("]" * 1200) + "}\n")
+    with pytest.raises(SystemExit, match="invalid JSON"):
+        scorer_check.load_jsonl_scores(deep_sc, field="answer")
+
 
 
 
