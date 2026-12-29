@@ -89,7 +89,24 @@ def _norm_for_hash(obj):
     if isinstance(obj, str):
         return unicodedata.normalize("NFC", obj)
     if isinstance(obj, dict):
-        return {unicodedata.normalize("NFC", str(k)): _norm_for_hash(v) for k, v in obj.items()}
+        normed = {}
+        seen_nfc = {}
+        collision = False
+        for k, v in obj.items():
+            raw_k = str(k)
+            nk = unicodedata.normalize("NFC", raw_k)
+            if nk in seen_nfc:
+                collision = True
+            seen_nfc[nk] = raw_k
+            normed[nk] = _norm_for_hash(v)
+        if collision:
+            return {
+                "__nfc_collision_dict__": sorted(
+                    [unicodedata.normalize("NFC", str(k)), str(k), _norm_for_hash(v)]
+                    for k, v in obj.items()
+                )
+            }
+        return normed
     if isinstance(obj, list):
         return [_norm_for_hash(v) for v in obj]
     return obj
@@ -129,9 +146,9 @@ def _inspect_media(path, cache, expected_sha=None):
 def _walk_media(val, field, iid, folder, media_root, root, frozen, strict, pane_show, cache,
                 mkeys, mshas, seen_media, fails, warns, unchecked, *, top_level=True):
     if isinstance(val, dict) and ("media" in val or "file" in val):
-        # Top-level non-fields panes, all chat dicts with file/media, and bare {"file"|"media": str} refs are checked strictly.
+        # Top-level non-fields panes, all chat dicts with file/media, and top-level bare {"file"|"media": str} refs are checked strictly.
         bare_ref = set(val) <= {"file", "media"} and isinstance(val.get("file", val.get("media")), str)
-        eff_strict = strict or (pane_show == "chat") or (top_level and pane_show not in (None, "fields")) or (pane_show is None and bare_ref)
+        eff_strict = strict or (pane_show == "chat") or (top_level and (pane_show not in (None, "fields") or bare_ref))
         if "media" in val and "file" in val and eff_strict:
             fails.append(_issue("corrupt_media", f"item {iid} ({field}): media dict cannot contain both 'file' and 'media'", id=iid, field=field))
             return val
@@ -147,7 +164,7 @@ def _walk_media(val, field, iid, folder, media_root, root, frozen, strict, pane_
             try:
                 if not path.resolve().is_relative_to(root):
                     warns.append(_issue("external_media_path", f"item {iid} ({field}): media {raw!r} resolves outside set folder", id=iid, field=field))
-            except (OSError, ValueError):
+            except (OSError, ValueError, RuntimeError):
                 pass
         else:
             raw = val["file"]
@@ -165,7 +182,7 @@ def _walk_media(val, field, iid, folder, media_root, root, frozen, strict, pane_
                         return {k: _walk_media(v, field, iid, folder, media_root, root, frozen, False, pane_show, cache,
                                                mkeys, mshas, seen_media, fails, warns, unchecked, top_level=False)
                                 for k, v in val.items()}
-                except (OSError, ValueError):
+                except (OSError, ValueError, RuntimeError):
                     return val
                 if frozen:
                     unchecked.append(f"frozen_nested_file({iid}.{field}): {raw!r} is outside manifest.json media inventory")
@@ -174,7 +191,7 @@ def _walk_media(val, field, iid, folder, media_root, root, frozen, strict, pane_
             try:
                 if not path.resolve().is_relative_to(root):
                     warns.append(_issue("external_media_path", f"item {iid} ({field}): path {raw!r} resolves outside set folder", id=iid, field=field))
-            except (OSError, ValueError):
+            except (OSError, ValueError, RuntimeError):
                 pass
         key, digest, err_kind, err_detail = _inspect_media(path, cache, expected_sha)
         if key:
@@ -264,7 +281,7 @@ def _verify_manifest(files, media_root, cache, fails):
         try:
             target = (files / name).resolve()
             inside = target.is_relative_to(files_root)
-        except (OSError, ValueError) as error:
+        except (OSError, ValueError, RuntimeError) as error:
             fails.append(_issue("corrupt_manifest", f"invalid manifest file path {name!r}: {error}"))
             continue
         if not inside:
@@ -310,7 +327,7 @@ def _load_set(spec, cache, *, split_field=None, key_fields=None, allow_auto_spli
     task = None
     try:
         task = gold.load_task(files)
-    except (gold.Invalid, FileNotFoundError, UnicodeDecodeError, OSError, TypeError, AttributeError, ValueError) as error:
+    except (gold.Invalid, FileNotFoundError, UnicodeDecodeError, OSError, TypeError, AttributeError, ValueError, RecursionError) as error:
         fails.append(_issue("invalid_task", str(error)))
     scanned, item_fails = _scan_items(files / "items.jsonl")
     fails.extend(item_fails)
@@ -322,7 +339,7 @@ def _load_set(spec, cache, *, split_field=None, key_fields=None, allow_auto_spli
             fails.append(_issue("invalid_split_field", "column 'split' exists but contains no valid non-empty string or integer values", field="split"))
     else:
         active_split = None
-    pane_fields, media_panes, pane_shows = [], set(), {}
+    pane_fields, media_panes, pane_shows, diff_against = [], set(), {}, set()
     for pane in (task["panes"] if task else ()):
         pane_fields.append(pane["field"])
         pane_shows[pane["field"]] = pane["show"]
@@ -330,6 +347,7 @@ def _load_set(spec, cache, *, split_field=None, key_fields=None, allow_auto_spli
             media_panes.add(pane["field"])
         if pane["show"] == "diff":
             pane_fields.append(pane["against"])
+            diff_against.add(pane["against"])
     pane_fields = list(dict.fromkeys(pane_fields))
     hash_fields = list(dict.fromkeys(key_fields)) if key_fields else pane_fields
     ignore = {"id"} | ({active_split} if active_split else set())
@@ -339,7 +357,7 @@ def _load_set(spec, cache, *, split_field=None, key_fields=None, allow_auto_spli
         for field in pane_fields:
             if field not in item:
                 fails.append(_issue("missing_field", f"item {iid}: missing pane field {field!r}", id=iid, field=field))
-            elif item[field] is None and pane_shows.get(field) in ("text", "markdown"):
+            elif item[field] is None and (pane_shows.get(field) in ("text", "markdown", "diff") or field in diff_against):
                 fails.append(_issue("missing_field", f"item {iid}: pane field {field!r} is null", id=iid, field=field))
         norm, mshas = {}, []
         for field, val in item.items():
@@ -386,10 +404,15 @@ def _skew_entry(name, values, total_items, *, defined_classes=(), labeled_items=
 
 
 def _valid_label_shape(rec):
-    skip = rec.get("skip") if isinstance(rec, dict) else None
-    return (isinstance(rec, dict) and isinstance(rec.get("item"), str) and isinstance(rec.get("labeller"), str)
+    if not isinstance(rec, dict):
+        return False
+    skip = rec.get("skip")
+    answers = rec.get("answers")
+    valid_skip = skip is None or isinstance(skip, bool)
+    valid_answers = (answers is None or isinstance(answers, dict)) if skip is True else isinstance(answers, dict)
+    return (isinstance(rec.get("item"), str) and isinstance(rec.get("labeller"), str)
             and isinstance(rec.get("revision"), int) and not isinstance(rec.get("revision"), bool) and rec["revision"] >= 1
-            and (skip is None or isinstance(skip, bool)) and (skip is True or isinstance(rec.get("answers"), dict)))
+            and valid_skip and valid_answers)
 
 
 def _audit_labels(files, task, records, label_field=None):
@@ -482,8 +505,17 @@ def _audit_labels(files, task, records, label_field=None):
             _add(_skew_entry(f"labels:{qid}" + (f":{pane}" if pane else ""), vals, total, defined_classes=dclasses, labeled_items=len(lids)),
                  warn_on_empty=has_labels_file)
     if label_field is not None:
-        vals = [json.dumps(v, sort_keys=True, ensure_ascii=False) if isinstance(v, (dict, list)) else str(v)
-                for r in records if (v := r["item"].get(label_field)) is not None and (not isinstance(v, str) or v.strip() != "")]
+        raw_vals = [v for r in records if (v := r["item"].get(label_field)) is not None and (not isinstance(v, str) or v.strip() != "")]
+        by_str = collections.defaultdict(set)
+        for v in raw_vals:
+            s = json.dumps(v, sort_keys=True, ensure_ascii=False) if isinstance(v, (dict, list)) else str(v)
+            by_str[s].add(type(v).__name__)
+        has_type_collision = any(len(tags) > 1 for tags in by_str.values())
+        vals = [
+            (f"{type(v).__name__}:" if has_type_collision else "")
+            + (json.dumps(v, sort_keys=True, ensure_ascii=False) if isinstance(v, (dict, list)) else str(v))
+            for v in raw_vals
+        ]
         if not vals and records:
             warns.append(_issue("missing_label_field", f"no items carry label field {label_field!r}", field=label_field))
         _add(_skew_entry(f"item:{label_field}", vals, total))

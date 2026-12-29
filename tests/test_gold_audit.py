@@ -578,4 +578,68 @@ def test_gold_audit_pass3_edge_hardening(tmp_path):
     assert ramb["passed"] is False and any(f["kind"] == "corrupt_media" for f in ramb["failures"])
 
 
+def test_gold_audit_pass4_convergence_regressions(tmp_path):
+    # 1. NFC dict key collision preserves both keys regardless of insertion order (no missed leakage, no false leakage)
+    nfc1 = tmp_path / "nfc-same"
+    _make_set(nfc1, [
+        {"id": "a", "split": "train", "x": {"\u00e9": 1, "e\u0301": 2}},
+        {"id": "b", "split": "test", "x": {"e\u0301": 2, "\u00e9": 1}},
+    ], task='[[pane]]\nfield = "x"\nshow = "fields"\n')
+    r_nfc1 = gold_audit.audit(nfc1)
+    assert r_nfc1["passed"] is False and any(f["kind"] == "split_content_leakage" for f in r_nfc1["failures"])
+
+    nfc2 = tmp_path / "nfc-diff"
+    _make_set(nfc2, [
+        {"id": "a", "split": "train", "x": {"\u00e9": 1, "e\u0301": 2}},
+        {"id": "b", "split": "test", "x": {"\u00e9": 2}},
+    ], task='[[pane]]\nfield = "x"\nshow = "fields"\n')
+    assert gold_audit.audit(nfc2)["passed"] is True
+
+    # 2. Missing bare {"file": ...} in fields pane, null diff pane, symlink loop, deep task.toml, mixed JSON label types, consistent skip/answers shape
+    fld = tmp_path / "fields-missing"
+    _make_set(fld, [{"id": "a", "m": {"file": "nope.png"}}], task='[[pane]]\nfield = "m"\nshow = "fields"\n')
+    assert gold_audit.audit(fld)["passed"] is False
+
+    dff = tmp_path / "diff-null"
+    _make_set(dff, [{"id": "a", "text": None, "ref": None}],
+              task='[[pane]]\nfield = "text"\nshow = "diff"\nagainst = "ref"\n')
+    rdff = gold_audit.audit(dff)
+    assert rdff["passed"] is False and sum(f["kind"] == "missing_field" for f in rdff["failures"]) == 2
+
+    sloop = tmp_path / "symlink-loop"
+    sloop.mkdir()
+    (sloop / "task.toml").write_text('[[pane]]\nfield = "image"\nshow = "image"\n')
+    (sloop / "loop.png").symlink_to(sloop / "loop.png")
+    (sloop / "items.jsonl").write_text('{"id": "a", "image": {"file": "loop.png"}}\n')
+    assert gold_audit.audit(sloop)["passed"] is False
+
+    dtoml = tmp_path / "deep-toml"
+    dtoml.mkdir()
+    (dtoml / "task.toml").write_text("a = " + "[" * 5000 + "]" * 5000 + "\n")
+    (dtoml / "items.jsonl").write_text('{"id": "a", "x": "ok"}\n')
+    rdt = gold_audit.audit(dtoml)
+    assert rdt["passed"] is False and any(f["kind"] == "invalid_task" for f in rdt["failures"])
+
+    mix_lbl = tmp_path / "mix-lbl"
+    _make_set(mix_lbl, [
+        {"id": "a", "x": "first", "y": 1},
+        {"id": "b", "x": "second", "y": "1"},
+    ], task='[[pane]]\nfield = "x"\nshow = "text"\n')
+    rmix = gold_audit.audit(mix_lbl, label_field="y")
+    assert len(rmix["label_skew"][0]["counts"]) == 2 and rmix["label_skew"][0]["normalized_entropy"] == pytest.approx(1.0)
+
+    # Consistent label shape: skip=true with answers=[] rejected; skip=null/answers=dict and skip=true/answers=null accepted
+    lbl_con = tmp_path / "lbl-shape"
+    _make_set(lbl_con, [{"id": "a", "x": "ok"}],
+              task='[[pane]]\nfield = "x"\nshow = "text"\n[[question]]\nid = "q"\nkind = "choice"\noptions = ["x", "y"]\n')
+    (lbl_con / "labels.jsonl").write_text('{"item": "a", "labeller": "b", "revision": 1, "skip": true, "answers": []}\n')
+    assert gold_audit.audit(lbl_con)["passed"] is False
+    (lbl_con / "labels.jsonl").write_text(
+        '{"item": "a", "labeller": "m1", "revision": 1, "skip": null, "answers": {"q": "x"}}\n'
+        '{"item": "a", "labeller": "m2", "revision": 1, "skip": true, "answers": null}\n'
+    )
+    assert gold_audit.audit(lbl_con)["passed"] is True
+
+
+
 

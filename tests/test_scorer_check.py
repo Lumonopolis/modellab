@@ -1402,6 +1402,115 @@ def test_scorer_check_pass3_convergence_regressions(lab, tmp_path):
         scorer_check.load_jsonl_scores(deep_sc, field="answer")
 
 
+def test_scorer_check_pass4_convergence_regressions(tmp_path):
+    sm = scorer_check.scorer_metrics
+
+    # 1. Distinct symbols ("!=" vs "=", ".5" vs "5") never collide; NFC Unicode and float/string 1.0 == "1.0" match
+    op_m = _matched([("!=", "="), ("=", "!="), ("x", "x")] * 10)
+    _, op_sum = scorer_check.evaluate(op_m, seed=1)
+    assert op_sum["passed"] is False and op_sum["metrics"]["agreement"] == pytest.approx(1 / 3)
+    dot_m = _matched([(".5", "5"), ("5", ".5"), ("x", "x")] * 10)
+    _, dot_sum = scorer_check.evaluate(dot_m, seed=1)
+    assert dot_sum["passed"] is False and dot_sum["metrics"]["agreement"] == pytest.approx(1 / 3)
+    # Colliding punctuation-stripped human labels in item: mode rejected cleanly
+    with pytest.raises(SystemExit, match="collide"):
+        scorer_check.evaluate(_matched([("yes.", "yes"), ("yes", "yes")] * 6), seed=1)
+
+    nfc_m = _matched([("caf\u00e9", "cafe\u0301"), ("tea", "tea")] * 10)
+    _, nfc_sum = scorer_check.evaluate(nfc_m, seed=1)
+    assert nfc_sum["passed"] is True and nfc_sum["metrics"]["agreement"] == pytest.approx(1.0)
+    flt_str = _matched([(1.0, "1.0"), (2.0, "2.0"), (3.0, "3.0")] * 6)
+    _, flt_sum = scorer_check.evaluate(flt_str, kind="categorical", seed=1)
+    assert flt_sum["passed"] is True and flt_sum["metrics"]["agreement"] == pytest.approx(1.0)
+
+    # 2. Exact rational mean prevents (1,1,5) vs (1,2,4) float drift -> constant human labels fail, perfect scorer gets 1.0,
+    #    identical 2**53+1 epochs stay exact, and 3x 1.797e308 stays finite!
+    eq_set = tmp_path / "eq-means"
+    eq_set.mkdir()
+    (eq_set / "task.toml").write_text('[[pane]]\nfield = "x"\nshow = "text"\n[[question]]\nid = "q"\nkind = "scale"\nrange = [1, 5]\n')
+    items12 = [{"id": f"i{k}", "x": "t"} for k in range(12)]
+    (eq_set / "items.jsonl").write_text("".join(json.dumps(it) + "\n" for it in items12))
+    recs = []
+    for k in range(12):
+        trip = (1, 1, 5) if k % 2 == 0 else (1, 2, 4)
+        for u, val in enumerate(trip):
+            recs.append(json.dumps({"item": f"i{k}", "labeller": f"u{u}", "revision": 1, "skip": False, "answers": {"q": val}}) + "\n")
+    (eq_set / "labels.jsonl").write_text("".join(recs))
+    h_const, _, _, _ = scorer_check.load_human_labels(eq_set, gold.load_task(eq_set), items12, "q")
+    assert len(set(h_const.values())) == 1
+    _, const_sum = scorer_check.evaluate(
+        [{"id": f"i{k}", "human": h_const[f"i{k}"], "scorer": 2 if k % 2 == 0 else 1, "reason": None} for k in range(12)],
+        kind="ordinal", seed=1,
+    )
+    assert const_sum["passed"] is False and "constant" in const_sum["reason"]
+
+    ep_big = {
+        "path": "big.eval", "scorers": ["s"],
+        "rows": [
+            {"id": "a", "epoch": 1, "error": None, "scores": {"s": {"value": 2**53 + 1, "values": None}}},
+            {"id": "a", "epoch": 2, "error": None, "scores": {"s": {"value": 2**53 + 1, "values": None}}},
+            {"id": "b", "epoch": 1, "error": None, "scores": {"s": {"value": 1.7976931348623157e308, "values": None}}},
+            {"id": "b", "epoch": 2, "error": None, "scores": {"s": {"value": 1.7976931348623157e308, "values": None}}},
+            {"id": "b", "epoch": 3, "error": None, "scores": {"s": {"value": 1.7976931348623157e308, "values": None}}},
+        ],
+    }
+    ep_sc, _, _ = scorer_check.load_eval_scores(ep_big, use="score")
+    assert ep_sc["a"][0] == 2**53 + 1 and ep_sc["b"][0] == pytest.approx(1.7976931348623157e308)
+
+    # 3. Exact calibration bin boundary, tiny-target brier_skill=1.0, exact sign-test 2**-1074
+    cal_edge = sm.calibration_metrics([0] + [1] * 9, [0.8999999999999999] + [0.9] * 9)
+    assert cal_edge["ece"] == pytest.approx(0.18, abs=1e-3) and cal_edge["mce"] == pytest.approx(0.9, abs=1e-3)
+    cal_tiny = sm.calibration_metrics([0, 1e-200], [0, 1e-200])
+    assert cal_tiny["brier_skill"] == pytest.approx(1.0)
+    assert sm.two_sided_sign_test_p(1075, 0) == pytest.approx(5e-324)
+
+    # 4. Mixed float/int at 2**53 + 1e308 median/MAE without overflow
+    mh = [float(2**53), 2**53 + 1]
+    assert sm.weighted_kappa(mh, mh[::-1]) == pytest.approx(-1.0)
+    assert sm.krippendorff_alpha_interval(mh, mh[::-1]) == pytest.approx(-0.5)
+    _, sum_mix = scorer_check.evaluate([{"id": "0", "human": mh[0], "scorer": mh[1]}, {"id": "1", "human": mh[1], "scorer": mh[0]}], kind="ordinal")
+    assert sum_mix["metrics"]["mae"] == pytest.approx(1.0) and sum_mix["metrics"]["median_baseline_mae"] == pytest.approx(0.5)
+    h_big = [1e308, 1.1e308, 1.2e308, 1.3e308, 1.4e308, 1.5e308]
+    _, sum_big = scorer_check.evaluate([{"id": str(i), "human": v, "scorer": v} for i, v in enumerate(h_big)], kind="ordinal", seed=1)
+    assert sum_big["passed"] is True and sum_big["metrics"]["mae"] == 0.0
+    _, sum_opp = scorer_check.evaluate([{"id": "0", "human": 1e308, "scorer": -1e308}, {"id": "1", "human": 0, "scorer": 0}], kind="ordinal")
+    assert sum_opp["metrics"]["mae"] == pytest.approx(1e308)
+
+    # 5. Underpowered slice still fails closed on per-class coverage; 6-item ordinal slice passes cleanly!
+    h22 = list("aaaaabbbbbaaaaaabbbbbb")
+    m21 = [{"id": str(i), "human": h22[i], "scorer": h22[i], "reason": None} for i in range(22) if i != 9]
+    _, under_sum = scorer_check.evaluate(
+        m21, all_human_labels={str(i): h22[i] for i in range(22)},
+        items_by_id={str(i): {"g": "x" if i < 10 else "y"} for i in range(22)},
+        slices_spec=["g"], attempted_count=22, seed=1,
+    )
+    assert under_sum["passed"] is False and under_sum["slices"]["g"]["x"]["status"] == "fail"
+
+    ord12 = [{"id": f"{g}{v}", "human": v, "scorer": v, "reason": None} for g in ("a", "b") for v in range(1, 7)]
+    _, ord_sl = scorer_check.evaluate(
+        ord12, kind="ordinal", slices_spec=["g"],
+        items_by_id={f"{g}{v}": {"g": g} for g in ("a", "b") for v in range(1, 7)}, seed=1,
+    )
+    assert ord_sl["passed"] is True and ord_sl["slices"]["g"]["a"]["status"] == "pass"
+
+    # 6. Recall / swap flip threshold precision never prints equal numbers; malformed epoch & consistent skip=null/answers=null
+    _, rec_msg = scorer_check.evaluate(_matched(list(zip("aaaaabbbbb", "baaaabbbbb"))), min_class_recall=0.8001, seed=1)
+    assert "0.8001" in rec_msg["reason"] and "0.8000" in rec_msg["reason"]
+    _, sw_msg = scorer_check.evaluate(
+        _matched(list(zip("aaaaabbbbb", "aaaaabbbbb"))),
+        swap_scores={f"i{i}": (c, None) for i, c in enumerate("abbbbaaaaa")},
+        max_flip_rate=0.09999, seed=1,
+    )
+    assert "0.09999" in sw_msg["reason"]
+    with pytest.raises(SystemExit, match="invalid epoch"):
+        scorer_check.load_eval_scores({"scorers": ["s"], "rows": [{"id": "a", "epoch": [], "error": None, "scores": {"s": {"value": 1, "values": None}}}]})
+    lp = tmp_path / "skip_ok.jsonl"
+    lp.write_text('{"item": "a", "labeller": "m1", "revision": 1, "skip": null, "answers": {"q": 1}}\n'
+                  '{"item": "a", "labeller": "m2", "revision": 1, "skip": true, "answers": null}\n')
+    assert len(scorer_check._validated_labels(lp)) == 2
+
+
+
 
 
 

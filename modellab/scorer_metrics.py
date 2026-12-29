@@ -5,6 +5,7 @@ and reuse independently.
 """
 
 import collections
+from fractions import Fraction
 import math
 
 POSITION_PAIRS = (
@@ -120,7 +121,7 @@ def _center_scale(humans, scorers):
     n = len(humans)
     if not all(_finite_real(v) for v in humans) or not all(_finite_real(v) for v in scorers):
         return None, None
-    # Exact integer shift preserves precision for huge integer offsets (e.g. 2**60 + i) before float conversion.
+    # Exact integer or rational shift preserves precision for huge/mixed integer offsets (e.g. 2**53 + i or 2**60 + i).
     if all(type(v) is int for v in humans) and all(type(v) is int for v in scorers):
         lo = min(min(humans), min(scorers))
         hi = max(max(humans), max(scorers))
@@ -133,6 +134,17 @@ def _center_scale(humans, scorers):
         if span == 0:
             return None, None
         return [v / span for v in h_int], [v / span for v in s_int]
+    if (any(type(v) is int and abs(v) >= (1 << 53) for v in humans)
+            or any(type(v) is int and abs(v) >= (1 << 53) for v in scorers)):
+        hf = [Fraction(v) for v in humans]
+        sf = [Fraction(v) for v in scorers]
+        lo = min(min(hf), min(sf))
+        hi = max(max(hf), max(sf))
+        if lo == hi:
+            return None, None
+        mid = (lo + hi) / 2
+        span = (hi - lo) / 2
+        return [float((v - mid) / span) for v in hf], [float((v - mid) / span) for v in sf]
     # Exact power-of-two pre-scale prevents overflow on values near 1e308 without mantissa rounding.
     max_abs = max(max(abs(float(h)) for h in humans), max(abs(float(s)) for s in scorers))
     if max_abs == 0.0 or not math.isfinite(max_abs):
@@ -286,18 +298,34 @@ def calibration_metrics(targets, probs, *, n_bins=10):
     dy = [y - min_y for y in targets]
     mean_dy = math.fsum(dy) / n
     baseline_brier = math.fsum((v - mean_dy) ** 2 for v in dy) / n
-    if len(set(targets)) < 2 or baseline_brier <= 0.0:
+    if len(set(targets)) < 2:
         baseline_brier = 0.0
         brier_skill = None
     else:
-        raw_skill = 1.0 - brier / baseline_brier
-        brier_skill = raw_skill if math.isfinite(raw_skill) else None
+        scale = max(abs(v - mean_dy) for v in dy)
+        if scale <= 0.0:
+            baseline_brier = 0.0
+            brier_skill = None
+        elif baseline_brier > 0.0:
+            raw_skill = 1.0 - brier / baseline_brier
+            brier_skill = raw_skill if math.isfinite(raw_skill) else None
+        else:
+            # Tiny non-constant targets whose squared deviations underflow float64 still have a well-defined skill ratio.
+            scaled_base = math.fsum(((v - mean_dy) / scale) ** 2 for v in dy) / n
+            scaled_brier = math.fsum(((p - y) / scale) ** 2 for y, p in zip(targets, probs)) / n
+            raw_skill = (1.0 - scaled_brier / scaled_base) if scaled_base > 0.0 else float("nan")
+            brier_skill = raw_skill if math.isfinite(raw_skill) else None
     overconfidence = math.fsum(p - y for y, p in zip(targets, probs)) / n
 
     bin_probs = [[] for _ in range(n_bins)]
     bin_targets = [[] for _ in range(n_bins)]
     for y, p in zip(targets, probs):
         idx = min(n_bins - 1, max(0, int(p * n_bins)))
+        pf = Fraction(p)
+        while idx > 0 and pf < Fraction(idx, n_bins):
+            idx -= 1
+        while idx < n_bins - 1 and pf >= Fraction(idx + 1, n_bins):
+            idx += 1
         bin_probs[idx].append(p)
         bin_targets[idx].append(y)
 
@@ -341,8 +369,11 @@ def two_sided_sign_test_p(pos_count, neg_count):
     if total == 0:
         return 1.0
     k = min(pos_count, neg_count)
-    tail = sum(math.comb(total, i) for i in range(k + 1)) / (2 ** total)
-    return min(1.0, 2.0 * tail)
+    num = sum(math.comb(total, i) for i in range(k + 1))
+    denom = 1 << total
+    if 2 * num >= denom:
+        return 1.0
+    return float(Fraction(2 * num, denom))
 
 
 def _split_position_prefix(label):

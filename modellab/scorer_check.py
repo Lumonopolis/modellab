@@ -14,10 +14,13 @@ Standard library only; visual sheets come from `look`.
 
 import collections
 import datetime
+from fractions import Fraction
 import hashlib
 import json
 import math
 import random
+import re
+import unicodedata
 from pathlib import Path
 
 from . import gold, report, scorer_metrics
@@ -40,6 +43,7 @@ MIN_CATEGORICAL_N = 8
 MIN_ORDINAL_N = 6
 MIN_CLASS_SUPPORT = 5
 MIN_SLICE_MINORITY = 6
+MIN_ORDINAL_SLICE_NON_MODAL = 4
 MIN_COVERAGE = 0.90
 MIN_POSITION_BIAS = 0.05
 MAX_OOV_SWAP_RATE = 0.05
@@ -94,12 +98,26 @@ def _check_surrogates(root_obj):
                 stack.append((v, nxt))
 
 
-def _fmt_ece_pair(actual, limit):
-    for digits in (3, 6, 9, 12):
+def _fmt_threshold_pair(actual, limit, *, min_digits=3):
+    for digits in tuple(d for d in (min_digits, 3, 6, 9, 12) if d >= min_digits):
         a, b = f"{actual:.{digits}f}", f"{limit:.{digits}f}"
         if a != b:
             return a, b
     return repr(actual), repr(limit)
+
+
+def _fmt_ece_pair(actual, limit):
+    return _fmt_threshold_pair(actual, limit, min_digits=3)
+
+
+def _exact_mean(values):
+    if len(values) == 1:
+        return values[0]
+    if all(type(v) is int for v in values):
+        total = sum(values)
+        if total % len(values) == 0:
+            return total // len(values)
+    return float(sum((Fraction(v) for v in values), Fraction(0)) / len(values))
 
 
 def _integer_like(value):
@@ -108,16 +126,33 @@ def _integer_like(value):
     )
 
 
-def _normal_category(value):
+_INT_DECIMAL_RE = re.compile(r"^[+-]?\d+\.0+$")
+
+
+def _base_category(value):
     if isinstance(value, (dict, list)) or value is None:
         raise SystemExit(f"Categorical label {value!r} must be a scalar (string, number, or boolean)")
     if isinstance(value, float) and not math.isfinite(value):
         raise SystemExit(f"Categorical label {value!r} is not finite")
     if isinstance(value, float) and value.is_integer():
         return str(int(value))
-    raw = str(value).strip()
-    normed = report.normal(value)
-    return normed if normed or not raw else raw.lower()
+    text = unicodedata.normalize("NFC", str(value)).strip()
+    if _INT_DECIMAL_RE.fullmatch(text):
+        return str(int(text.split(".", 1)[0]))
+    return text.lower()
+
+
+def _normal_category(value):
+    base = _base_category(value)
+    if not base:
+        return ""
+    stripped = base
+    while len(stripped) >= 2 and stripped[0] == stripped[-1] and stripped[0] in ("'", '"'):
+        stripped = stripped[1:-1].strip()
+    normed = stripped.rstrip(".!?,;:").strip()
+    if _INT_DECIMAL_RE.fullmatch(normed):
+        return str(int(normed.split(".", 1)[0]))
+    return normed if normed else stripped
 
 
 def _median(values):
@@ -125,7 +160,7 @@ def _median(values):
     mid = len(ordered) // 2
     if len(ordered) % 2:
         return ordered[mid]
-    return (ordered[mid - 1] + ordered[mid]) / 2.0
+    return float((Fraction(ordered[mid - 1]) + Fraction(ordered[mid])) / 2)
 
 
 def _derived_seed(base_seed, *parts):
@@ -152,14 +187,18 @@ def _validated_labels(path):
             _check_surrogates(record)
         except (ValueError, RecursionError) as error:
             raise SystemExit(f"{path}:{index}: invalid JSON ({error})") from None
+        skip_val = record.get("skip") if isinstance(record, dict) else None
+        ans_val = record.get("answers") if isinstance(record, dict) else None
+        valid_skip = skip_val is None or isinstance(skip_val, bool)
+        valid_answers = (ans_val is None or isinstance(ans_val, dict)) if skip_val is True else isinstance(ans_val, dict)
         if (not isinstance(record, dict)
                 or not isinstance(record.get("item"), str)
                 or not isinstance(record.get("labeller"), str)
                 or not isinstance(record.get("revision"), int)
                 or isinstance(record.get("revision"), bool)
                 or record["revision"] < 1
-                or not isinstance(record.get("skip", False), bool)
-                or not isinstance(record.get("answers", {}), dict)):
+                or not valid_skip
+                or not valid_answers):
             raise SystemExit(f"{path}:{index}: malformed label record")
         rev_key = (record["item"], record["labeller"], record["revision"])
         sig = (bool(record.get("skip")), record.get("answers"))
@@ -326,7 +365,7 @@ def load_human_labels(files, task, items, spec, *, labeller=None, requested_kind
             if not all(_finite_number(val) for val in values):
                 events.append({"id": item_id, "status": "invalid_human"})
                 continue
-            found[item_id] = values[0] if len(values) == 1 else sum(v / len(values) for v in values)
+            found[item_id] = _exact_mean(values)
         else:
             if any(isinstance(val, (dict, list)) or (isinstance(val, float) and not math.isfinite(val)) for val in values):
                 events.append({"id": item_id, "status": "invalid_human"})
@@ -495,7 +534,10 @@ def load_eval_scores(log, *, scorer=None, use="auto", hinted_kind=None):
     events = []
     for row in log["rows"]:
         item_id = str(row["id"])
-        epoch_key = (item_id, row["epoch"])
+        epoch_val = row.get("epoch")
+        if not isinstance(epoch_val, (int, str)) or isinstance(epoch_val, bool):
+            raise SystemExit(f"{log_name}: item {item_id!r} has invalid epoch {epoch_val!r}")
+        epoch_key = (item_id, epoch_val)
         if epoch_key in seen_epochs:
             raise SystemExit(f"{log_name}: duplicate (id, epoch) ({item_id!r}, {row['epoch']!r})")
         seen_epochs.add(epoch_key)
@@ -572,7 +614,7 @@ def load_eval_scores(log, *, scorer=None, use="auto", hinted_kind=None):
                 nums.append(r[1])
             if not nums:
                 continue
-            found[item_id] = (nums[0] if len(nums) == 1 else sum(v / len(nums) for v in nums), explanation)
+            found[item_id] = (_exact_mean(nums), explanation)
             continue
 
         def _pick_categorical(run, *, strict_answer=False):
@@ -620,7 +662,7 @@ def load_eval_scores(log, *, scorer=None, use="auto", hinted_kind=None):
                 nums.append(r[1])
             if not nums:
                 continue
-            found[item_id] = (nums[0] if len(nums) == 1 else sum(v / len(nums) for v in nums), explanation)
+            found[item_id] = (_exact_mean(nums), explanation)
         else:
             vals = []
             for r in runs:
@@ -817,6 +859,15 @@ def evaluate(matched, *, kind="auto", hinted_kind=None, seed=1,
 def _evaluate_categorical(matched, seed, *, min_class_recall=None, max_ece=None, prob_requested=False,
                           expected_human_counts=None, allow_subset=False):
     n = len(matched)
+    base_to_norm = collections.defaultdict(set)
+    for m in matched:
+        base_to_norm[_normal_category(m["human"])].add(_base_category(m["human"]))
+    if collisions := {k: sorted(v) for k, v in base_to_norm.items() if len(v) > 1}:
+        detail = ", ".join(f"{v} -> {k!r}" for k, v in sorted(collisions.items()))
+        raise SystemExit(
+            f"Distinct human labels collide under categorical normalization ({detail}); "
+            "clean or disambiguate labels before running scorer check"
+        )
     humans = [_normal_category(m["human"]) for m in matched]
     scorers = [_normal_category(m["scorer"]) for m in matched]
     agreement = sum(h == s for h, s in zip(humans, scorers)) / n
@@ -952,14 +1003,23 @@ def _evaluate_categorical(matched, seed, *, min_class_recall=None, max_ece=None,
             st = per_cls[cls]
             exp = expected_human_counts.get(cls, st["support"]) if (expected_human_counts and not allow_subset) else st["support"]
             eff = st["tp"] / exp if exp else 0.0
+            if min_class_recall is not None:
+                eff_s, _ = _fmt_threshold_pair(eff, min_class_recall, min_digits=2)
+            else:
+                eff_s = f"{eff:.2f}"
             if exp != st["support"]:
-                return f"{cls!r} ({st['tp']}/{exp} = {eff:.2f} over expected, {st['tp']}/{st['support']} scored)"
-            return f"{cls!r} ({st['tp']}/{st['support']} = {st['recall']:.2f})"
+                return f"{cls!r} ({st['tp']}/{exp} = {eff_s} over expected, {st['tp']}/{st['support']} scored)"
+            return f"{cls!r} ({st['tp']}/{st['support']} = {eff_s})"
         detail = ", ".join(_cls_detail(cls) for cls in non_zero_omitted_collapsed)
         if min_class_recall is None:
             reasons.append(f"per-class recall collapse (0.00 recall): {detail}")
         else:
-            reasons.append(f"per-class recall collapse (below {min_class_recall:.2f}): {detail}")
+            worst = max(
+                per_cls[cls]["tp"] / (expected_human_counts.get(cls, per_cls[cls]["support"]) if (expected_human_counts and not allow_subset) else per_cls[cls]["support"])
+                for cls in non_zero_omitted_collapsed
+            )
+            _, lim_s = _fmt_threshold_pair(worst, min_class_recall, min_digits=2)
+            reasons.append(f"per-class recall collapse (below {lim_s}): {detail}")
 
     if calibration is not None and calibration["n"] < n:
         missing_p_err = sum(1 for m, h, s in zip(matched, humans, scorers) if m.get("prob") is None and h != s)
@@ -1035,6 +1095,7 @@ def _evaluate_categorical(matched, seed, *, min_class_recall=None, max_ece=None,
         "confusion": confusion,
         "per_class": per_cls,
         "collapsed_classes": collapsed,
+        "class_coverage_failures": class_cov_failures,
         "unchecked": unchecked,
     }
     if reasons:
@@ -1059,22 +1120,13 @@ def _evaluate_ordinal(matched, seed, *, max_ece=None):
     k_alpha_ord = krippendorff_alpha_ordinal(humans, scorers)
     k_alpha_int = krippendorff_alpha_interval(humans, scorers)
     try:
-        if all(isinstance(h, int) and isinstance(s, int) for h, s in zip(humans, scorers)):
-            mae = sum(abs(h - s) for h, s in zip(humans, scorers)) / n
-        else:
-            mae = sum(abs(h - s) / n for h, s in zip(humans, scorers))
-        if all(isinstance(h, int) for h in humans):
-            ordered = sorted(humans)
-            mid = n // 2
-            if n % 2:
-                med_int = ordered[mid]
-                median_mae = sum(abs(h - med_int) for h in humans) / n
-            else:
-                med_twice = ordered[mid - 1] + ordered[mid]
-                median_mae = sum(abs(2 * h - med_twice) for h in humans) / (2 * n)
-        else:
-            med = _median(humans)
-            median_mae = sum(abs(h - med) / n for h in humans)
+        hf = [Fraction(h) for h in humans]
+        sf = [Fraction(s) for s in scorers]
+        mae = float(sum((abs(h - s) for h, s in zip(hf, sf)), Fraction(0)) / n)
+        ordered = sorted(hf)
+        mid = n // 2
+        med_f = ordered[mid] if (n % 2) else (ordered[mid - 1] + ordered[mid]) / 2
+        median_mae = float(sum((abs(h - med_f) for h in hf), Fraction(0)) / n)
     except OverflowError:
         raise SystemExit("Ordinal values overflow finite arithmetic when computing MAE") from None
     if not (math.isfinite(mae) and math.isfinite(median_mae)):
@@ -1280,18 +1332,22 @@ def _evaluate_slices(matched, items_by_id, slice_fields, resolved_kind, seed, *,
                 status = "insufficient"
                 note = f"only {len(sub)} items (need {min_n} to gate)"
                 unchecked.append(f"subgroup slice {field}={val}: unchecked ({note})")
-            elif single_class or non_modal < MIN_SLICE_MINORITY:
+            elif single_class or non_modal < (MIN_SLICE_MINORITY if resolved_kind == "categorical" else MIN_ORDINAL_SLICE_NON_MODAL):
                 sized_slices += 1
-                # Skewed slices with <MIN_SLICE_MINORITY non-majority items cannot pass a 95% bootstrap
+                min_non_modal = MIN_SLICE_MINORITY if resolved_kind == "categorical" else MIN_ORDINAL_SLICE_NON_MODAL
+                # Skewed slices with too few non-majority items cannot pass a 95% bootstrap
                 # even for a 100% oracle because P(all-majority draw) > 2.5%. Gate collapse, chance-level
-                # performance, recall, and calibration; mark non-failing slices unchecked.
+                # performance, per-class coverage/recall, and calibration; mark non-failing slices unchecked.
                 sub_reasons = []
                 if resolved_kind == "categorical":
                     recall_floor = min_class_recall if min_class_recall is not None else 0.5
                     if sub_sum["metrics"]["agreement"] < recall_floor:
+                        agg_s, flr_s = _fmt_threshold_pair(sub_sum["metrics"]["agreement"], recall_floor, min_digits=2)
                         sub_reasons.append(
-                            f"collapsed on skewed/single-class slice ({sub_sum['metrics']['agreement']:.2f} < {recall_floor:.2f})"
+                            f"collapsed on skewed/single-class slice ({agg_s} < {flr_s})"
                         )
+                    if sub_sum.get("class_coverage_failures"):
+                        sub_reasons.extend(sub_sum["class_coverage_failures"])
                     if sub_sum.get("collapsed_classes"):
                         sub_reasons.append(f"per-class recall collapse: {', '.join(sub_sum['collapsed_classes'])}")
                     if not single_class:
@@ -1326,7 +1382,7 @@ def _evaluate_slices(matched, items_by_id, slice_fields, resolved_kind, seed, *,
                     unchecked.append(f"subgroup slice {field}={val}: unchecked (single human class; collapse check only)")
                 else:
                     status = "underpowered"
-                    note = f"only {non_modal} non-majority items (need {MIN_SLICE_MINORITY} for bootstrap); no collapse detected"
+                    note = f"only {non_modal} non-majority items (need {min_non_modal} for bootstrap); no collapse detected"
                     unchecked.append(f"subgroup slice {field}={val}: unchecked (underpowered, {non_modal} non-majority items)")
             elif sub_sum["passed"]:
                 sized_slices += 1
@@ -1526,9 +1582,10 @@ def _evaluate_swap(matched, swap_scores, seed, *, swap_mode="auto", max_flip_rat
                 f"(95% CI {bias_ci[0]:+.3f} to {bias_ci[1]:+.3f}, sign-test p={pos_bias_p:.4f})"
             )
         if flip_rate > max_flip_rate:
+            flip_s, lim_s = _fmt_threshold_pair(flip_rate, max_flip_rate, min_digits=3)
             failures.append(
-                f"order-swap flip rate {flip_rate:.3f} (95% CI {flip_ci[0]:.3f} to {flip_ci[1]:.3f}) "
-                f"exceeds limit {max_flip_rate:.3f}"
+                f"order-swap flip rate {flip_s} (95% CI {flip_ci[0]:.3f} to {flip_ci[1]:.3f}) "
+                f"exceeds limit {lim_s}"
             )
         if not swapped_eval["passed"]:
             failures.append(f"swapped-order evaluation failed: {swapped_eval['reason']}")
