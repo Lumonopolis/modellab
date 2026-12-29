@@ -13,12 +13,12 @@ PS_HEADER = f"{'RUN':<21} {'STATE':<8} {'BUDGET':>7} {'NOW':>7} {'PEAK':>7} {'TI
 
 _TOP_HELP = """\
 usage: modellab [-h]
-                {run,serve,ps,wait,logs,stop,prune,env,models,fetch,gold,look,colour,report,forensics,scorer,label,host,guard} ...
+                {run,serve,ps,wait,logs,stop,prune,train-forensics,env,models,fetch,gold,look,colour,report,forensics,scorer,label,host,guard} ...
 
 modellab: run guarded jobs and manage environments on configured Macs.
 
 positional arguments:
-  {run,serve,ps,wait,logs,stop,prune,env,models,fetch,gold,look,colour,report,forensics,scorer,label,host,guard}
+  {run,serve,ps,wait,logs,stop,prune,train-forensics,env,models,fetch,gold,look,colour,report,forensics,scorer,label,host,guard}
     run                 run a command as a guarded job
     serve               serve a pulled model on 127.0.0.1 as a guarded job
     ps                  list runs
@@ -26,6 +26,7 @@ positional arguments:
     logs                print a run's output
     stop                stop a run (SIGTERM, then SIGKILL after a grace period)
     prune               remove old finished run folders and unused work folders
+    train-forensics     audit and compare training runs for pathologies (NaN, plateau, overfit, throttling, RAM ceiling)
     env                 manage environments
     models              pin, pull and locate models
     fetch               copy a remote run's folder (log, status, out/) to this Mac
@@ -257,7 +258,7 @@ def disk_floor(host):
 
 _EXPORTS = {
     "cli_jobs": ("SERVERS", "cmd_run", "submit", "report_start", "cmd_serve", "free_port", "cmd_ps",
-                 "run_record", "_ps_row", "cmd_wait", "cmd_logs", "cmd_stop", "cmd_prune"),
+                 "run_record", "_ps_row", "cmd_wait", "cmd_logs", "cmd_stop", "cmd_prune", "cmd_train_forensics"),
     "cli_eval": ("cmd_gold_check", "cmd_gold_audit", "cmd_gold_freeze", "cmd_look", "cmd_report",
                  "cmd_scorer_check", "cmd_colour", "cmd_label"),
     "cli_admin": ("cmd_env_sync", "cmd_models_add", "cmd_models_pull", "cmd_models_path",
