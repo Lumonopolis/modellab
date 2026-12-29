@@ -189,7 +189,7 @@ def _walk_media(val, field, iid, folder, media_root, root, frozen, strict, pane_
         # Top-level declared pane dicts (matching gold.media_path), direct chat message dicts, typed media blocks (e.g. {"type": "image", "file": ...}), and top-level bare refs are checked strictly.
         bare_ref = set(val) <= {"file", "media"} and isinstance(val.get("file", val.get("media")), str)
         top_pane_media = top_level and depth == 0 and pane_show is not None and isinstance(val.get("file", val.get("media")), str)
-        typed_media = (not in_tool_arg) and str(val.get("type") or "").strip().lower() in _TYPED_MEDIA_TYPES
+        typed_media = (not in_tool_arg) and str(val.get("type") or "").strip().lower() in _TYPED_MEDIA_TYPES and not isinstance(val.get("file"), dict)
         eff_strict = strict or (pane_show == "chat" and depth <= 1) or top_pane_media or typed_media or (top_level and (pane_show not in (None, "fields", "chat") or (pane_show != "chat" and bare_ref)))
         if in_tool_arg and not eff_strict:
             raw_arg = val.get("file") if isinstance(val.get("file"), str) else None

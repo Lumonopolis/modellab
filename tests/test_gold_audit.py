@@ -1262,3 +1262,26 @@ def test_gold_audit_pass7_convergence_regressions(tmp_path):
     with pytest.raises(gold.Invalid):
         gold.freeze(null_txt)
 
+    # 20. Post-e774349 P1 regressions (Codex + Claude):
+    #     (a) gold.check(folder, [outputs]) validates span labels against joined outputs, not stale base items
+    #     (b) OpenAI-format chat file block {"type":"file","file":{"filename":...,"file_data":...}} passes audit and freeze
+    span_out = tmp_path / "span-out"
+    span_out.mkdir()
+    (span_out / "task.toml").write_text('[[pane]]\nfield = "response"\nshow = "text"\n[[question]]\nid = "err"\nkind = "span"\npane = "response"\n')
+    (span_out / "items.jsonl").write_text('{"id": "a", "prompt": "Q"}\n')
+    (span_out / "out.jsonl").write_text('{"id": "a", "response": "London"}\n')
+    (span_out / "labels.jsonl").write_text('{"item": "a", "labeller": "h", "revision": 1, "answers": {"err": {"response": [{"start": 0, "end": 6, "text": "London"}]}}}\n')
+    assert gold.check(span_out, [span_out / "out.jsonl"]) == []
+    (span_out / "items.jsonl").write_text('{"id": "a", "response": "London"}\n')
+    (span_out / "out.jsonl").write_text('{"id": "a", "response": "Paris"}\n')
+    assert gold.check(span_out, [span_out / "out.jsonl"])
+
+    oai_chat = tmp_path / "oai-chat"
+    oai_chat.mkdir()
+    (oai_chat / "task.toml").write_text('[[pane]]\nfield = "chat"\nshow = "chat"\n')
+    (oai_chat / "items.jsonl").write_text('{"id": "d1", "chat": [{"role": "user", "content": [{"type": "file", "file": {"filename": "doc.pdf", "file_data": "data:application/pdf;base64,JVBERi0="}}]}]}\n')
+    assert gold_audit.audit(oai_chat)["passed"] is True
+    v_oai = gold.freeze(oai_chat)
+    assert gold_audit.audit(oai_chat / "versions" / v_oai)["passed"] is True
+
+

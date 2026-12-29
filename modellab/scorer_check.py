@@ -1055,7 +1055,7 @@ def load_eval_scores(log, *, scorer=None, use="auto", hinted_kind=None, human_vo
         elif is_grade_or_bin and (gmap := _ci_grade_map(norm_hv)) and all(isinstance(v, str) for v in gmap.values()):
             score_keep_raw_str = True
             score_raw_map = gmap
-        elif all_raw_non_num_str and (raw_vocab & norm_hv):
+        elif any_raw_non_num_str and (raw_vocab & norm_hv):
             score_keep_raw_str = True
     score_binary_majority = (not eff_ordinal) and (
         hinted_kind == "categorical"

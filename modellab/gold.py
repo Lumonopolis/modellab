@@ -572,7 +572,7 @@ def check(spec, outputs=()):
                         problems.append(f"item {item['id']}: {field} names a missing file {path}")
                     elif path is not None and path.stat().st_size == 0:
                         problems.append(f"item {item['id']}: {field} names an empty (0-byte) file {path}")
-    by_id = {item["id"]: item for item in items}
+    by_id = {item["id"]: item for item in joined}
     valid_records = []
     seen_revs = {}
     for number, record in enumerate(records, 1):
@@ -643,7 +643,7 @@ def freeze(folder):
             if str(value.get("type") or "").lower() == "tool_use":
                 return value
             is_chat_msg = in_chat and depth <= 1
-            is_typed_media = str(value.get("type") or "").strip().lower() in typed_media_types
+            is_typed_media = str(value.get("type") or "").strip().lower() in typed_media_types and not isinstance(value.get("file"), dict)
             if "file" in value and "media" in value and (
                 (in_pane and depth == 0) or is_chat_msg or in_chat_media or is_typed_media or set(value) <= media_dict_keys
             ):

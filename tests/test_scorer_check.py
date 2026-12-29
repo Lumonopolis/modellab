@@ -2703,3 +2703,16 @@ def test_scorer_check_pass7_convergence_regressions(tmp_path):
     _, abc_can = scorer_check.evaluate(abc_m, kind="categorical", swap_scores=abc_sw, swap_mode="canonical", seed=1)
     assert abc_can["passed"] is True and abc_can["swap"]["flip_rate"] == 0.0
 
+    # 26. Post-e774349 P1 regression (Codex): --use score preserves unseen categorical tokens ("other") alongside "0"/"1" human labels
+    oov_h = {str(i): str(i % 2) for i in range(40)}
+    oov_log = {
+        "path": "oov.eval", "scorers": ["judge"],
+        "rows": [{"id": str(i), "epoch": 1, "error": None,
+                  "scores": {"judge": {"values": None, "raw": ("other" if i < 6 else str(i % 2)), "value": (0.0 if i < 6 else float(i % 2)), "answer": None, "explanation": None}}} for i in range(40)],
+    }
+    oov_sc, _, oov_ev = scorer_check.load_eval_scores(oov_log, use="score", hinted_kind="categorical", human_labels=oov_h)
+    assert len(oov_sc) == 40 and not oov_ev
+    _, oov_sum = scorer_check.evaluate([{"id": k, "human": oov_h[k], "scorer": oov_sc[k][0]} for k in oov_h], kind="categorical", attempted_count=40, all_human_labels=oov_h, epoch_coverage=(40, 40), seed=1)
+    assert oov_sum["passed"] is True and oov_sum["metrics"]["agreement"] == pytest.approx(0.85)
+
+
