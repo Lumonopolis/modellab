@@ -2128,6 +2128,85 @@ def test_scorer_check_pass7_convergence_regressions(tmp_path):
     _, so_sum = scorer_check.evaluate(str_ord, kind="auto", seed=1)
     assert so_sum["passed"] is True and so_sum["kind"] == "ordinal"
 
+    # 15. Post-3e9fe00 audit regressions (Codex + Claude):
+    #     (a) 3-level partial credit (0/0.5/1) without answers against binary human targets aborts in --use auto
+    #     (b) answerless ordinal distance rubric (-abs(5-target)) against matching human targets aborts in --use auto
+    #     (c) constant judge whose targets ARE "correct"/"incorrect" aborts in --use auto (never false-green PASS)
+    #     (d) answerless C/I judge against yes/no human labels with unrelated reference targets PASSES in --use auto
+    #     (e) good/bad, y/n, and MCQ >=25% 'C' answers against C/I human grades PASS cleanly; yes/no target-correlated prose asks for --use
+    #     (f) stringified numeric human labels ("1".."5", "0"/"1" with probs) auto-resolve as ordinal (choice stays categorical)
+    pc3_h = {f"i{i}": i % 2 for i in range(20)}
+    pc3_vals = [0.0, 1.0, 0.5, 1.0] * 5
+    pc3_log = {
+        "path": "pc3.eval", "scorers": ["pc"],
+        "rows": [{"id": f"i{i}", "epoch": 1, "error": None, "targets": [str(i % 2)],
+                  "scores": {"pc": {"value": pc3_vals[i], "raw": pc3_vals[i], "values": None, "answer": None, "explanation": None}}} for i in range(20)],
+    }
+    with pytest.raises(SystemExit, match="--use score"):
+        scorer_check.load_eval_scores(pc3_log, use="auto", hinted_kind=None, human_labels=pc3_h)
+
+    dist_h = {f"i{i}": (i % 5) + 1 for i in range(20)}
+    dist_log = {
+        "path": "dist.eval", "scorers": ["d"],
+        "rows": [{"id": f"i{i}", "epoch": 1, "error": None, "targets": [str((i % 5) + 1)],
+                  "scores": {"d": {"value": float(-abs(5 - ((i % 5) + 1))), "raw": -abs(5 - ((i % 5) + 1)),
+                                   "values": None, "answer": None, "explanation": None}}} for i in range(20)],
+    }
+    with pytest.raises(SystemExit, match="--use score"):
+        scorer_check.load_eval_scores(dist_log, use="auto", hinted_kind=None, human_labels=dist_h)
+
+    ci_tgt_h = {f"i{i}": "correct" if i % 2 == 0 else "incorrect" for i in range(20)}
+    ci_tgt_log = {
+        "path": "cit.eval", "scorers": ["inc"],
+        "rows": [{"id": f"i{i}", "epoch": 1, "error": None, "targets": [ci_tgt_h[f"i{i}"]],
+                  "scores": {"inc": {"value": 1.0 if i % 2 == 0 else 0.0, "raw": "C" if i % 2 == 0 else "I",
+                                     "values": None, "answer": "I predict correct.", "explanation": None}}} for i in range(20)],
+    }
+    with pytest.raises(SystemExit, match="Ambiguous .eval log"):
+        scorer_check.load_eval_scores(ci_tgt_log, use="auto", hinted_kind="categorical", human_labels=ci_tgt_h)
+
+    ansless_yn_h = {f"i{i}": "yes" if i % 2 == 0 else "no" for i in range(20)}
+    ansless_yn_log = {
+        "path": "ayn.eval", "scorers": ["judge"],
+        "rows": [{"id": f"i{i}", "epoch": 1, "error": None, "targets": [f"Reference {i}"],
+                  "scores": {"judge": {"value": 1.0 if i % 2 == 0 else 0.0, "raw": "C" if i % 2 == 0 else "I",
+                                       "values": None, "answer": None, "explanation": "ok"}}} for i in range(20)],
+    }
+    ayn_sc, _, _ = scorer_check.load_eval_scores(ansless_yn_log, use="auto", hinted_kind="categorical", human_labels=ansless_yn_h)
+    _, ayn_sum = scorer_check.evaluate([{"id": k, "human": ansless_yn_h[k], "scorer": ayn_sc[k][0]} for k in ansless_yn_h], kind="categorical", seed=1)
+    assert ayn_sum["passed"] is True and ayn_sum["metrics"]["agreement"] == pytest.approx(1.0)
+
+    gb_h = {f"i{i}": "good" if i % 2 == 0 else "bad" for i in range(20)}
+    gb_log = {
+        "path": "gb.eval", "scorers": ["mg"],
+        "rows": [{"id": f"i{i}", "epoch": 1, "error": None, "targets": [f"Ref {i}"],
+                  "scores": {"mg": {"value": 1.0 if i % 2 == 0 else 0.0, "raw": "C" if i % 2 == 0 else "I",
+                                    "values": None, "answer": f"Detailed prose answer {i}", "explanation": None}}} for i in range(20)],
+    }
+    gb_sc, _, _ = scorer_check.load_eval_scores(gb_log, use="auto", hinted_kind="categorical", human_labels=gb_h)
+    _, gb_sum = scorer_check.evaluate([{"id": k, "human": gb_h[k], "scorer": gb_sc[k][0]} for k in gb_h], kind="categorical", seed=1)
+    assert gb_sum["passed"] is True
+
+    mcq_c25_h = {f"i{i}": "C" if i % 2 == 0 else "I" for i in range(40)}
+    mcq_c25_log = {
+        "path": "m25.eval", "scorers": ["mg"],
+        "rows": [{"id": f"i{i}", "epoch": 1, "error": None, "targets": ["ABCD"[i % 4]],
+                  "scores": {"mg": {"value": 1.0 if i % 2 == 0 else 0.0, "raw": "C" if i % 2 == 0 else "I",
+                                    "values": None, "answer": "ABCD"[i % 4], "explanation": None}}} for i in range(40)],
+    }
+    m25_sc, _, _ = scorer_check.load_eval_scores(mcq_c25_log, use="auto", hinted_kind="categorical", human_labels=mcq_c25_h)
+    _, m25_sum = scorer_check.evaluate([{"id": k, "human": mcq_c25_h[k], "scorer": m25_sc[k][0]} for k in mcq_c25_h], kind="categorical", seed=1)
+    assert m25_sum["passed"] is True
+
+    str_h_ord = [{"id": f"i{i}", "human": str((i % 5) + 1), "scorer": (i % 5) + 1 + (0.2 if i % 2 else -0.2), "reason": None} for i in range(40)]
+    _, sho_sum = scorer_check.evaluate(str_h_ord, kind="auto", seed=1)
+    assert sho_sum["passed"] is True and sho_sum["kind"] == "ordinal"
+    _, sho_exp = scorer_check.evaluate(str_h_ord, kind="ordinal", seed=1)
+    assert sho_exp["passed"] is True
+    str_h_prob = [{"id": f"i{i}", "human": str(i % 2), "scorer": 0.85 if i % 2 else 0.15, "reason": None} for i in range(40)]
+    _, shp_sum = scorer_check.evaluate(str_h_prob, kind="auto", seed=1)
+    assert shp_sum["passed"] is True and shp_sum["kind"] == "ordinal"
+
 
 
 

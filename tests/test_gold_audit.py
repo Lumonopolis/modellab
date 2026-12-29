@@ -916,6 +916,40 @@ def test_gold_audit_pass7_convergence_regressions(tmp_path):
     r_tr = gold_audit.audit(tr_dir)
     assert r_tr["passed"] is False and any(f["kind"] == "split_media_leakage" for f in r_tr["failures"])
 
+    # 9. Post-3e9fe00 freeze regressions (Codex + Claude):
+    #    (a) freeze preserves extra media metadata (caption, width, height);
+    #    (b) freeze recursively freezes nested media lists/chat refs and populates manifest;
+    #    (c) freeze escapes U+2028/U+2029/U+0085 so items.jsonl stays readable;
+    #    (d) plain metadata {"media": "newspaper", "year": 2020} does NOT enter manifest.media!
+    fz_dir = tmp_path / "fz-hard"
+    fz_dir.mkdir()
+    (fz_dir / "front.jpg").write_bytes(b"\xff\xd8\xff\xe0" + b"a" * 32)
+    (fz_dir / "back.jpg").write_bytes(b"\xff\xd8\xff\xe0" + b"b" * 32)
+    (fz_dir / "task.toml").write_text(
+        '[[pane]]\nfield = "image"\nshow = "image"\n'
+        '[[pane]]\nfield = "images"\nshow = "fields"\n'
+        '[[pane]]\nfield = "text"\nshow = "text"\n'
+    )
+    (fz_dir / "items.jsonl").write_text(
+        json.dumps({
+            "id": "x1",
+            "image": {"file": "front.jpg", "caption": "Fracture visible", "width": 1024, "height": 768},
+            "images": [{"file": "front.jpg", "label": "front"}, {"file": "back.jpg", "label": "back"}],
+            "text": "first\u2028second\u2029third\u0085end",
+            "source": {"media": "newspaper", "year": 2020},
+        }) + "\n"
+    )
+    ver_fz = gold.freeze(fz_dir)
+    fz_items = gold.read_items(fz_dir / "versions" / ver_fz / "items.jsonl")
+    assert fz_items[0]["image"]["caption"] == "Fracture visible" and fz_items[0]["image"]["width"] == 1024
+    assert "media" in fz_items[0]["images"][0] and fz_items[0]["images"][0]["label"] == "front"
+    assert "media" in fz_items[0]["images"][1] and fz_items[0]["text"] == "first\u2028second\u2029third\u0085end"
+    assert fz_items[0]["source"] == {"media": "newspaper", "year": 2020}
+    manifest = json.loads((fz_dir / "versions" / ver_fz / "manifest.json").read_text())
+    assert len(manifest["media"]) == 2 and "newspaper" not in manifest["media"]
+    assert gold_audit.audit(fz_dir / "versions" / ver_fz)["passed"] is True
+    assert gold_audit.audit(fz_dir)["passed"] is True
+
 
 
 

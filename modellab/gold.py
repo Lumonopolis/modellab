@@ -431,9 +431,18 @@ def _marks(question, marks, display, text):
 
 # Items and labels
 
+def _dumps_jsonl(obj):
+    return (
+        json.dumps(obj, ensure_ascii=False)
+        .replace("\u2028", "\\u2028")
+        .replace("\u2029", "\\u2029")
+        .replace("\u0085", "\\u0085")
+    )
+
+
 def read_items(path):
     items, seen = [], set()
-    for number, line in enumerate(Path(path).read_text().splitlines(), 1):
+    for number, line in enumerate(Path(path).read_text(encoding="utf-8").split("\n"), 1):
         if not line.strip():
             continue
         try:
@@ -455,7 +464,9 @@ def read_labels(path):
     if not path.exists():
         return []
     records = []
-    for number, line in enumerate(path.read_text().splitlines(), 1):
+    for number, line in enumerate(path.read_text(encoding="utf-8").split("\n"), 1):
+        if not line.strip():
+            continue
         try:
             records.append(json.loads(line))
         except json.JSONDecodeError as error:
@@ -565,19 +576,52 @@ def freeze(folder):
         pane["against"] for pane in task["panes"] if pane["show"] == "diff"
     }
     media_dict_keys = {"file", "media", "alt", "caption", "label", "title", "type", "mime", "mime_type", "role", "width", "height"}
+    skip_arg_keys = {"arguments", "args", "function_call", "tool_calls"}
+
+    def _freeze_value(value, item_id, *, in_pane, top_level=False):
+        if isinstance(value, dict):
+            if "file" in value and isinstance(value["file"], str) and (
+                (in_pane and top_level) or set(value) <= media_dict_keys
+            ):
+                src = media_path(folder, value)
+                if src is None or not src.is_file():
+                    raise Invalid(f"item {item_id}: missing media file {value['file']!r}")
+                stored = _store(folder, src)
+                return {**{k: v for k, v in value.items() if k != "file"}, "media": stored}
+            return {
+                k: (v if k in skip_arg_keys else _freeze_value(v, item_id, in_pane=in_pane))
+                for k, v in value.items()
+            }
+        if isinstance(value, list):
+            return [_freeze_value(v, item_id, in_pane=in_pane) for v in value]
+        return value
+
+    def _collect_media(value, out):
+        if isinstance(value, dict):
+            if isinstance(value.get("media"), str) and MEDIA.fullmatch(value["media"]):
+                out.add(value["media"])
+            for v in value.values():
+                _collect_media(v, out)
+        elif isinstance(value, list):
+            for v in value:
+                _collect_media(v, out)
+
     items = read_items(folder / "items.jsonl")
     for item in items:
         for field, value in list(item.items()):
-            if isinstance(value, dict) and "file" in value and (field in pane_fields or set(value) <= media_dict_keys):
-                item[field] = {"media": _store(folder, media_path(folder, value))}
-    _write(folder / "items.jsonl", "".join(json.dumps(item, ensure_ascii=False) + "\n" for item in items))
+            if field != "id":
+                item[field] = _freeze_value(value, item["id"], in_pane=(field in pane_fields), top_level=True)
+    serialized = "".join(_dumps_jsonl(item) + "\n" for item in items)
+    _write(folder / "items.jsonl", serialized)
     names = ["task.toml", "items.jsonl"] + [name for name in ("labels.jsonl",) if (folder / name).exists()]
     extra = [task["instructions"]] if task["instructions"] else []
     for files in task["plugins"].get("kinds", {}).values():
         extra += list(files.values())
     extra += list(task["plugins"].get("displays", {}).values())
-    media = sorted({value["media"] for item in items for value in item.values()
-                    if isinstance(value, dict) and "media" in value})
+    media_set = set()
+    for item in items:
+        _collect_media(item, media_set)
+    media = sorted(media_set)
     content = {"format": 1, "files": {name: _sha(folder / name) for name in names + extra}, "media": media}
     version = hashlib.sha256(json.dumps(content, sort_keys=True).encode()).hexdigest()[:16]
     target = folder / "versions" / version
