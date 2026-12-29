@@ -266,6 +266,8 @@ def _need(table, key, kind, where):
 
 
 def _inside(folder, relative, where):
+    if Path(relative).is_absolute():
+        raise Invalid(f"{where}: {relative!r} must be a relative path inside the set")
     path = (folder / relative).resolve()
     if not path.is_relative_to(folder.resolve()) or not path.is_file():
         raise Invalid(f"{where}: {relative!r} must be a file inside the set")
@@ -561,6 +563,8 @@ def check(spec, outputs=()):
                         problems.append(f"item {item['id']}: {field} ({pane['show']} pane) must be a {{file}} or {{media}} reference")
                     elif path is not None and not path.is_file():
                         problems.append(f"item {item['id']}: {field} names a missing file {path}")
+                    elif path is not None and path.stat().st_size == 0:
+                        problems.append(f"item {item['id']}: {field} names an empty (0-byte) file {path}")
     by_id = {item["id"]: item for item in items}
     valid_records = []
     seen_revs = {}
@@ -586,9 +590,13 @@ def check(spec, outputs=()):
 
 
 def _record_shape(record):
+    skip = record.get("skip") if isinstance(record, dict) else None
+    rev = record.get("revision") if isinstance(record, dict) else None
     return (isinstance(record, dict) and isinstance(record.get("item"), str)
-            and isinstance(record.get("labeller"), str) and isinstance(record.get("revision"), int)
-            and record["revision"] >= 1 and (record.get("skip") is True or isinstance(record.get("answers"), dict)))
+            and isinstance(record.get("labeller"), str)
+            and isinstance(rev, int) and not isinstance(rev, bool) and rev >= 1
+            and (skip is None or isinstance(skip, bool))
+            and (skip is True or isinstance(record.get("answers"), dict)))
 
 
 def join(items, outputs, bases):
@@ -681,7 +689,7 @@ def freeze(folder):
     media = sorted(media_set)
     for mname in media:
         mpath = folder / "media" / mname
-        if not mpath.is_file() or _sha(mpath) != mname.split(".", 1)[0]:
+        if not mpath.is_file() or mpath.stat().st_size == 0 or _sha(mpath) != mname.split(".", 1)[0]:
             raise Invalid(f"corrupt or missing media file {mname!r} in media/")
     import shutil
     staging = folder / "versions" / f".freeze-{os.getpid()}-{time.time_ns()}"
@@ -689,7 +697,12 @@ def freeze(folder):
         # Stage files first and hash the staged bytes so concurrent appends to labels.jsonl cannot desync manifest and files.
         for name in names + extra:
             (staging / name).parent.mkdir(parents=True, exist_ok=True)
-            (staging / name).write_bytes((folder / name).read_bytes())
+            if name == "labels.jsonl":
+                ltext = (folder / name).read_text(encoding="utf-8")
+                ltext = ltext.replace("\u2028", "\\u2028").replace("\u2029", "\\u2029").replace("\u0085", "\\u0085")
+                (staging / name).write_text(ltext, encoding="utf-8")
+            else:
+                (staging / name).write_bytes((folder / name).read_bytes())
         content = {"format": 1, "files": {name: _sha(staging / name) for name in names + extra}, "media": media}
         version = hashlib.sha256(json.dumps(content, sort_keys=True).encode()).hexdigest()[:16]
         target = folder / "versions" / version
@@ -727,6 +740,8 @@ def freeze(folder):
 
 
 def _store(folder, source):
+    if source.stat().st_size == 0:
+        raise Invalid(f"media file {source} is empty (0 bytes)")
     digest = _sha(source)
     ext = source.suffix.lower()
     name = f"{digest}{ext}" if re.fullmatch(r"\.[a-z0-9]{1,8}", ext) else f"{digest}.bin"
@@ -734,7 +749,7 @@ def _store(folder, source):
         raise Invalid(f"cannot generate valid media name for {source}")
     target = folder / "media" / name
     if target.exists():
-        if _sha(target) != digest:
+        if target.stat().st_size == 0 or _sha(target) != digest:
             raise Invalid(f"existing media file {name!r} is corrupt (hash mismatch)")
     else:
         import subprocess

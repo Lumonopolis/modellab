@@ -728,13 +728,15 @@ def load_eval_scores(log, *, scorer=None, use="auto", hinted_kind=None, human_vo
 
     th_pairs = []
     if human_labels:
+        seen_th_ids = set()
         for row in log.get("rows", []):
             iid = str(row["id"])
-            if iid not in human_labels:
+            if iid not in human_labels or iid in seen_th_ids:
                 continue
             ts = row.get("targets") if isinstance(row.get("targets"), list) else ([row["target"]] if row.get("target") is not None else [])
             ts = [_normal_category(t) for t in ts if isinstance(t, (str, int, float, bool)) and str(t).strip() != ""]
             if ts:
+                seen_th_ids.add(iid)
                 th_pairs.append((tuple(sorted(ts)), _normal_category(human_labels[iid])))
     target_dep = 0.0
     if len(th_pairs) >= 4:
@@ -857,25 +859,38 @@ def load_eval_scores(log, *, scorer=None, use="auto", hinted_kind=None, human_vo
                     "pass --use score (to validate the grader) or --use answer (to validate the model completion)"
                 )
             # Semantic ambiguity check independent of scorer name: if C/I grades AND parsed answers both match human labels,
-            # reject when C/I grades contradict target-matching (e.g. custom rubric with constant target or C on answer != target).
-            if not is_model_graded and is_letter_grade_only and ans_match_rate >= 0.50 and ci_map and all_targets:
-                grade_contradicts_target = (not target_matches_human_vocab) or (len(target_vocab) < len(norm_hv))
-                if not grade_contradicts_target:
+            # reject when C/I grades contradict target equality (or disagree with parsed answers when targets are absent).
+            if not is_model_graded and is_letter_grade_only and ans_match_rate >= 0.50 and ci_map:
+                if all_targets:
+                    grade_contradicts_target = (not target_matches_human_vocab) or (len(target_vocab) < len(norm_hv))
+                    if not grade_contradicts_target:
+                        for row in log.get("rows", []):
+                            sc_r = row["scores"].get(name) if isinstance(row.get("scores"), dict) else None
+                            if not sc_r:
+                                continue
+                            rv_n = _normal_category(sc_r.get("raw")) if sc_r.get("raw") not in (None, "") else ""
+                            av_n = _normal_category(sc_r.get("answer")) if sc_r.get("answer") not in (None, "") else ""
+                            ts_r = row.get("targets") if isinstance(row.get("targets"), list) else ([row["target"]] if row.get("target") is not None else [])
+                            ts_n = {_normal_category(t) for t in ts_r if isinstance(t, (str, int, float, bool)) and str(t).strip() != ""}
+                            if rv_n == "c" and av_n and ts_n and av_n not in ts_n:
+                                grade_contradicts_target = True
+                                break
+                else:
+                    grade_contradicts_target = False
                     for row in log.get("rows", []):
                         sc_r = row["scores"].get(name) if isinstance(row.get("scores"), dict) else None
                         if not sc_r:
                             continue
                         rv_n = _normal_category(sc_r.get("raw")) if sc_r.get("raw") not in (None, "") else ""
                         av_n = _normal_category(sc_r.get("answer")) if sc_r.get("answer") not in (None, "") else ""
-                        ts_r = row.get("targets") if isinstance(row.get("targets"), list) else ([row["target"]] if row.get("target") is not None else [])
-                        ts_n = {_normal_category(t) for t in ts_r if isinstance(t, (str, int, float, bool)) and str(t).strip() != ""}
-                        if rv_n == "c" and av_n and ts_n and av_n not in ts_n:
+                        mapped_g = _normal_category(ci_map[rv_n]) if rv_n in ci_map else ""
+                        if mapped_g and av_n and mapped_g != av_n:
                             grade_contradicts_target = True
                             break
                 if grade_contradicts_target:
                     raise SystemExit(
                         f"Ambiguous .eval log for {chosen!r} under --use auto: both parsed answers and C/I score grades "
-                        "match the human label vocabulary while grades do not match target equality; "
+                        "match the human label vocabulary while disagreeing; "
                         "pass --use score (to validate the grader) or --use answer (to validate predictions)"
                     )
             if is_correctness_raw and human_is_explicit_grade:
@@ -1026,7 +1041,11 @@ def load_eval_scores(log, *, scorer=None, use="auto", hinted_kind=None, human_vo
             isinstance(r[2], str) and _parse_num_ans(r[2]) is None
             for runs in grouped.values() for r in runs if r[2] not in (None, "")
         )
-        if all_raw_non_num_str and raw_vocab <= norm_hv:
+        any_raw_non_num_str = any(
+            isinstance(r[2], str) and _parse_num_ans(r[2]) is None
+            for runs in grouped.values() for r in runs if r[2] not in (None, "")
+        )
+        if raw_vocab <= norm_hv and (all_raw_non_num_str or any_raw_non_num_str):
             score_keep_raw_str = True
         elif is_grade_or_bin and (gmap := _ci_grade_map(norm_hv)) and all(isinstance(v, str) for v in gmap.values()):
             score_keep_raw_str = True
@@ -1036,6 +1055,14 @@ def load_eval_scores(log, *, scorer=None, use="auto", hinted_kind=None, human_vo
     score_binary_majority = (not eff_ordinal) and (
         hinted_kind == "categorical"
         or (hinted_kind is None and is_discrete_binary_nums)
+        or (
+            hinted_kind is None
+            and bool(all_nums)
+            and all(_integer_like(v) for v in all_nums)
+            and norm_hv is not None
+            and len(norm_hv) == 2
+            and all(_normal_category(v) in norm_hv for v in all_nums)
+        )
     )
     log_uses_answer = bool(all_ans) and not prefer_grade
     used_cols = set()
@@ -1570,8 +1597,14 @@ def _evaluate_categorical(matched, seed, *, min_class_recall=None, max_ece=None,
     elif n < MIN_CATEGORICAL_N:
         reasons.append(f"fewer than {MIN_CATEGORICAL_N} items; cannot establish agreement above trivial")
     elif not better_than_trivial:
-        reasons.append("no better than trivial: 95% interval of Cohen's kappa (or balanced accuracy over 1/K) "
-                       "does not lie above chance")
+        if set(human_counts).isdisjoint(set(scorer_counts)):
+            reasons.append(
+                f"label vocabulary mismatch: human labels {sorted(human_counts)[:6]} and scorer outputs "
+                f"{sorted(scorer_counts)[:6]} share no values"
+            )
+        else:
+            reasons.append("no better than trivial: 95% interval of Cohen's kappa (or balanced accuracy over 1/K) "
+                           "does not lie above chance")
 
     if class_cov_failures:
         reasons.extend(class_cov_failures)
@@ -2104,25 +2137,31 @@ def _evaluate_swap(matched, swap_scores, seed, *, swap_mode="auto", max_flip_rat
     elif swap_mode == "canonical":
         resolved_mode, pair = "canonical", None
     else:
-        if scorer_pairs:
+        all_swap_toks = set(all_scorer_labels) | human_allowed
+        human_multiclass = (
+            ({"a", "b", "c"} <= human_allowed or {"1", "2", "3"} <= human_allowed)
+            and len(human_allowed - scorer_metrics.TIE_LABELS) >= 4
+        )
+        if {"0", "1", "2"} <= all_swap_toks:
+            raise SystemExit(
+                f"Ambiguous --swap labels {sorted(all_swap_toks)[:6]} under --swap-mode auto: "
+                "if one code represents a tie, relabel the tie as 'tie' (e.g. 1/2/tie or A/B/tie); "
+                "otherwise pass --swap-mode canonical if 0/1/2 are content classes"
+            )
+        if human_multiclass:
+            resolved_mode, pair = "canonical", None
+        elif scorer_pairs:
             resolved_mode, mirror_pairs, pair = "position", scorer_pairs, scorer_pairs[0]
         elif human_pairs:
             resolved_mode, mirror_pairs, pair = "position", human_pairs, human_pairs[0]
             allowed = {t for p in mirror_pairs for t in p} | scorer_metrics.TIE_LABELS | human_allowed
             unexpected_tokens = sorted({tok for tok in all_scorer_labels if tok not in allowed})
-        elif overlap_pair is not None and not (({"a", "b", "c"} <= human_allowed or {"1", "2", "3"} <= human_allowed) and len(human_allowed - scorer_metrics.TIE_LABELS) >= 4):
+        elif overlap_pair is not None:
             resolved_mode, mirror_pairs, pair = "position", [overlap_pair], overlap_pair
             allowed = {t for p in mirror_pairs for t in p} | scorer_metrics.TIE_LABELS | human_allowed
             unexpected_tokens = sorted({tok for tok in all_scorer_labels if tok not in allowed})
         else:
-            all_swap_toks = set(all_scorer_labels) | human_allowed
             zo_pair = scorer_metrics.detect_position_pair(all_scorer_labels, allow_zero_one=True) or scorer_metrics.detect_position_pair(all_human_labels, allow_zero_one=True)
-            if {"0", "1", "2"} <= all_swap_toks:
-                raise SystemExit(
-                    f"Ambiguous --swap labels {sorted(all_swap_toks)[:6]} under --swap-mode auto: "
-                    "if one code represents a tie, relabel the tie as 'tie' (e.g. 1/2/tie or A/B/tie); "
-                    "otherwise pass --swap-mode canonical if 0/1/2 are content classes"
-                )
             if zo_pair is not None:
                 raise SystemExit(
                     f"Ambiguous --swap labels {sorted(all_swap_toks)[:6]} under --swap-mode auto: "

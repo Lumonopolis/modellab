@@ -1120,6 +1120,46 @@ def test_gold_audit_pass7_convergence_regressions(tmp_path):
     with pytest.raises(gold.Invalid, match="non-standard JSON constant"):
         gold.freeze(nan_dir)
 
+    # 15. Post-a094cc5 gold regressions (Codex + Claude):
+    #     (a) Absolute instructions path in task.toml rejected by load_task/freeze;
+    #     (b) String "false" skip flag rejected by gold.check/freeze;
+    #     (c) Zero-byte media file rejected by gold.check/freeze;
+    #     (d) U+2028/U+2029/U+0085 in labels.jsonl escaped during freeze so gold_audit passes!
+    abs_dir = tmp_path / "abs-inst"
+    abs_dir.mkdir()
+    guide = abs_dir / "guide.md"
+    guide.write_text("# guide\n")
+    (abs_dir / "task.toml").write_text(f'instructions = "{guide}"\n[[pane]]\nfield = "text"\nshow = "text"\n')
+    (abs_dir / "items.jsonl").write_text('{"id": "a0", "text": "hi"}\n')
+    assert any("relative path" in p for p in gold.check(abs_dir))
+    with pytest.raises(gold.Invalid, match="relative path"):
+        gold.freeze(abs_dir)
+
+    str_skip = tmp_path / "str-skip"
+    str_skip.mkdir()
+    (str_skip / "task.toml").write_text('[[pane]]\nfield = "text"\nshow = "text"\n[[question]]\nid = "q"\nkind = "choice"\noptions = ["a", "b"]\n')
+    (str_skip / "items.jsonl").write_text('{"id": "s0", "text": "hi"}\n')
+    (str_skip / "labels.jsonl").write_text('{"item": "s0", "labeller": "u", "revision": 1, "skip": "false", "answers": {}}\n')
+    assert gold.check(str_skip) != []
+
+    zbyte = tmp_path / "zbyte"
+    zbyte.mkdir()
+    (zbyte / "empty.png").write_bytes(b"")
+    (zbyte / "task.toml").write_text('[[pane]]\nfield = "img"\nshow = "image"\n')
+    (zbyte / "items.jsonl").write_text('{"id": "z0", "img": {"file": "empty.png"}}\n')
+    assert any("empty (0-byte)" in p for p in gold.check(zbyte))
+    with pytest.raises(gold.Invalid, match="empty"):
+        gold.freeze(zbyte)
+
+    u2028_lbl = tmp_path / "u2028-lbl"
+    u2028_lbl.mkdir()
+    (u2028_lbl / "task.toml").write_text('[[pane]]\nfield = "text"\nshow = "text"\n[[question]]\nid = "note"\nkind = "text"\n')
+    (u2028_lbl / "items.jsonl").write_text('{"id": "u0", "text": "hi"}\n')
+    (u2028_lbl / "labels.jsonl").write_text('{"item": "u0", "labeller": "a", "revision": 1, "answers": {"note": "a\u2028b\u2029c\u0085d"}}\n')
+    ver_u2 = gold.freeze(u2028_lbl)
+    assert gold_audit.audit(u2028_lbl / "versions" / ver_u2)["passed"] is True
+
+
 
 
 

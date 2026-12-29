@@ -2538,6 +2538,67 @@ def test_scorer_check_pass7_convergence_regressions(tmp_path):
     with pytest.raises(SystemExit, match="numeric scores and answers both fit the human range"):
         scorer_check.load_eval_scores(nr_log, use="auto", hinted_kind="ordinal", human_labels=nr_h)
 
+    # 21. Post-a094cc5 audit regressions (all Codex + Claude findings):
+    #     (a) Custom rubric with empty targets, matching answers, and inverted C/I grades aborts as ambiguous in --use auto
+    #     (b) Inspect categorical scores "1"/"2"/"tie" preserve ties under --kind categorical --use score
+    #     (c) Multiclass human A/B/C/D where scorer only predicts A/B stays canonical under --swap-mode auto
+    #     (d) String human labels "1"/"2" + 3-epoch numeric 1/2 scores with --use score majority-vote (constant majority FAILS!)
+    #     (e) Multi-epoch model_graded_qa with unique free-text references does NOT false-abort in --use auto
+    #     (f) Disjoint categorical label vocabularies report explicit "label vocabulary mismatch" reason
+    inv_h = {f"i{i}": "yes" if i % 2 == 0 else "no" for i in range(40)}
+    inv_log = {
+        "path": "inv.eval", "scorers": ["rubric"],
+        "rows": [{"id": f"i{i}", "epoch": 1, "error": None, "targets": [""],
+                  "scores": {"rubric": {"value": 0.0 if i % 2 == 0 else 1.0, "raw": "I" if i % 2 == 0 else "C",
+                                        "values": None, "answer": inv_h[f"i{i}"], "explanation": None}}} for i in range(40)],
+    }
+    with pytest.raises(SystemExit, match="Ambiguous .eval log"):
+        scorer_check.load_eval_scores(inv_log, use="auto", hinted_kind="categorical", human_labels=inv_h)
+
+    tie12_h = {f"i{i}": ("1", "2", "tie")[i % 3] for i in range(30)}
+    tie12_log = {
+        "path": "t12.eval", "scorers": ["judge"],
+        "rows": [{"id": f"i{i}", "epoch": 1, "error": None, "targets": [""],
+                  "scores": {"judge": {"value": None, "raw": ("1", "2", "tie")[i % 3], "values": None, "answer": None, "explanation": None}}} for i in range(30)],
+    }
+    t12_sc, _, t12_ev = scorer_check.load_eval_scores(tie12_log, use="score", hinted_kind="categorical", human_labels=tie12_h)
+    assert len(t12_sc) == 30 and not t12_ev
+
+    mc_ab_h = ["A"] * 40 + ["B"] * 40 + ["C"] * 2 + ["D"] * 2
+    mc_ab_m = [{"id": f"i{i}", "human": h, "scorer": h if h in ("A", "B") else "A"} for i, h in enumerate(mc_ab_h)]
+    mc_ab_sw = {f"i{i}": (m["scorer"], None) for i, m in enumerate(mc_ab_m)}
+    _, mc_ab_sum = scorer_check.evaluate(mc_ab_m, swap_scores=mc_ab_sw, swap_mode="auto", seed=1)
+    assert mc_ab_sum["passed"] is True and mc_ab_sum["swap"]["mode"] == "canonical" and mc_ab_sum["swap"]["flip_rate"] == 0.0
+
+    str12_h = {f"i{i}": "1" if i % 2 == 0 else "2" for i in range(40)}
+    str12_log = {
+        "path": "s12.eval", "scorers": ["j"],
+        "rows": [{"id": f"i{i}", "epoch": ep, "error": None, "targets": [""],
+                  "scores": {"j": {"value": 1.0 if (i % 2 == 0 and ep == 1) else 2.0,
+                                   "raw": 1 if (i % 2 == 0 and ep == 1) else 2, "values": None, "answer": None, "explanation": None}}}
+                 for i in range(40) for ep in (1, 2, 3)],
+    }
+    s12_sc, _, _ = scorer_check.load_eval_scores(str12_log, use="score", hinted_kind=None, human_labels=str12_h)
+    _, s12_sum = scorer_check.evaluate([{"id": k, "human": str12_h[k], "scorer": s12_sc[k][0]} for k in str12_h], kind="auto", seed=1)
+    assert s12_sum["passed"] is False and s12_sum["kind"] == "categorical"
+
+    ep_mg_h = {f"i{i}": "yes" if i % 2 == 0 else "no" for i in range(20)}
+    ep_mg_log = {
+        "path": "epmg.eval", "scorers": ["model_graded_qa"],
+        "rows": [{"id": f"i{i}", "epoch": ep, "error": None, "targets": [f"Unique reference {i}"],
+                  "scores": {"model_graded_qa": {"value": 1.0 if i % 2 == 0 else 0.0, "raw": "C" if i % 2 == 0 else "I",
+                                                 "values": None, "answer": f"Detailed model essay {i} ep {ep}.", "explanation": None}}}
+                 for i in range(20) for ep in (1, 2, 3)],
+    }
+    ep_mg_sc, _, _ = scorer_check.load_eval_scores(ep_mg_log, use="auto", hinted_kind="categorical", human_labels=ep_mg_h)
+    _, ep_mg_sum = scorer_check.evaluate([{"id": k, "human": ep_mg_h[k], "scorer": ep_mg_sc[k][0]} for k in ep_mg_h], kind="categorical", seed=1)
+    assert ep_mg_sum["passed"] is True and ep_mg_sum["metrics"]["agreement"] == pytest.approx(1.0)
+
+    disj_m = [{"id": f"i{i}", "human": "yes" if i % 2 == 0 else "no", "scorer": "true" if i % 2 == 0 else "false"} for i in range(20)]
+    _, disj_sum = scorer_check.evaluate(disj_m, kind="categorical", seed=1)
+    assert disj_sum["passed"] is False and "label vocabulary mismatch" in disj_sum["reason"]
+
+
 
 
 
