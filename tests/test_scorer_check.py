@@ -9,7 +9,7 @@ from pathlib import Path
 from PIL import Image
 import pytest
 
-from conftest import CLI
+from conftest import CLI, inproc_cli as _run_cli
 from modellab import gold, scorer_check
 
 EVAL_ENV = os.environ.get("MODELLAB_TEST_EVAL_ENV")
@@ -455,10 +455,9 @@ def test_cli_categorical_pass_and_fail_render_disagreements_png_sheets(lab, tmp_
     perfect_scores.write_text("".join(json.dumps({"id": f"item-{i:02d}", "answer": labels[f"item-{i:02d}"]}) + "\n"
                                       for i in range(n)))
     out_perf = tmp_path / "check-perf"
-    res_perf = subprocess.run(
-        [sys.executable, "-S", CLI, "scorer", "check", str(perfect_scores), "--set", str(set_dir),
-         "--human", "verdict", "--sample", "4", "--seed", "1", "--to", str(out_perf)],
-        capture_output=True, text=True,
+    res_perf = _run_cli(
+        "scorer", "check", perfect_scores, "--set", set_dir,
+        "--human", "verdict", "--sample", "4", "--seed", "1", "--to", out_perf,
     )
     assert res_perf.returncode == 0
     assert not (out_perf / "disagreements").exists() and (out_perf / "sample" / "sheet-01.png").is_file()
@@ -504,18 +503,13 @@ def test_cli_ordinal_frozen_set_and_refusals(lab, tmp_path):
     unknown_scores = tmp_path / "unknown.jsonl"
     unknown_scores.write_text('{"id": "item-00", "score": 3}\n{"id": "not-in-set", "score": null}\n')
     bad_out = tmp_path / "bad-out"
-    refused = subprocess.run(
-        [sys.executable, CLI, "scorer", "check", str(unknown_scores), "--set", str(set_dir),
-         "--human", "quality", "--to", str(bad_out)],
-        capture_output=True, text=True,
-    )
+    refused = _run_cli("scorer", "check", unknown_scores, "--set", set_dir, "--human", "quality", "--to", bad_out)
     assert refused.returncode != 0 and "not in" in refused.stderr and not bad_out.exists()
 
     # Missing .eval file fails cleanly without traceback
-    missing_eval = subprocess.run(
-        [sys.executable, CLI, "scorer", "check", str(tmp_path / "missing.eval"), "--set", str(set_dir),
-         "--human", "quality", "--to", str(tmp_path / "miss-out")],
-        capture_output=True, text=True,
+    missing_eval = _run_cli(
+        "scorer", "check", tmp_path / "missing.eval", "--set", set_dir,
+        "--human", "quality", "--to", tmp_path / "miss-out",
     )
     assert missing_eval.returncode != 0 and "not found" in missing_eval.stderr and "Traceback" not in missing_eval.stderr
 
@@ -526,10 +520,9 @@ def test_cli_ordinal_frozen_set_and_refusals(lab, tmp_path):
     (clash_dir / "items.jsonl").write_text('{"id": "a", "human_label": "yes"}\n')
     clash_scores = tmp_path / "clash.jsonl"
     clash_scores.write_text('{"id": "a", "score": "yes"}\n')
-    refused_clash = subprocess.run(
-        [sys.executable, CLI, "scorer", "check", str(clash_scores), "--set", str(clash_dir),
-         "--human", "human_label", "--to", str(tmp_path / "clash-out")],
-        capture_output=True, text=True,
+    refused_clash = _run_cli(
+        "scorer", "check", clash_scores, "--set", clash_dir,
+        "--human", "human_label", "--to", tmp_path / "clash-out",
     )
     assert refused_clash.returncode != 0 and "would replace" in refused_clash.stderr
 
@@ -657,21 +650,19 @@ def test_trap_subgroup_slice_collapse_fails_closed_while_aggregate_passes(lab, t
 
     # Without --slice-by, aggregate check passes
     out_agg = tmp_path / "agg"
-    res_agg = subprocess.run(
-        [sys.executable, "-S", CLI, "scorer", "check", str(scores), "--set", str(set_dir),
-         "--human", "verdict", "--sample", "4", "--seed", "1", "--json", "--to", str(out_agg)],
-        capture_output=True, text=True,
+    res_agg = _run_cli(
+        "scorer", "check", scores, "--set", set_dir,
+        "--human", "verdict", "--sample", "4", "--seed", "1", "--json", "--to", out_agg,
     )
     assert res_agg.returncode == 0
     assert json.loads(res_agg.stdout)["passed"] is True
 
     # With --slice-by cohort, minority cohort collapse fails closed (exit 1)!
     out_slice = tmp_path / "sliced"
-    res_slice = subprocess.run(
-        [sys.executable, "-S", CLI, "scorer", "check", str(scores), "--set", str(set_dir),
-         "--human", "verdict", "--slice-by", "cohort", "--prob-field", "confidence",
-         "--sample", "4", "--seed", "1", "--json", "--to", str(out_slice)],
-        capture_output=True, text=True,
+    res_slice = _run_cli(
+        "scorer", "check", scores, "--set", set_dir,
+        "--human", "verdict", "--slice-by", "cohort", "--prob-field", "confidence",
+        "--sample", "4", "--seed", "1", "--json", "--to", out_slice,
     )
     assert res_slice.returncode == 1
     verdict = json.loads(res_slice.stdout)
@@ -731,10 +722,9 @@ def test_trap_position_biased_and_order_flipping_pairwise_judge(lab, tmp_path):
     swp_biased.write_text("".join(swp_rows))
 
     out_biased = tmp_path / "swap-biased"
-    res_biased = subprocess.run(
-        [sys.executable, "-S", CLI, "scorer", "check", str(fwd_biased), "--swap", str(swp_biased),
-         "--set", str(set_dir), "--human", "winner", "--sample", "4", "--seed", "1", "--json", "--to", str(out_biased)],
-        capture_output=True, text=True,
+    res_biased = _run_cli(
+        "scorer", "check", fwd_biased, "--swap", swp_biased,
+        "--set", set_dir, "--human", "winner", "--sample", "4", "--seed", "1", "--json", "--to", out_biased,
     )
     assert res_biased.returncode == 1
     vb = json.loads(res_biased.stdout)
@@ -784,10 +774,9 @@ def test_trap_position_biased_and_order_flipping_pairwise_judge(lab, tmp_path):
         clean_rows.append(json.dumps({"id": item_id, "answer": swp_ans}) + "\n")
     swp_clean.write_text("".join(clean_rows))
     out_clean = tmp_path / "swap-clean"
-    res_clean = subprocess.run(
-        [sys.executable, "-S", CLI, "scorer", "check", str(fwd_perfect), "--swap", str(swp_clean),
-         "--set", str(set_dir), "--human", "winner", "--sample", "4", "--seed", "1", "--json", "--to", str(out_clean)],
-        capture_output=True, text=True,
+    res_clean = _run_cli(
+        "scorer", "check", fwd_perfect, "--swap", swp_clean,
+        "--set", set_dir, "--human", "winner", "--sample", "4", "--seed", "1", "--json", "--to", out_clean,
     )
     assert res_clean.returncode == 0, res_clean.stdout + res_clean.stderr
     vc = json.loads(res_clean.stdout)
@@ -1026,10 +1015,9 @@ def test_adversarial_scorer_check_traps_coverage_metrics_slices_swap_and_calibra
         for i in list(range(6)) + list(range(15, 21))
     ))
     out_def = tmp_path / "cov-default"
-    r_def = subprocess.run(
-        [sys.executable, "-S", CLI, "scorer", "check", str(subset_scores), "--set", str(set_dir),
-         "--human", "verdict", "--sample", "2", "--seed", "1", "--json", "--to", str(out_def)],
-        capture_output=True, text=True,
+    r_def = _run_cli(
+        "scorer", "check", subset_scores, "--set", set_dir,
+        "--human", "verdict", "--sample", "2", "--seed", "1", "--json", "--to", out_def,
     )
     assert r_def.returncode == 1
     v_def = json.loads(r_def.stdout)
@@ -1037,10 +1025,9 @@ def test_adversarial_scorer_check_traps_coverage_metrics_slices_swap_and_calibra
     assert "primary scorer coverage incomplete" in v_def["reason"]
 
     out_sub = tmp_path / "cov-subset"
-    r_sub = subprocess.run(
-        [sys.executable, "-S", CLI, "scorer", "check", str(subset_scores), "--set", str(set_dir),
-         "--human", "verdict", "--allow-subset", "--sample", "2", "--seed", "1", "--json", "--to", str(out_sub)],
-        capture_output=True, text=True,
+    r_sub = _run_cli(
+        "scorer", "check", subset_scores, "--set", set_dir,
+        "--human", "verdict", "--allow-subset", "--sample", "2", "--seed", "1", "--json", "--to", out_sub,
     )
     assert r_sub.returncode == 0, r_sub.stdout + r_sub.stderr
     v_sub = json.loads(r_sub.stdout)
@@ -1050,10 +1037,9 @@ def test_adversarial_scorer_check_traps_coverage_metrics_slices_swap_and_calibra
     # 2. Same-file --swap rejected cleanly by CLI
     full_scores = tmp_path / "full.jsonl"
     full_scores.write_text("".join(json.dumps({"id": f"item-{i:02d}", "answer": labels[f"item-{i:02d}"]}) + "\n" for i in range(n)))
-    r_same = subprocess.run(
-        [sys.executable, "-S", CLI, "scorer", "check", str(full_scores), "--swap", str(full_scores),
-         "--set", str(set_dir), "--human", "verdict", "--to", str(tmp_path / "same-swap")],
-        capture_output=True, text=True,
+    r_same = _run_cli(
+        "scorer", "check", full_scores, "--swap", full_scores,
+        "--set", set_dir, "--human", "verdict", "--to", tmp_path / "same-swap",
     )
     assert r_same.returncode != 0 and "different scorer file" in r_same.stderr
 
@@ -1270,10 +1256,9 @@ def test_planted_defect_mutation_battery_scorer_check_and_metrics(lab, tmp_path)
     (fdir / "versions" / ver / "labels.jsonl").write_text((fdir / "versions" / ver / "labels.jsonl").read_text().replace('"pass"', '"fail"'))
     sc_path = tmp_path / "fscores.jsonl"
     sc_path.write_text("".join(json.dumps({"id": f"item-{i:02d}", "answer": labels[f"item-{i:02d}"]}) + "\n" for i in range(n)))
-    tampered_cli = subprocess.run(
-        [sys.executable, "-S", CLI, "scorer", "check", str(sc_path), "--set", f"{fdir}@{ver}",
-         "--human", "verdict", "--to", str(tmp_path / "t-out")],
-        capture_output=True, text=True,
+    tampered_cli = _run_cli(
+        "scorer", "check", sc_path, "--set", f"{fdir}@{ver}",
+        "--human", "verdict", "--to", tmp_path / "t-out",
     )
     assert tampered_cli.returncode != 0 and "integrity verification" in tampered_cli.stderr
 
@@ -1281,10 +1266,9 @@ def test_planted_defect_mutation_battery_scorer_check_and_metrics(lab, tmp_path)
     bad_h = _make_image_set(tmp_path / "bad-h", n, labels_by_id={f"item-{i:02d}": ("pass" if i < 5 else ("fail" if i < 10 else "BOGUS")) for i in range(n)})
     sc_10 = tmp_path / "sc10.jsonl"
     sc_10.write_text("".join(json.dumps({"id": f"item-{i:02d}", "answer": "pass" if i < 5 else "fail"}) + "\n" for i in range(10)))
-    r_bad_h = subprocess.run(
-        [sys.executable, "-S", CLI, "scorer", "check", str(sc_10), "--set", str(bad_h),
-         "--human", "verdict", "--sample", "2", "--seed", "1", "--json", "--to", str(tmp_path / "bh-out")],
-        capture_output=True, text=True,
+    r_bad_h = _run_cli(
+        "scorer", "check", sc_10, "--set", bad_h,
+        "--human", "verdict", "--sample", "2", "--seed", "1", "--json", "--to", tmp_path / "bh-out",
     )
     assert r_bad_h.returncode == 1
     v_bh = json.loads(r_bad_h.stdout)
@@ -1382,17 +1366,15 @@ def test_scorer_check_pass3_convergence_regressions(lab, tmp_path):
     (dup_set / "items.jsonl").write_text('{"id": "i0", "x": "a", "y": "a", "y": "b"}\n')
     sc_dup = tmp_path / "sc_dup.jsonl"
     sc_dup.write_text('{"id": "i0", "answer": "a"}\n')
-    r_dup = subprocess.run(
-        [sys.executable, "-S", CLI, "scorer", "check", str(sc_dup), "--set", str(dup_set),
-         "--human", "item:y", "--to", str(tmp_path / "dup-out")],
-        capture_output=True, text=True,
+    r_dup = _run_cli(
+        "scorer", "check", sc_dup, "--set", dup_set,
+        "--human", "item:y", "--to", tmp_path / "dup-out",
     )
     assert r_dup.returncode != 0 and "duplicate JSON key" in r_dup.stderr
 
-    r_empty_swap = subprocess.run(
-        [sys.executable, "-S", CLI, "scorer", "check", str(sc_dup), "--set", str(dup_set),
-         "--human", "item:y", "--swap", "", "--to", str(tmp_path / "sw-empty-out")],
-        capture_output=True, text=True,
+    r_empty_swap = _run_cli(
+        "scorer", "check", sc_dup, "--set", dup_set,
+        "--human", "item:y", "--swap", "", "--to", tmp_path / "sw-empty-out",
     )
     assert r_empty_swap.returncode != 0 and "--swap path cannot be empty" in r_empty_swap.stderr
 

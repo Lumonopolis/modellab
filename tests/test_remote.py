@@ -233,7 +233,7 @@ def fake_ssh(tmp_path, monkeypatch, script):
 
 
 def wait_on_lab2(*args):
-    return subprocess.run([sys.executable, CLI, "wait", "20261020-000000-0000", "--host", "lab2", *args],
+    return subprocess.run([sys.executable, "-S", CLI, "wait", "20261020-000000-0000", "--host", "lab2", *args],
                           capture_output=True, text=True, check=False, timeout=60)
 
 
@@ -252,11 +252,11 @@ def test_wait_on_a_host_with_older_code_names_the_fix(two_hosts, tmp_path, monke
 
 def test_wait_on_a_silent_host_ends_at_its_own_timeout(two_hosts, tmp_path, monkeypatch, capsys):
     fake_ssh(tmp_path, monkeypatch, "sleep 30")
-    monkeypatch.setattr(cli, "REMOTE_MARGIN", 0.5)
+    monkeypatch.setattr(cli, "REMOTE_MARGIN", 0.08)
     began = time.monotonic()
     assert cli.main(["wait", "20261020-000000-0000", "--host", "lab2", "--timeout", "0"]) == cli.TIMED_OUT
     assert time.monotonic() - began < 10
-    assert "No answer from lab2 within 0.5 s" in capsys.readouterr().err
+    assert "No answer from lab2 within 0.08 s" in capsys.readouterr().err
 
 
 def test_wait_on_a_host_keeps_its_status_when_the_host_writes_bytes_that_are_not_text(two_hosts, tmp_path,

@@ -21,7 +21,7 @@ import time
 import traceback
 from pathlib import Path
 
-from . import HOME, config, guard, macos, models, runs, source
+from . import HOME, config, guard, macos, runs
 from .config import format_size
 
 _PRESSURE_WAIT = 30  # seconds a pressure owner waits for its chosen job to go
@@ -52,6 +52,7 @@ class Supervisor:
         self.tag = f"MODELLAB_RUN_ID={self.spec['id']}"
         self.status = runs.read_json(self.path / "status.json")
         self.proc = None
+        self.proc_start = 0
         self.tracked = {}  # pid -> start time for every live process of the job
         self.checked = {}  # (pid, start time) -> whether it carries this run's tag
         self.peak = 0
@@ -325,9 +326,11 @@ class Supervisor:
         recent = max(self.memory["settle"], _STALE_POLLS * self.memory["poll"])
         self.writes = guard.Writes(self.memory["write_window"], recent, since=self.written_gone)
         self.set(job_pid=self.proc.pid)
+        self.proc_start = 0
         if info := macos.process(self.proc.pid):
             self.tracked[self.proc.pid] = info.start
             self.seen_own_pids.add(self.proc.pid)
+            self.proc_start = info.start
         self.yield_stop = None
         self.gpu_share.reset_attempt()
         self.measure()
@@ -339,6 +342,7 @@ class Supervisor:
         restarts = self.status.get("restarts", [])
         entry = {"at": time.time(), "commit": None, "code": None}
         if self.spec.get("keeps_code"):
+            from . import source
             folder = f"code-{len(restarts) + 2}"
             try:
                 entry["commit"] = source.commit(self.spec["cwd"])
@@ -367,10 +371,12 @@ class Supervisor:
             "PYTHONPATH": os.pathsep.join(filter(None, [str(HOME), os.environ.get("PYTHONPATH")])),
         }
         chosen = self.spec.get("models", {})
-        for alias, entry in chosen.items():
-            env[models.env_var(alias)] = entry["path"]
-        if len(chosen) == 1:
-            env["MODELLAB_MODEL"] = next(iter(chosen.values()))["path"]
+        if chosen:
+            from . import models
+            for alias, entry in chosen.items():
+                env[models.env_var(alias)] = entry["path"]
+            if len(chosen) == 1:
+                env["MODELLAB_MODEL"] = next(iter(chosen.values()))["path"]
         if self.spec["env"]:
             env_dir = self.root / "envs" / self.spec["env"]
             env["VIRTUAL_ENV"] = str(env_dir)
@@ -462,6 +468,8 @@ class Supervisor:
             found.update(macos.children(pid))
         for pid in macos.user_processes():
             if pid in self.tracked or not (info := macos.process(pid)):
+                continue
+            if self.proc_start and info.start < self.proc_start:
                 continue
             key = (pid, info.start)
             if key not in self.checked:
@@ -585,7 +593,7 @@ class Supervisor:
         deadline = time.monotonic() + wait
         while True:
             self.signal_all(signal.SIGKILL)
-            time.sleep(0.1)
+            time.sleep(0.01)
             self.proc.poll()
             self.discover()
             if not (alive := self.alive()):

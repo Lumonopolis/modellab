@@ -236,13 +236,13 @@ def test_bytes_written_are_read_from_a_process(tmp_path):
     child = subprocess.Popen([sys.executable, "-c",
                               "import os, sys, time\n"
                               "with open(sys.argv[1], 'wb') as f:\n"
-                              "    f.write(os.urandom(32 * 2**20)); f.flush(); os.fsync(f.fileno())\n"
+                              "    f.write(os.urandom(65536) * 512); f.flush(); os.fsync(f.fileno())\n"
                               "time.sleep(5)\n", str(tmp_path / "out.bin")])
     try:
         deadline = time.monotonic() + 5
         while macos.process(child.pid).written < 32 * 2**20:
             assert time.monotonic() < deadline, macos.process(child.pid)
-            time.sleep(0.1)
+            time.sleep(0.02)
     finally:
         child.kill()
         child.wait()

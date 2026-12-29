@@ -45,7 +45,7 @@ def wait_for(predicate, timeout=10):
     deadline = time.monotonic() + timeout
     while not predicate():
         assert time.monotonic() < deadline
-        time.sleep(0.05)
+        time.sleep(0.005)
 
 
 def machine_guard(lab, monkeypatch, available=0, dry_run=False, **memory):
@@ -348,11 +348,11 @@ def test_the_launchd_agent_runs_the_guard_and_keeps_it_alive(lab):
 def test_an_agent_counts_as_running_only_once_it_stays_one_process(monkeypatch):
     restarting = iter(range(1000, 2000))
     monkeypatch.setattr(machine, "_agent_pid", lambda: next(restarting))
-    assert not machine._keeps_running(wait=0.3, steady=0.3)
+    assert not machine._keeps_running(wait=0.05, steady=0.05, poll=0.01)
     monkeypatch.setattr(machine, "_agent_pid", lambda: 4242)
-    assert machine._keeps_running(wait=0.3, steady=0.3)
+    assert machine._keeps_running(wait=0.5, steady=0.05, poll=0.01)
     monkeypatch.setattr(machine, "_agent_pid", lambda: None)
-    assert not machine._keeps_running(wait=0.3, steady=0.3)
+    assert not machine._keeps_running(wait=0.05, steady=0.05, poll=0.01)
 
 
 def test_only_one_guard_runs_per_root(lab, monkeypatch):
@@ -365,7 +365,7 @@ def test_only_one_guard_runs_per_root(lab, monkeypatch):
 
 def test_the_command_watches_in_a_dry_run(lab):
     """Only a dry run is started as a real command: it reads this Mac's processes and stops none."""
-    dry = subprocess.Popen([sys.executable, CLI, "guard", "--dry-run"], stdout=subprocess.PIPE, text=True)
+    dry = subprocess.Popen([sys.executable, "-S", CLI, "guard", "--dry-run"], stdout=subprocess.PIPE, text=True)
     try:
         assert "watching (dry run: stops nothing): " in dry.stdout.readline()
     finally:

@@ -25,6 +25,18 @@ LISTED = 200              # files named in each manifest list; the rest are only
 DIFF = ["diff", "--no-color", "--no-ext-diff", "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/", "HEAD"]
 
 
+def _in_git_repo(cwd):
+    if os.environ.get("GIT_DIR") or os.environ.get("GIT_WORK_TREE"):
+        return True
+    cur = Path(cwd).resolve()
+    while True:
+        if (cur / ".git").exists():
+            return True
+        if cur.parent == cur:
+            return False
+        cur = cur.parent
+
+
 def _git(cwd, *args):
     return subprocess.run(["git", "-C", str(cwd), *args], capture_output=True)
 
@@ -32,6 +44,8 @@ def _git(cwd, *args):
 def commit(cwd):
     """HEAD of the repository holding cwd, plus "+dirty" when anything under cwd is uncommitted.
     None outside a repository."""
+    if not _in_git_repo(cwd):
+        return None
     head = _git(cwd, "rev-parse", "HEAD")
     if head.returncode != 0:
         return None
@@ -42,6 +56,8 @@ def commit(cwd):
 def snapshot(cwd, folder, command=()):
     """Copy the uncommitted code under cwd into folder. Returns the manifest, or None when
     cwd is outside a repository or nothing there is uncommitted."""
+    if not _in_git_repo(cwd):
+        return None
     head = _git(cwd, "rev-parse", "HEAD")
     if head.returncode != 0:
         return None

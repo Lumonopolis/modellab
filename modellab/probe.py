@@ -2,6 +2,7 @@
 
 import fcntl
 import os
+import select
 import signal
 import socket
 import subprocess
@@ -32,11 +33,14 @@ def run(root, disk_floor):
                               "import os, sys, time\n"
                               "b = bytearray(64 * 2**20)\n"
                               "with open(sys.argv[1], 'wb') as f:\n"
-                              "    f.write(os.urandom(16 * 2**20)); f.flush(); os.fsync(f.fileno())\n"
+                              "    f.write(os.urandom(65536) * 256); f.flush(); os.fsync(f.fileno())\n"
+                              "print('ready', flush=True)\n"
                               "time.sleep(30)\n", str(written)],
+                             stdout=subprocess.PIPE,
                              env={**os.environ, "MODELLAB_RUN_ID": "probe"}, start_new_session=True)
     try:
-        time.sleep(1)
+        if select.select([child.stdout], [], [], 10.0)[0]:
+            child.stdout.readline()
         check("process footprint", lambda: _footprint(child.pid))
         check("bytes written", lambda: _written(child.pid))
         check("run tag", lambda: _tag(child.pid))
