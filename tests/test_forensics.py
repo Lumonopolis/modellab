@@ -2480,7 +2480,11 @@ def test_forensics_html_workbench_offline_budget_xss_and_cli(tmp_path, capsys):
     nb_html = forensics_html.render_html([nb_a, nb_b], compare=True)
     nb_p = json.loads(re.search(r'<script type="application/json" id="forensics-data">([\s\S]*?)</script>', nb_html).group(1))
     assert nb_p["mcnemar"][0]["test"] == "sign_test" and nb_p["items"][0]["ms"][0]["s"] == 2.0
-    assert 'm.s===1?"✓ 1"' in nb_html and " &gt; " in nb_html
+    assert nb_p["runs"][0]["bin"] is False and nb_p["runs"][1]["bin"] is False
+    assert "fmtCfD" in nb_html and " &gt; " in nb_html
+    cf_nb = {"model": "a", "samples": [{"id": f"c{i}", "split": "core", "target": "5", "score": 5.0} for i in range(6)] + [{"id": f"f{i}", "split": "flip", "pair_id": f"c{i}", "target": "3", "score": 3.0} for i in range(6)]}
+    cf_nb_p = json.loads(re.search(r'<script type="application/json" id="forensics-data">([\s\S]*?)</script>', forensics_html.render_html([cf_nb], compare=True)).group(1))
+    assert cf_nb_p["exec"]["cf_bin"] is False and cf_nb_p["exec"]["cf_d"] == pytest.approx(-2.0)
     # (b) Symlinked auto-discovered images/ dir is NEVER trusted
     sym_dir = tmp_path / "sym_case"
     sym_dir.mkdir()
@@ -2489,19 +2493,20 @@ def test_forensics_html_workbench_offline_budget_xss_and_cli(tmp_path, capsys):
     sym_log.write_text(json.dumps({"model": "m", "samples": [{"id": "1", "image_path": "secret.png", "score": 1}]}))
     sym_p = json.loads(re.search(r'<script type="application/json" id="forensics-data">([\s\S]*?)</script>', forensics_html.render_html([sym_log])).group(1))
     assert sym_p["thumbs"] == {}
-    # (c) Separate-folder logs reusing "1.png" stay isolated per run
+    # (c) Separate-folder logs reusing "1.png" stay isolated per run (even when one run's image is missing!)
     try:
         from PIL import Image
         dx, dy = tmp_path / "dir_x", tmp_path / "dir_y"
         (dx / "images").mkdir(parents=True); (dy / "images").mkdir(parents=True)
         Image.new("RGB", (24, 24), (220, 20, 20)).save(dx / "images" / "1.png")
         Image.new("RGB", (24, 24), (20, 20, 220)).save(dy / "images" / "1.png")
+        Image.new("RGB", (24, 24), (20, 220, 20)).save(dy / "images" / "only_y.png")
         lx, ly = dx / "l.json", dy / "l.json"
-        lx.write_text(json.dumps({"model": "x", "samples": [{"id": "ix", "image_path": "1.png", "score": 1}]}))
+        lx.write_text(json.dumps({"model": "x", "samples": [{"id": "ix", "image_path": "1.png", "score": 1}, {"id": "miss_x", "image_path": "only_y.png", "score": 1}]}))
         ly.write_text(json.dumps({"model": "y", "samples": [{"id": "iy", "image_path": "1.png", "score": 1}]}))
         iso_p = json.loads(re.search(r'<script type="application/json" id="forensics-data">([\s\S]*?)</script>', forensics_html.render_html([lx, ly])).group(1))
         by_id = {it["id"]: it["th"] for it in iso_p["items"]}
-        assert len(iso_p["thumbs"]) == 2 and by_id["ix"] != by_id["iy"]
+        assert len(iso_p["thumbs"]) == 2 and by_id["ix"] != by_id["iy"] and by_id["miss_x"] is None
     except ImportError:
         pass
     # (d) >250 flagged items (truncated/error/recoverable/carryover) are ALL preserved above max_items
@@ -2510,17 +2515,16 @@ def test_forensics_html_workbench_offline_budget_xss_and_cli(tmp_path, capsys):
     assert len(tr_p["items"]) == 270
     # (e) Counterfactual card explicitly reports Unchecked when --compare was omitted
     assert "Unchecked (pass --compare)" in single_html
-    # (f) Multi-scorer universal failures on the same item ID are BOTH preserved with scorer tags
-    ms_uf = [
-        {"model": "a", "samples": [{"id": "q0", "target": "A", "scores": {"s": {"value": 0, "answer": "B"}}}] + [{"id": f"ok{j}", "target": "ABCD"[j % 4], "scores": {"s": {"value": 1, "answer": "ABCD"[j % 4]}}} for j in range(8)]},
-        {"model": "b", "samples": [{"id": "q0", "target": "A", "scores": {"s": {"value": 0, "answer": "B"}}}] + [{"id": f"ok{j}", "target": "ABCD"[j % 4], "scores": {"s": {"value": 1, "answer": "ABCD"[j % 4]}}} for j in range(8)]},
-        {"model": "c", "samples": [{"id": "q0", "target": "A", "scores": {"t": {"value": 0, "answer": "C"}}}] + [{"id": f"ok{j}", "target": "ABCD"[j % 4], "scores": {"t": {"value": 1, "answer": "ABCD"[j % 4]}}} for j in range(8)]},
-        {"model": "d", "samples": [{"id": "q0", "target": "A", "scores": {"t": {"value": 0, "answer": "D"}}}] + [{"id": f"ok{j}", "target": "ABCD"[j % 4], "scores": {"t": {"value": 1, "answer": "ABCD"[j % 4]}}} for j in range(8)]},
+    # (f) Multi-scorer runs always split cards by scorer (A/A/B/B/C/C preserves UF on A&B and discordant pair on C!)
+    ms_6 = [
+        {"model": f"m{i}", "samples": [{"id": "q0", "input": "Q", "target": "gold", "scores": {sc: {"value": int(i == 5), "answer": "gold" if i == 5 else f"w{i}"}}}]}
+        for i, sc in enumerate("AABBCC")
     ]
-    ms_p = json.loads(re.search(r'<script type="application/json" id="forensics-data">([\s\S]*?)</script>', forensics_html.render_html(ms_uf, compare=True)).group(1))
-    q0_cards = [it for it in ms_p["items"] if it["id"] == "q0"]
-    assert len(q0_cards) == 2 and {it.get("sc") for it in q0_cards} == {"s", "t"}
-    assert ms_p["exec"]["uf_n"] == 2 and sum(any(f.startswith("uf_") for f in it["fl"]) for it in q0_cards) == 2
+    ms6_p = json.loads(re.search(r'<script type="application/json" id="forensics-data">([\s\S]*?)</script>', forensics_html.render_html(ms_6, compare=True)).group(1))
+    q0_6 = [it for it in ms6_p["items"] if it["id"] == "q0"]
+    assert len(q0_6) == 3 and [it.get("sc") for it in q0_6] == ["A", "B", "C"]
+    c_pair = next(p for p in ms6_p["mcnemar"] if p["a"] == 4 and p["b"] == 5)
+    assert c_pair["bi"] == [2] and [m["m"] for m in ms6_p["items"][2]["ms"]] == [4, 5]
 
 
 
