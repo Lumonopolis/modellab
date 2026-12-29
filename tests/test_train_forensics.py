@@ -349,3 +349,5 @@ def test_post_d276ce5_codex_regressions(tmp_path):
     assert mnist_r["metric_names"] == [] and mnist_r["best_train_loss"]["value"] == pytest.approx(0.51)
     te_jl = "\n".join(json.dumps({"step": s, "train_loss": 1.0 - 0.1 * s, "time_elapsed": float(s * 10)}) for s in range(1, 6))
     assert "time_elapsed" not in train_forensics.audit([{"log": te_jl}])["runs"][0]["metric_names"]
+    gn_r = train_forensics.audit([{"log": "{'loss': 1.2, 'grad_norm': 5.0, 'learning_rate': 1e-4, 'epoch': 0.5}\n"}])["runs"][0]
+    assert "grad_norm" in gn_r["metric_names"]

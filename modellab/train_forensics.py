@@ -233,6 +233,8 @@ def _extract_kv_from_dict(d):
             if (
                 not math.isfinite(v)
                 or lk.startswith(("val_", "eval_", "valid_", "train_", "test_"))
+                or lk in _DICT_METRIC_TOKENS
+                or "grad_norm" in lk
                 or any(p in _DICT_METRIC_TOKENS for p in lk_parts)
             ):
                 rec["metrics"][orig_k] = v
