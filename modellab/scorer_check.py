@@ -125,7 +125,6 @@ def _exact_mean(values):
     mean_f = sum((Fraction(v) for v in values), Fraction(0)) / len(values)
     if mean_f.denominator == 1:
         return mean_f.numerator
-    # Keep exact Fraction when float64 cannot represent the exact value without rounding (e.g. 2**53 + 0.5).
     fval = float(mean_f)
     if Fraction(fval) == mean_f or abs(mean_f) < (1 << 52):
         return fval
@@ -1228,7 +1227,7 @@ def _evaluate_ordinal(matched, seed, *, max_ece=None):
     if max_ece is not None:
         if calibration is None:
             reasons.append("--max-ece requires human and scorer values in [0, 1]")
-        elif calibration["ece"] > max_ece + 1e-12:
+        elif calibration["ece"] > max_ece + (0.0 if max_ece == 0.0 else 1e-12):
             ece_s, lim_s = _fmt_ece_pair(calibration["ece"], max_ece)
             reasons.append(f"calibration ECE {ece_s} exceeds --max-ece {lim_s}")
 
@@ -1282,10 +1281,15 @@ def _evaluate_ordinal(matched, seed, *, max_ece=None):
 
 
 def _slice_key_map(item_ids, items_by_id, field):
+    def _slice_str(val):
+        if isinstance(val, (dict, list)):
+            return json.dumps(val, sort_keys=True, ensure_ascii=False)
+        return str(val)
+
     raw_by_str = collections.defaultdict(set)
     for iid in item_ids:
         raw_val = items_by_id.get(iid, {}).get(field)
-        base = "<missing>" if raw_val is None else str(raw_val)
+        base = "<missing>" if raw_val is None else _slice_str(raw_val)
         tag = "none" if raw_val is None else type(raw_val).__name__
         raw_by_str[base].add(tag)
 
@@ -1296,9 +1300,9 @@ def _slice_key_map(item_ids, items_by_id, field):
         if raw_val is None:
             key = "<missing>"
         elif has_type_collision:
-            key = f"{type(raw_val).__name__}:{raw_val}"
+            key = f"{type(raw_val).__name__}:{_slice_str(raw_val)}"
         else:
-            key = str(raw_val)
+            key = _slice_str(raw_val)
         key_for_id[iid] = key
     return key_for_id
 

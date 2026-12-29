@@ -1622,6 +1622,33 @@ def test_scorer_check_pass6_convergence_regressions(tmp_path):
         unr.chmod(0o644)
 
 
+def test_scorer_check_pass7_convergence_regressions(tmp_path):
+    # 1. Exact integer cohen_kappa never returns tiny positive float on exact-zero chance agreement (e.g. 7x7 independent grid)
+    grid_h = [c for c in "abcdefg" for _ in range(7)]
+    grid_s = list("abcdefg") * 7
+    assert scorer_check.cohen_kappa(grid_h, grid_s) == 0.0
+    assert scorer_check.cohen_kappa(["a", "b", "c"] * 10, ["a", "a", "a"] * 10) == 0.0
+
+    # 2. calibration_metrics exact decimal bin boundaries (0.29 -> [0.2,0.3), 0.3 -> [0.3,0.4))
+    #    and ordinal --max-ece 0.0 fails closed on non-zero ECE while exact-zero ECE passes cleanly
+    cal = scorer_check.calibration_metrics([0, 1], [0.29, 0.3], n_bins=10)
+    assert len(cal["bins"]) == 2 and cal["bins"][0]["low"] == 0.2 and cal["bins"][1]["low"] == 0.3
+    cal_exact_zero = scorer_check.calibration_metrics([0.05, 0.2], [0.1, 0.15], n_bins=10)
+    assert cal_exact_zero["ece"] == 0.0
+    ord_tiny = _matched([(0.0, 0.0)] * 5 + [(1.0, 1.0 - 1e-13)] * 5)
+    _, ord_ece_fail = scorer_check.evaluate(ord_tiny, kind="ordinal", max_ece=0.0, seed=1)
+    assert ord_ece_fail["passed"] is False and "exceeds --max-ece" in ord_ece_fail["reason"]
+
+    # 3. _slice_key_map canonicalizes dict key order so {"a":1,"b":2} and {"b":2,"a":1} land in the same slice
+    smap = scorer_check._slice_key_map(
+        ["0", "1"],
+        {"0": {"meta": {"a": 1, "b": 2}}, "1": {"meta": {"b": 2, "a": 1}}},
+        "meta",
+    )
+    assert smap["0"] == smap["1"]
+
+
+
 
 
 

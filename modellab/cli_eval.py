@@ -292,7 +292,7 @@ def cmd_scorer_check(args):
             scanned, scan_fails = gold_audit._scan_items(files / "items.jsonl")
             if scan_fails:
                 raise SystemExit(f"Invalid gold set {args.set}: {scan_fails[0]['detail']}")
-            gold_items = [item for _, item, _ in scanned]
+            gold_items = [item for _, item in scanned]
         known = {item["id"]: item for item in gold_items}
         reserved = set(scorer_check.FIELDS)
         if args.swap:

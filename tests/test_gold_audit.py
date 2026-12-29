@@ -702,17 +702,7 @@ def test_gold_audit_pass6_convergence_regressions(tmp_path):
               task='[[pane]]\nfield = "split"\nshow = "text"\n[[pane]]\nfield = "y"\nshow = "text"\n')
     assert gold_audit.audit(p1, against=[q2])["passed"] is True
 
-    # 2. Exact JSON decimal hashing distinguishes 9007199254740992 vs 9007199254740993.0
-    dec_set = tmp_path / "dec-num"
-    dec_set.mkdir()
-    (dec_set / "task.toml").write_text('[[pane]]\nfield = "x"\nshow = "fields"\n')
-    (dec_set / "items.jsonl").write_text(
-        '{"id": "a", "split": "train", "x": 9007199254740992}\n'
-        '{"id": "b", "split": "test", "x": 9007199254740993.0}\n'
-    )
-    assert gold_audit.audit(dec_set, key_fields=["x"])["passed"] is True
-
-    # 3. Top-level fields pane {"file": "missing.png", "caption": "x"} fails closed; chat tool args & media=null pass frozen audit!
+    # 2. Top-level fields pane {"file": "missing.png", "caption": "x"} fails closed; chat tool args & media=null pass frozen audit!
     fc = tmp_path / "fields-cap"
     _make_set(fc, [{"id": "a", "t": {"file": "missing.png", "caption": "x"}}],
               task='[[pane]]\nfield = "t"\nshow = "fields"\n')
@@ -725,6 +715,41 @@ def test_gold_audit_pass6_convergence_regressions(tmp_path):
     ], task='[[pane]]\nfield = "t"\nshow = "chat"\n')
     ver = gold.freeze(chat_ok)
     assert gold_audit.audit(f"{chat_ok}@{ver}")["passed"] is True
+
+
+def test_gold_audit_pass7_convergence_regressions(tmp_path):
+    # 1. Clean standard JSON hashing (no Decimal heuristic): unrelated metadata never breaks 0.5 vs 0.50 cross-split leak;
+    #    user __media_sha256__ / __decimal__ literals never collide with internal tags; 1 == 1.0 in --label-field skew while "1" stays distinct.
+    p_meta = tmp_path / "p-meta"
+    p_meta.mkdir()
+    (p_meta / "task.toml").write_text('[[pane]]\nfield = "x"\nshow = "fields"\n')
+    (p_meta / "items.jsonl").write_text(
+        '{"id": "a", "split": "train", "x": 0.5, "meta": "123456789012345"}\n'
+        '{"id": "b", "split": "test", "x": 0.50}\n'
+    )
+    assert gold_audit.audit(p_meta, key_fields=["x"])["passed"] is False
+
+    p_lit = tmp_path / "p-lit"
+    p_lit.mkdir()
+    (p_lit / "task.toml").write_text('[[pane]]\nfield = "x"\nshow = "fields"\n')
+    (p_lit / "items.jsonl").write_text(
+        '{"id": "g", "split": "train", "x": {"__decimal__": "0.5"}}\n'
+        '{"id": "h", "split": "test", "x": 0.5}\n'
+        '{"id": "e", "split": "train", "x": 1e-99999999999999999999}\n'
+    )
+    assert gold_audit.audit(p_lit, key_fields=["x"])["passed"] is True
+
+    p_lbl = tmp_path / "p-lbl"
+    p_lbl.mkdir()
+    (p_lbl / "task.toml").write_text('[[pane]]\nfield = "x"\nshow = "text"\n')
+    (p_lbl / "items.jsonl").write_text(
+        '{"id": "a", "x": "one", "y": 1}\n'
+        '{"id": "b", "x": "two", "y": 1.0}\n'
+        '{"id": "c", "x": "three", "y": "1"}\n'
+    )
+    r_lbl = gold_audit.audit(p_lbl, label_field="y")
+    assert len(r_lbl["label_skew"][0]["counts"]) == 2
+
 
 
 

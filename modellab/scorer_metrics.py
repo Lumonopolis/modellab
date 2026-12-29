@@ -107,13 +107,18 @@ def cohen_kappa(humans, scorers):
     n = len(humans)
     if n == 0:
         return 0.0
-    observed = sum(h == s for h, s in zip(humans, scorers)) / n
+    # Compute numerator and denominator in exact integers so exact-zero kappa never rounds positive.
+    hits = sum(h == s for h, s in zip(humans, scorers))
     h_counts = collections.Counter(humans)
     s_counts = collections.Counter(scorers)
-    expected = sum((h_counts[c] / n) * (s_counts[c] / n) for c in set(h_counts) | set(s_counts))
-    if expected >= 1.0:
+    expected_num = sum(h_counts[c] * s_counts[c] for c in set(h_counts) | set(s_counts))
+    denom = n * n - expected_num
+    if denom <= 0:
         return 0.0
-    return (observed - expected) / (1.0 - expected)
+    num = n * hits - expected_num
+    if num == 0:
+        return 0.0
+    return num / denom
 
 
 def _center_scale(humans, scorers):
@@ -286,12 +291,14 @@ def calibration_metrics(targets, probs, *, n_bins=10):
     if n == 0:
         return None
     for idx, (y, p) in enumerate(zip(targets, probs)):
-        if not _finite_real(y) or not (0.0 <= float(y) <= 1.0):
+        if not _finite_real(y) or not (0 <= y <= 1):
             raise ValueError(f"calibration_metrics target[{idx}] must be finite in [0, 1]: {y!r}")
-        if not _finite_real(p) or not (0.0 <= float(p) <= 1.0):
+        if not _finite_real(p) or not (0 <= p <= 1):
             raise ValueError(f"calibration_metrics prob[{idx}] must be finite in [0, 1]: {p!r}")
-    targets = [float(y) for y in targets]
-    probs = [float(p) for p in probs]
+    raw_targets = list(targets)
+    raw_probs = list(probs)
+    targets = [float(y) for y in raw_targets]
+    probs = [float(p) for p in raw_probs]
     brier = math.fsum((p - y) ** 2 for y, p in zip(targets, probs)) / n
     # Shift by min_y before computing target variance to avoid cancellation near 1.0 (e.g. 1.0 vs 1.0 - 2**-53).
     min_y = min(targets)
@@ -324,17 +331,21 @@ def calibration_metrics(targets, probs, *, n_bins=10):
 
     bin_probs = [[] for _ in range(n_bins)]
     bin_targets = [[] for _ in range(n_bins)]
-    for y, p in zip(targets, probs):
-        idx = min(n_bins - 1, max(0, int(p * n_bins)))
-        pf = Fraction(p)
+    bin_diffs = [Fraction(0) for _ in range(n_bins)]
+    for y, p, ry, rp in zip(targets, probs, raw_targets, raw_probs):
+        # Preserve exact Fraction or shortest decimal representation so 0.3 / Fraction(3, 10) lands in [0.3, 0.4).
+        pf = rp if isinstance(rp, Fraction) else (Fraction(rp) if type(rp) is int else Fraction(str(rp)))
+        yf = ry if isinstance(ry, Fraction) else (Fraction(ry) if type(ry) is int else Fraction(str(ry)))
+        idx = min(n_bins - 1, max(0, int(pf * n_bins)))
         while idx > 0 and pf < Fraction(idx, n_bins):
             idx -= 1
         while idx < n_bins - 1 and pf >= Fraction(idx + 1, n_bins):
             idx += 1
         bin_probs[idx].append(p)
         bin_targets[idx].append(y)
+        bin_diffs[idx] += pf - yf
 
-    ece = 0.0
+    ece_f = Fraction(0)
     mce = 0.0
     bins = []
     for idx in range(n_bins):
@@ -343,8 +354,9 @@ def calibration_metrics(targets, probs, *, n_bins=10):
             continue
         avg_p = math.fsum(bin_probs[idx]) / count
         avg_y = math.fsum(bin_targets[idx]) / count
-        gap = abs(math.fsum(p - y for p, y in zip(bin_probs[idx], bin_targets[idx])) / count)
-        ece += (count / n) * gap
+        abs_diff = abs(bin_diffs[idx])
+        gap = float(abs_diff / count)
+        ece_f += abs_diff
         if gap > mce:
             mce = gap
         bins.append({
@@ -355,6 +367,7 @@ def calibration_metrics(targets, probs, *, n_bins=10):
             "avg_target": round(avg_y, 4),
             "gap": round(gap, 4),
         })
+    ece = float(ece_f / n)
     return {
         "n": n,
         "ece": ece,

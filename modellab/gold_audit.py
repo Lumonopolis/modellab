@@ -6,7 +6,6 @@ valid vendor files never false-positive, and report unchecked dimensions explici
 """
 
 import collections
-from decimal import Decimal
 import hashlib
 import json
 import math
@@ -68,15 +67,17 @@ def _validate_json_values(root_obj):
                 stack.append((v, nxt))
 
 
-_LONG_NUM_RE = re.compile(r"\d{15,}")
+class _MediaDigest:
+    __slots__ = ("digest", "extras")
+
+    def __init__(self, digest, extras):
+        self.digest = digest
+        self.extras = extras
 
 
-def _loads_strict(text, *, exact_floats=False):
+def _loads_strict(text):
     try:
-        kwargs = {"parse_constant": _reject_constant, "object_pairs_hook": _no_duplicate_keys}
-        if exact_floats:
-            kwargs["parse_float"] = Decimal
-        obj = json.loads(text, **kwargs)
+        obj = json.loads(text, parse_constant=_reject_constant, object_pairs_hook=_no_duplicate_keys)
     except RecursionError:
         raise ValueError("JSON nesting exceeds maximum recursion depth") from None
     _validate_json_values(obj)
@@ -94,44 +95,35 @@ def _norm_split(val):
 
 
 def _norm_for_hash(obj):
+    if obj is None:
+        return ["null"]
     if isinstance(obj, bool):
-        return obj
-    if isinstance(obj, Decimal):
-        if not obj.is_finite():
-            raise ValueError(f"non-finite JSON decimal {obj!r}")
-        if obj == 0:
-            return 0
-        if obj == obj.to_integral_value():
-            return int(obj)
-        return {"__decimal__": format(obj.normalize(), "f")}
+        return ["b", obj]
+    if isinstance(obj, _MediaDigest):
+        return ["m", obj.digest, _norm_for_hash(obj.extras)]
+    if isinstance(obj, int):
+        return ["n", obj]
     if isinstance(obj, float):
         if obj == 0.0:
-            return 0
-        return int(obj) if obj.is_integer() else obj
+            return ["n", 0]
+        return ["n", int(obj) if obj.is_integer() else obj]
     if isinstance(obj, str):
-        return unicodedata.normalize("NFC", obj)
+        return ["s", unicodedata.normalize("NFC", obj)]
     if isinstance(obj, dict):
-        normed = {}
         seen_nfc = {}
         collision = False
-        for k, v in obj.items():
+        for k in obj:
             raw_k = str(k)
             nk = unicodedata.normalize("NFC", raw_k)
             if nk in seen_nfc:
                 collision = True
             seen_nfc[nk] = raw_k
-            normed[nk] = _norm_for_hash(v)
         if collision:
-            return {
-                "__nfc_collision_dict__": sorted(
-                    [unicodedata.normalize("NFC", str(k)), str(k), _norm_for_hash(v)]
-                    for k, v in obj.items()
-                )
-            }
-        return normed
+            return ["dc", sorted([unicodedata.normalize("NFC", str(k)), str(k), _norm_for_hash(v)] for k, v in obj.items())]
+        return ["d", sorted([unicodedata.normalize("NFC", str(k)), _norm_for_hash(v)] for k, v in obj.items())]
     if isinstance(obj, list):
-        return [_norm_for_hash(v) for v in obj]
-    return obj
+        return ["l", [_norm_for_hash(v) for v in obj]]
+    return ["o", str(obj)]
 
 
 def _hash_json(obj):
@@ -235,9 +227,7 @@ def _walk_media(val, field, iid, folder, media_root, root, frozen, strict, pane_
             extras = {k: _walk_media(v, field, iid, folder, media_root, root, frozen, False, pane_show, cache,
                                      mkeys, mshas, seen_media, fails, warns, unchecked, top_level=False, depth=depth + 1)
                       for k, v in val.items() if k not in ("media", "file")}
-            if "__media_sha256__" in extras:
-                return {"__media_sha256__": digest, "__extras__": extras}
-            return {"__media_sha256__": digest, **extras}
+            return _MediaDigest(digest, extras)
         return val
     if isinstance(val, list):
         if strict and not val:
@@ -271,7 +261,6 @@ def _scan_items(path):
             continue
         try:
             item = _loads_strict(line)
-            exact_item = _loads_strict(line, exact_floats=True) if _LONG_NUM_RE.search(line) else None
         except ValueError as error:
             fails.append(_issue("malformed_item", f"{path.name}:{no}: {error}", line=no))
             continue
@@ -281,7 +270,7 @@ def _scan_items(path):
             fails.append(_issue("duplicate_id", f"{path.name}:{no}: duplicate item id {item['id']!r} (first on line {seen[item['id']]})", id=item["id"], line=no))
         else:
             seen[item["id"]] = no
-            items.append((no, item, exact_item))
+            items.append((no, item))
     return items, fails
 
 
@@ -380,9 +369,9 @@ def _load_set(spec, cache, *, split_field=None, key_fields=None, allow_auto_spli
     fails.extend(item_fails)
     if split_field is not None:
         active_split = split_field
-    elif allow_auto_split and any("split" in it for _, it, _ in scanned):
+    elif allow_auto_split and any("split" in it for _, it in scanned):
         active_split = "split"
-        if scanned and not any(_valid_split(it.get("split")) for _, it, _ in scanned):
+        if scanned and not any(_valid_split(it.get("split")) for _, it in scanned):
             fails.append(_issue("invalid_split_field", "column 'split' exists but contains no valid non-empty string or integer values", field="split"))
     else:
         active_split = None
@@ -399,7 +388,7 @@ def _load_set(spec, cache, *, split_field=None, key_fields=None, allow_auto_spli
     hash_fields = list(dict.fromkeys(key_fields)) if key_fields else pane_fields
     ignore = {"id"} | ({active_split} if active_split else set())
     root, mkeys, seen_media, records = base_folder.resolve(), set(), set(), []
-    for no, item, exact_item in scanned:
+    for no, item in scanned:
         iid = item["id"]
         for field in pane_fields:
             if field not in item:
@@ -407,8 +396,7 @@ def _load_set(spec, cache, *, split_field=None, key_fields=None, allow_auto_spli
             elif item[field] is None and (pane_shows.get(field) in ("text", "markdown", "diff") or field in diff_against):
                 fails.append(_issue("missing_field", f"item {iid}: pane field {field!r} is null", id=iid, field=field))
         norm, mshas = {}, []
-        src_for_norm = exact_item if exact_item is not None else item
-        for field, val in src_for_norm.items():
+        for field, val in item.items():
             pshow = pane_shows.get(field)
             strict = (field in media_panes) or (task is None and isinstance(val, dict) and ("media" in val or "file" in val))
             norm[field] = _walk_media(val, field, iid, base_folder, media_root, root, frozen, strict, pshow, cache,
@@ -554,14 +542,26 @@ def _audit_labels(files, task, records, label_field=None):
                  warn_on_empty=has_labels_file)
     if label_field is not None:
         raw_vals = [v for r in records if (v := r["item"].get(label_field)) is not None and (not isinstance(v, str) or v.strip() != "")]
+
+        def _lbl_type(v):
+            if isinstance(v, bool):
+                return "bool"
+            if isinstance(v, (int, float)):
+                return "num"
+            return type(v).__name__
+
+        def _lbl_str(v):
+            if isinstance(v, float) and v.is_integer():
+                return str(int(v))
+            if isinstance(v, (dict, list)):
+                return json.dumps(v, sort_keys=True, ensure_ascii=False)
+            return str(v)
         by_str = collections.defaultdict(set)
         for v in raw_vals:
-            s = json.dumps(v, sort_keys=True, ensure_ascii=False) if isinstance(v, (dict, list)) else str(v)
-            by_str[s].add(type(v).__name__)
+            by_str[_lbl_str(v)].add(_lbl_type(v))
         has_type_collision = any(len(tags) > 1 for tags in by_str.values())
         vals = [
-            (f"{type(v).__name__}:" if has_type_collision else "")
-            + (json.dumps(v, sort_keys=True, ensure_ascii=False) if isinstance(v, (dict, list)) else str(v))
+            (f"{_lbl_type(v)}:" if has_type_collision else "") + _lbl_str(v)
             for v in raw_vals
         ]
         if not vals and records:
