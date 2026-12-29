@@ -274,3 +274,30 @@ The sheets show the allowed items:
 
 A run that is resumed, or a finished run run again, looks again at its end,
 against the untrained replies it kept.
+
+## Training forensics & multi-run comparison
+
+`modellab train-forensics RUN [RUN ...] [--metric NAME] [--json] [--html PATH]`
+audits one or more training runs without modifying any trainer. Each `RUN` may
+be a ModelLab run id (or unique suffix/prefix), a run folder, or a standalone
+`log` / `metrics.jsonl` / `events.jsonl` / `train.json` file.
+
+It parses embedded or standalone JSONL, MLX-VLM / `modellab.recipe` blocks and
+`out/train.json`, MLX-LM `Iter` lines, HuggingFace dict logs, and PyTorch
+epoch/step logs, alongside `run.json`, `status.json`, `live.json`, and
+`guard-stop`.
+
+Checks (exit `0` when clean, `1` when any pathology fires):
+
+- `nan_or_inf_loss`: non-finite loss, gradient, or metric value.
+- `run_failed` / `oom_killed` / `disk_killed`: non-zero exit, killed/error state, or guard stop.
+- `memory_ceiling_risk` / `memory_leak_growth`: peak footprint `>= 90%` of budget, or sustained post-warmup memory growth (`>= 25%` and `>= 1.5 GiB`).
+- `step_time_throttling`: sustained `>= 1.5x` post-warmup step/epoch slowdown, cross-referenced against `status.json` `shared_gpu`.
+- `loss_plateau` / `loss_spike`: dead flatline from start, late stall with no validation improvement, or sudden post-warmup loss explosion.
+- `overfit_divergence`: `train_loss` keeps falling while `val_loss` degrades sustainably past its best epoch.
+- `best_checkpoint_mismatch`: `out/train.json` best checkpoint or marked `*BEST*` epoch disagrees with the optimal recorded metric.
+
+With `--html PATH`, it writes a single-file, zero-CDN interactive SVG comparator
+(`train_loss`/`val_loss` with linear/log toggle and best-epoch pins, selectable
+validation metrics, step-time and memory profiles, clickable run visibility and
+pathology cards).

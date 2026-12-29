@@ -63,6 +63,7 @@ modellab serve smol --budget 2G                               # OpenAI-compatibl
 modellab wait <run-id>                                        # wait until done; exit 0 only if exit 0 (--json)
 modellab ps                                                   # latest 20 + active runs (--json, --all)
 modellab logs <run-id> -f
+modellab train-forensics <run-a> <run-b> --html cmp.html      # audit & compare runs (NaN, overfit, throttle, RAM)
 modellab stop <run-id>
 modellab prune --older-than 14d --dry-run                     # fail-closed cleanup of old runs & unused work/
 modellab guard --install                                      # launchd machine guard for outside runaways

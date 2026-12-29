@@ -76,6 +76,19 @@ def register(commands, Parser):
     prune_parser.add_argument("--json", action="store_true", help="print the summary as JSON")
     prune_parser.set_defaults(handler=cmd_prune)
 
+    tf_parser = commands.add_parser(
+        "train-forensics",
+        help="audit and compare training runs for pathologies (NaN, plateau, overfit, throttling, RAM ceiling)",
+    )
+    tf_parser.add_argument("runs", nargs="+", metavar="RUN",
+                           help="run id (or unique suffix/prefix), run directory, or log/JSONL file")
+    tf_parser.add_argument("--host", default="local", help="host whose runs/ folder to resolve run ids against")
+    tf_parser.add_argument("--metric", help="primary validation metric name for ranking and best-checkpoint checks")
+    tf_parser.add_argument("--json", action="store_true", help="print the audit report as JSON")
+    tf_parser.add_argument("--html", metavar="PATH",
+                           help="write a self-contained offline interactive SVG comparison report to PATH")
+    tf_parser.set_defaults(handler=cmd_train_forensics)
+
 
 def cmd_run(args):
     from pathlib import Path
@@ -472,3 +485,30 @@ def cmd_prune(args):
     for error in report.errors:
         print(f"error: {error}", file=sys.stderr)
     return 1 if report.errors else 0
+
+
+def cmd_train_forensics(args):
+    import json
+    from . import runs as runs_mod, train_forensics
+
+    host = cli.host_named(args.host)
+    if host.ssh:
+        if args.html:
+            raise SystemExit("--html writes a local file; fetch remote runs first or run without --host")
+        return cli.forward_reading(host, args)
+    try:
+        result, analyses = train_forensics._audit_with_runs(
+            args.runs, runs_root=runs_mod.runs_dir(host.root), metric=args.metric,
+        )
+    except (FileNotFoundError, ValueError) as error:
+        print(error, file=sys.stderr)
+        return cli.USAGE
+    if args.html:
+        from . import train_forensics_html
+        out = train_forensics_html.write_html(args.html, result=result, analyses=analyses)
+        print(f"Wrote training forensics HTML comparator to {out}", file=sys.stderr if args.json else sys.stdout)
+    if args.json:
+        print(json.dumps(result, ensure_ascii=True, allow_nan=False))
+    else:
+        print(train_forensics.format_report(result).encode("utf-8", errors="replace").decode("utf-8"))
+    return 0 if result["passed"] else 1
