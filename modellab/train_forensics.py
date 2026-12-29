@@ -179,8 +179,10 @@ def _extract_kv_from_dict(d):
         "metrics": {}, "best_marked": False, "phase": None,
     }
     if "train_runtime" in lower_map or "train_samples_per_second" in lower_map:
-        # HuggingFace final run summary dict reports whole-run average train_loss; do not overwrite final epoch loss.
-        return None
+        # HuggingFace final run summary dict reports whole-run average train_loss; skip only when all numeric values are finite.
+        has_nonfinite = any((v := _to_float(rv)) is not None and not math.isfinite(v) for _, rv in lower_map.values())
+        if not has_nonfinite:
+            return None
     has_signal = False
     for lk, (orig_k, raw_v) in lower_map.items():
         if lk in _AXIS_KEYS:
